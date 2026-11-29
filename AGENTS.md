@@ -46,7 +46,7 @@ pwsh -File '.\.github\workflows\validate-workflow-pwsh.ps1'
 The validator scans workflow YAML and requires `powershell-yaml`; it attempts to install that module if it is missing. For the Node uploader test, use Node.js 20:
 
 ```powershell
-node --test '.\.github\workflows\node-scripts\test\upload-to-api.test.js'
+node --test './.github/workflows/node-scripts/test/upload-to-api.test.js'
 ```
 
 The `pester-tests.yml` CI workflow downloads `actions.json` from Azure Blob Storage before running Pester. That workflow therefore includes a live storage read beyond the fixture-based test execution.
