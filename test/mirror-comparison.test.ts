@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { compareMirrorCommits, fetchDefaultBranchCommit } from '../src/collector/mirror-comparison.js';
 import type { GitHubRequest, GitHubResult } from '../src/collector/github-api.js';
@@ -64,4 +65,39 @@ test('rejects unsafe path segments before requesting them', async () => {
   assert.deepEqual(await fetchDefaultBranchCommit(api, 'owner', 'repo', '..'),
     { kind: 'error', reason: 'Invalid default branch' });
   assert.equal(api.calls.length, 0);
+});
+
+test('cached and API comparison results match PowerShell for successful observations', async () => {
+  const script = `
+$path = Join-Path (Get-Location) '.github\\workflows\\library.ps1'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+foreach ($name in @('Get-RepositoryDefaultBranchCommit', 'Compare-RepositoryCommitHashes')) {
+  $defs = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $name }, $true)
+  if ($defs.Count -ne 1) { throw "Expected one definition for $name" }
+  Invoke-Expression $defs[0].Extent.Text
+}
+function ApiCall {
+  param($method, $url, $access_token, $hideFailedCall)
+  if ($url -like '*/branches/*') { return @{ commit = @{ sha = '${sha}' } } }
+  return @{ default_branch = 'main'; pushed_at = 'date' }
+}
+$results = @(
+  (Compare-RepositoryCommitHashes -sourceOwner owner -sourceRepo repo -mirrorOwner mirrors -mirrorRepo owner_repo -knownMirrorSha '${sha}'),
+  (Compare-RepositoryCommitHashes -sourceOwner owner -sourceRepo repo -mirrorOwner mirrors -mirrorRepo owner_repo)
+)
+ConvertTo-Json -InputObject $results -Compress
+`;
+  const process = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+  assert.equal(process.status, 0, process.stderr);
+  const expected = JSON.parse(process.stdout) as Array<{
+    in_sync: boolean; source_sha: string; mirror_sha: string; source_branch: string;
+    mirror_branch: string | null; used_cached_mirror_sha: boolean;
+  }>;
+  const observations = [success({ default_branch: 'main' }), success({ commit: { sha } })];
+  const cached = await compareMirrorCommits(client([...observations]), 'owner', 'repo', 'mirrors', 'owner_repo', sha);
+  const fetched = await compareMirrorCommits(client([...observations, ...observations]), 'owner', 'repo', 'mirrors', 'owner_repo', null);
+  assert.deepEqual([cached, fetched], expected.map((item) => ({
+    kind: 'compared', inSync: item.in_sync, sourceSha: item.source_sha, mirrorSha: item.mirror_sha,
+    sourceBranch: item.source_branch, mirrorBranch: item.mirror_branch, usedCachedMirrorSha: item.used_cached_mirror_sha,
+  })));
 });
