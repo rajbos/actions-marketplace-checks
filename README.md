@@ -2,6 +2,45 @@
 
 Goal: Run checks on actions in the marketplace: I have a private datasource of all actions found in the public marketplace that is created and used by my [GitHub Actions Marketplace news](https://devops-actions.github.io/github-actions-marketplace-news/) website, that blogs out updated and new actions (RSS feed available).
 
+## Collector TypeScript migration
+
+The TypeScript collector in `src/collector/` is **under construction** and is not
+wired into production workflows. It currently contains typed action contracts,
+dependent-observation handling, action-definition retry decisions, and mirror
+chunk selection. The existing PowerShell implementation remains authoritative.
+
+Use Node.js 22.13 or later and pnpm 11.5.0 (the version pinned in
+`package.json`):
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm test
+```
+
+The collector cannot safely replace PowerShell until the remaining connected
+paths are migrated and checked together:
+
+- `repoInfo.ps1` and `repoInfo-chunk.ps1`, including metadata and GraphQL
+  collection, priority selection, Trivy and secret scanning, persistence,
+  failure propagation, and direct and chunked entrypoints.
+- `dependents.ps1`, including public-page parsing and the process-wide stop
+  after HTTP 403/429; its API upload behavior also spans `api-upsert.ps1`
+  and `node-scripts/upload-to-api.js`.
+- The collector's shared `library.ps1` functions and
+  `get-github-app-token.ps1` / `github-app-token-manager.ps1`: GitHub App
+  token rotation, REST and GraphQL rate-limit handling, conditional requests,
+  blob reads/writes, retry handling, priority scoring, and partial status merge.
+- The direct and chunked callers in `repoInfo.yml` and `analyze.yml`, including
+  artifact handling, always-run consolidation, concurrent status updates, and
+  API upload. Shared library consumers such as `releaseInfo-refresh.ps1`,
+  `update-mirrors*.ps1`, `functions*.ps1`, the description workflows, and
+  their workflow callers must retain compatible behavior during migration.
+
+Offline tests cover only the migrated decision logic; they do not establish
+end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
+Do not switch production callers until the connected paths and data contracts
+have been ported and verified together.
+
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
 |Information|Description|
