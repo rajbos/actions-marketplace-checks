@@ -54,7 +54,7 @@ export class LocalTrivyInstallOperations implements TrivyInstallOperations {
     this.directory = await mkdtemp(join(tmpdir(), 'collector-trivy-install-'));
     const script = join(this.directory, 'install.sh');
     const binary = join(this.directory, 'trivy');
-    const response = await fetch(installUrl, { redirect: 'error' });
+    const response = await fetch(installUrl, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
     if (!response.ok) throw new Error(`Trivy installer download failed with HTTP ${response.status}`);
     const size = Number(response.headers.get('content-length'));
     if (Number.isFinite(size) && size > 1_000_000) throw new Error('Trivy installer is too large');
