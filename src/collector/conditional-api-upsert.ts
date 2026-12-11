@@ -89,7 +89,7 @@ export async function conditionalUpsertAction(
       continue;
     }
     if (!validAction(current.payload) || !sameIdentity(current.payload, proposed) ||
-        typeof current.etag !== 'string' || !current.etag.trim()) {
+        typeof current.etag !== 'string' || !current.etag.trim() || current.etag.trim() === '*') {
       throw new Error('Invalid authoritative action response');
     }
     if (baseline === null) return { kind: 'conflict', reason: 'Action was created since the baseline', attempts };

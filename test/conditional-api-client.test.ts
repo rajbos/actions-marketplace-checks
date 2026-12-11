@@ -42,6 +42,7 @@ test('fails closed on legacy conflicts, redirects, malformed records and transpo
     new Response(null, { status: 409, headers: { 'cache-control': 'no-store' } }),
     new Response(null, { status: 302, headers: { 'cache-control': 'no-store' } }),
     Response.json({ payload: { owner: 'o', name: 'r' }, etag: '' }, { headers: { 'cache-control': 'no-store' } }),
+    Response.json({ payload: { owner: 'o', name: 'r' }, etag: '*' }, { headers: { 'cache-control': 'no-store' } }),
     Response.json({ payload: { owner: 'o', name: 'r' }, etag: '"v1"' }),
   ]) {
     const client = createConditionalApiClient('https://api.example.test', 'fixture-key', async () => response);
@@ -49,5 +50,6 @@ test('fails closed on legacy conflicts, redirects, malformed records and transpo
   }
   const client = createConditionalApiClient('https://api.example.test', 'fixture-key', async () => { throw new Error('fixture-key'); });
   await assert.rejects(client.read('o', 'r'), (error: Error) => !error.message.includes('fixture-key'));
+  await assert.rejects(client.write({ owner: 'o', name: 'r' }, { ifMatch: '*' }), /Invalid conditional/);
   assert.throws(() => createConditionalApiClient('https://api.example.test/path', 'key'), /Invalid/);
 });

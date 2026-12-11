@@ -100,7 +100,7 @@ test('stops after bounded conflicts and rejects malformed authoritative data', a
   assert.deepEqual(result, { kind: 'conflict', reason: 'Conditional write retry limit exceeded', attempts: 2 });
   assert.equal(reads, 2);
   await assert.rejects(conditionalUpsertAction(base, base, {
-    async read() { return { kind: 'found', payload: base, etag: '' }; },
+    async read() { return { kind: 'found', payload: base, etag: '*' }; },
     async write() { throw new Error('Unexpected write'); },
   }), /Invalid authoritative/);
 });

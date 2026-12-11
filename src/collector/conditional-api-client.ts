@@ -41,7 +41,7 @@ export function createConditionalApiClient(
       try { data = await response.json(); } catch { throw new Error('Invalid authoritative action response'); }
       if (!data || typeof data !== 'object' || !('payload' in data) || !('etag' in data) ||
           !data.payload || typeof data.payload !== 'object' || Array.isArray(data.payload) ||
-          typeof data.etag !== 'string' || !data.etag.trim()) {
+          typeof data.etag !== 'string' || !data.etag.trim() || data.etag.trim() === '*') {
         throw new Error('Invalid authoritative action response');
       }
       const payload = data.payload as Record<string, unknown>;
@@ -52,7 +52,7 @@ export function createConditionalApiClient(
     },
     async write(payload: ConditionalAction, precondition: WritePrecondition): Promise<'written' | 'conflict'> {
       if (Object.keys(precondition).length !== 1 ||
-          ('ifMatch' in precondition ? typeof precondition.ifMatch !== 'string' || !precondition.ifMatch.trim()
+          ('ifMatch' in precondition ? typeof precondition.ifMatch !== 'string' || !precondition.ifMatch.trim() || precondition.ifMatch.trim() === '*'
             : precondition.ifNoneMatch !== '*')) {
         throw new Error('Invalid conditional write precondition');
       }
