@@ -118,7 +118,9 @@ merge. A projected status baseline uploads only changes since that snapshot;
 it does not backfill older differences with the API.
 The experimental collector's optional `--baseline` path captures the status
 before marketplace merging and collection. Use it only with output from the
-same completed run; no workflow or conditional uploader links them yet.
+same completed run. The experimental conditional batch helper compares that
+baseline with collected status and uploads only changes, but does not verify
+run provenance or acquire locks; no workflow invokes it.
 Conflicting changes, removed fields, null replacements of known values, and
 unrecognized array changes are refused. Tag and release list replacements are
 allowed only for unique entries containing exactly their known fields; concurrent
