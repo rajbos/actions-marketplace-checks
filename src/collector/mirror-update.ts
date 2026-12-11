@@ -1,0 +1,93 @@
+import type { CollectorAction } from './contracts.js';
+import { getUpstreamCoordinates } from './mirror-metadata.js';
+
+export type MirrorSyncResult =
+  | { kind: 'success'; mergeType: 'none' | 'initial_sync' | 'merge' | 'force_update'; mirrorSha?: string }
+  | { kind: 'error'; errorType: string; message: string };
+
+export interface MirrorUpdateDependencies {
+  sync: (mirrorName: string, upstream: { owner: string; repo: string }, cachedSha: string | null) => Promise<MirrorSyncResult>;
+  create: (upstream: { owner: string; repo: string }) => Promise<{ kind: 'success' } | { kind: 'error'; message: string }>;
+  enqueueRetry: (name: string, message: string, errorType: string) => Promise<void>;
+  now: () => Date;
+  report: (message: string) => void;
+}
+
+export interface MirrorUpdateSummary {
+  processed: number;
+  synced: number;
+  upToDate: number;
+  conflicts: number;
+  upstreamNotFound: number;
+  failed: number;
+  skipped: number;
+  mirrorsCreated: number;
+}
+
+function timestamp(now: () => Date): string {
+  const date = now();
+  if (!Number.isFinite(date.getTime())) throw new Error('Invalid mirror update time');
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+export async function updateMirrors(
+  actions: readonly CollectorAction[], limit: number, dependencies: MirrorUpdateDependencies,
+): Promise<MirrorUpdateSummary> {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid mirror update limit');
+  const summary: MirrorUpdateSummary = {
+    processed: 0, synced: 0, upToDate: 0, conflicts: 0,
+    upstreamNotFound: 0, failed: 0, skipped: 0, mirrorsCreated: 0,
+  };
+  for (const action of actions) {
+    if (summary.processed >= limit) break;
+    action.mirrorFound ??= true;
+    action.upstreamFound ??= true;
+    const upstream = getUpstreamCoordinates(action.name);
+    if (!upstream) {
+      summary.skipped++;
+      dependencies.report(`Could not resolve upstream for ${action.name}`);
+      continue;
+    }
+    const cachedSha = typeof action.mirrorCommitSha === 'string' ? action.mirrorCommitSha : null;
+    let result = await dependencies.sync(action.name, upstream, cachedSha);
+    let created = false;
+    let enqueueCreationFailure = false;
+    if (result.kind === 'error' && result.errorType === 'mirror_not_found') {
+      if (Object.hasOwn(action, 'mirrorCommitSha')) action.mirrorCommitSha = null;
+      const creation = await dependencies.create(upstream);
+      if (creation.kind === 'success') {
+        summary.mirrorsCreated++;
+        created = true;
+        action.mirrorFound = true;
+        result = await dependencies.sync(action.name, upstream, null);
+      } else {
+        action.mirrorFound = false;
+        result = { kind: 'error', errorType: 'mirror_create_failed', message: creation.message };
+        enqueueCreationFailure = true;
+      }
+    }
+    if (result.kind === 'success') {
+      if (result.mergeType === 'none') summary.upToDate++;
+      else summary.synced++;
+      if (result.mergeType !== 'none' || created) action.lastSynced = timestamp(dependencies.now);
+      if (result.mirrorSha) action.mirrorCommitSha = result.mirrorSha;
+      if (Object.hasOwn(action, 'lastSyncError')) action.lastSyncError = null;
+    } else {
+      if (result.errorType === 'upstream_not_found') {
+        summary.upstreamNotFound++;
+        action.upstreamAvailable = false;
+      } else if (result.errorType === 'merge_conflict' || /merge conflict/i.test(result.message)) {
+        summary.conflicts++;
+      } else {
+        summary.failed++;
+      }
+      action.lastSyncError = result.message;
+      action.lastSyncErrorType = result.errorType;
+      action.lastSyncAttempt = timestamp(dependencies.now);
+      dependencies.report(`Mirror sync failed for ${action.name}: ${result.message}`);
+      if (enqueueCreationFailure) await dependencies.enqueueRetry(action.name, result.message, result.errorType);
+    }
+    summary.processed++;
+  }
+  return summary;
+}

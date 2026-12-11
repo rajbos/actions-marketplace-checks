@@ -58,6 +58,12 @@ end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
 Do not switch production callers until the connected paths and data contracts
 have been ported and verified together.
 
+The experimental mirror update logic clears a cached SHA when a mirror is
+reported missing and retains the actual creation or retry error; the current
+PowerShell path can retain the stale SHA and overwrite those error details.
+Mirror creation, Git synchronization and retry queue implementations are not
+connected to this logic.
+
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
 |Information|Description|
