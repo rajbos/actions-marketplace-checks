@@ -74,8 +74,9 @@ reported missing and retains the actual creation or retry error; the current
 PowerShell path can retain the stale SHA and overwrite those error details.
 The experimental sync orchestration stops on an inconclusive API comparison
 instead of attempting Git operations. The sync and creation Git workspace
-adapters are tested only with mocked commands, do not retry pushes, and are not
-wired into production. Creation relies on API rate-limit responses rather than
+adapters are tested only with mocked commands and are not wired into production.
+Transient non-force sync pushes are retried; force pushes and creation pushes
+are not retried. Creation relies on API rate-limit responses rather than
 the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.

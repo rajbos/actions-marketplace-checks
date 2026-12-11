@@ -118,7 +118,9 @@ export async function openMirrorGitWorkspace(
     disableActions: dependencies.disableActions,
     async push(branch, force) {
       if (!validMirrorBranch(branch)) throw new Error('Invalid mirror branch');
-      await checked(['push', ...(force ? ['--force'] : []), 'origin', `HEAD:refs/heads/${branch}`], 'Push mirror');
+      const args = ['push', ...(force ? ['--force'] : []), 'origin', `HEAD:refs/heads/${branch}`];
+      if (force) await checked(args, 'Push mirror');
+      else await runGitWithRetry(dependencies.run, dependencies.wait, working, args, 'Push mirror');
     },
     async close() { await rm(directory, { recursive: true, force: true }); },
   };

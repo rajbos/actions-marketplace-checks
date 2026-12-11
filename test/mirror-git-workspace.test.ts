@@ -52,7 +52,7 @@ test('retries transient clone failures and rejects unsafe coordinates before exe
   assert.deepEqual(waits, [5, 10]);
 });
 
-test('reports non-transient failures, validates refs and does not retry a push', async () => {
+test('reports non-transient failures, validates refs and does not retry a force push', async () => {
   let pushes = 0;
   const workspace = await openMirrorGitWorkspace('mirrors', 'o_r', 'o', 'r', {
     async run(_cwd, args) {
@@ -62,6 +62,7 @@ test('reports non-transient failures, validates refs and does not retry a push',
     },
     wait: async () => {}, upstreamDefaultBranch: async () => 'main', disableActions: async () => true,
   });
+
   try {
     assert.equal(await workspace.mergeUpstream('main'), 'conflict');
     await assert.rejects(workspace.push('main', true), /Push mirror failed/);
@@ -70,4 +71,26 @@ test('reports non-transient failures, validates refs and does not retry a push',
   } finally {
     await workspace.close();
   }
+});
+
+test('retries transient non-force pushes without retrying rejected updates', async () => {
+  let pushes = 0;
+  const waits: number[] = [];
+  let rejected = false;
+  const workspace = await openMirrorGitWorkspace('mirrors', 'o_r', 'o', 'r', {
+    async run(_cwd, args) {
+      if (args[0] !== 'push') return ok();
+      pushes++;
+      if (rejected) return { exitCode: 1, stdout: '', stderr: 'non-fast-forward' };
+      return pushes < 3 ? { exitCode: 1, stdout: '', stderr: 'Connection timed out' } : ok();
+    },
+    wait: async (seconds) => { waits.push(seconds); }, upstreamDefaultBranch: async () => 'main', disableActions: async () => true,
+  });
+  try {
+    await workspace.push('main', false);
+    assert.deepEqual(waits, [5, 10]);
+    rejected = true;
+    await assert.rejects(workspace.push('main', false), /Push mirror failed/);
+    assert.equal(pushes, 4);
+  } finally { await workspace.close(); }
 });
