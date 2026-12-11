@@ -32,8 +32,11 @@ export function createConditionalApiClient(
       const response = await send(`/api/actions/authoritative/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
         method: 'GET', headers: headers(),
       });
+      if (!response.ok && response.status !== 404) throw new Error(`Authoritative action read failed (${response.status})`);
+      if (!response.headers.get('cache-control')?.split(',').some((directive) => directive.trim().toLowerCase() === 'no-store')) {
+        throw new Error('Authoritative action response does not prohibit caching');
+      }
       if (response.status === 404) return { kind: 'not-found' };
-      if (!response.ok) throw new Error(`Authoritative action read failed (${response.status})`);
       let data: unknown;
       try { data = await response.json(); } catch { throw new Error('Invalid authoritative action response'); }
       if (!data || typeof data !== 'object' || !('payload' in data) || !('etag' in data) ||

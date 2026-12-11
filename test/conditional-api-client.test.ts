@@ -6,7 +6,8 @@ test('uses uncached authoritative reads and conditional writes without exposing 
   const requests: Array<{ url: string; init: RequestInit }> = [];
   const client = createConditionalApiClient('https://api.example.test', 'fixture-key', async (url, init) => {
     requests.push({ url, init });
-    if (init.method === 'GET') return Response.json({ payload: { owner: 'o', name: 'r', extra: 1 }, etag: '"v1"' });
+    if (init.method === 'GET') return Response.json({ payload: { owner: 'o', name: 'r', extra: 1 }, etag: '"v1"' },
+      { headers: { 'cache-control': 'no-store' } });
     return new Response(null, { status: 201 });
   });
   const result = await client.read('o', 'r');
@@ -27,7 +28,7 @@ test('maps missing records and precondition conflicts without retrying', async (
   let requests = 0;
   const client = createConditionalApiClient('https://api.example.test', 'key', async (_url, init) => {
     requests++;
-    if (init.method === 'GET') return new Response(null, { status: 404 });
+    if (init.method === 'GET') return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
     assert.equal((init.headers as Record<string, string>)['if-none-match'], '*');
     return new Response(null, { status: 412 });
   });
@@ -38,8 +39,10 @@ test('maps missing records and precondition conflicts without retrying', async (
 
 test('fails closed on legacy conflicts, redirects, malformed records and transport errors', async () => {
   for (const response of [
-    new Response(null, { status: 409 }), new Response(null, { status: 302 }),
-    Response.json({ payload: { owner: 'o', name: 'r' }, etag: '' }),
+    new Response(null, { status: 409, headers: { 'cache-control': 'no-store' } }),
+    new Response(null, { status: 302, headers: { 'cache-control': 'no-store' } }),
+    Response.json({ payload: { owner: 'o', name: 'r' }, etag: '' }, { headers: { 'cache-control': 'no-store' } }),
+    Response.json({ payload: { owner: 'o', name: 'r' }, etag: '"v1"' }),
   ]) {
     const client = createConditionalApiClient('https://api.example.test', 'fixture-key', async () => response);
     await assert.rejects(client.read('o', 'r'));
