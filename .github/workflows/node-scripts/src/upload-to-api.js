@@ -362,10 +362,20 @@ function immutableReleasePolicyChanged(existingAction, candidateAction) {
   return false;
 }
 
+function hasDependentObservation(dependents) {
+  return !!(dependents && dependents.dependentsLastUpdated &&
+    /^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$/.test(String(dependents.dependents ?? '')));
+}
+
+function canUploadWithoutDependentLoss(action, existingListAvailable) {
+  return existingListAvailable || hasDependentObservation(action.dependents);
+}
+
 /**
  * Checks if an action needs to be updated based on repoInfo.updated_at comparison
  * (or, failing that, whether the append-only immutableReleaseObservations history,
- * the derived immutableReleaseCoverage, the immutable-release policy fields, or
+ * the derived immutableReleaseCoverage, the immutable-release policy fields,
+ * a successful dependent-count observation, or
  * the immutableReleaseSummary have changed - see the helpers above).
  *
  * @param {object|null} existingAction - The action from API storage (or null if not exists)
@@ -392,6 +402,14 @@ function needsUpdate(existingAction, candidateAction) {
       if (JSON.stringify(existingAction.actionType?.exampleImplementation ?? null) !==
           JSON.stringify(candidateAction.actionType?.exampleImplementation ?? null)) {
         return true;
+      }
+      const candidateDependents = candidateAction.dependents;
+      if (hasDependentObservation(candidateDependents)) {
+        const existingDependents = existingAction.dependents;
+        if (String(existingDependents?.dependents ?? '') !== String(candidateDependents.dependents) ||
+            existingDependents?.dependentsLastUpdated !== candidateDependents.dependentsLastUpdated) {
+          return true;
+        }
       }
       return immutableReleasePolicyChanged(existingAction, candidateAction);
     } catch (dateError) {
@@ -425,9 +443,10 @@ function isValidAction(action) {
  * pass-through below and needed a way to verify field-by-field behavior).
  *
  * @param {object} action - The raw action entry from status.json
+ * @param {object|null} existingAction - The previously stored action, if available
  * @returns {object} - The actionData payload ready to send to the API
  */
-function buildActionData(action) {
+function buildActionData(action, existingAction = null) {
   // Only use fields that exist in the status.json schema
   const actionData = {
     owner: action.owner,
@@ -466,7 +485,8 @@ function buildActionData(action) {
   if (action.ossf !== undefined) actionData.ossf = action.ossf;
   if (action.ossfScore !== undefined) actionData.ossfScore = action.ossfScore;
   if (action.ossfDateLastUpdate) actionData.ossfDateLastUpdate = action.ossfDateLastUpdate;
-  if (action.dependents) actionData.dependents = action.dependents;
+  if (hasDependentObservation(action.dependents)) actionData.dependents = action.dependents;
+  else if (hasDependentObservation(existingAction?.dependents)) actionData.dependents = existingAction.dependents;
   if (action.verified !== undefined) actionData.verified = action.verified;
 
   // Current immutable-release policy tri-state (issue #264) - "enabled",
@@ -583,12 +603,14 @@ async function uploadActions() {
   // Get current actions from the API so we can detect which ones have not
   // changed since the last upload based on repoInfo.updated_at.
   let existingIndex = new Map();
+  let existingListAvailable = false;
   try {
     console.log('Retrieving existing actions from API for comparison...');
     const listStart = Date.now();
     const existingActions = await client.listActions();
     const listDurationMs = Date.now() - listStart;
     if (Array.isArray(existingActions)) {
+      existingListAvailable = true;
       for (const existing of existingActions) {
         if (!existing || !existing.owner || !existing.name) {
           continue;
@@ -637,15 +659,21 @@ async function uploadActions() {
     }
 
     const key = action.owner + '/' + action.name;
+    const existing = existingIndex.get(key);
+    if (!canUploadWithoutDependentLoss(action, existingListAvailable)) {
+      const error = 'Cannot preserve existing dependents because the API action list is unavailable';
+      console.error('  ✗ Failed: [' + key + '] ' + error);
+      results.push({ success: false, action: key, error });
+      continue;
+    }
 
     // Build the action data for the API outside try block so it's accessible in catch
-    const actionData = buildActionData(action);
+    const actionData = buildActionData(action, existing);
 
     try {
       console.log('Uploading: [' + key + ']');
 
       // Check if this action needs to be updated based on repoInfo.updated_at
-      const existing = existingIndex.get(key);
       if (!needsUpdate(existing, actionData)) {
         skippedNotUpdatedCount++;
         console.log('  ↷ Skipped - not updated since last upload');
@@ -796,6 +824,7 @@ module.exports = {
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   needsUpdate,
+  canUploadWithoutDependentLoss,
   isValidAction,
   buildActionData
 };

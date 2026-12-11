@@ -1075,8 +1075,9 @@ function GetActionType {
     $fileContent = ApiCall -method GET -url $response.download_url -returnErrorInfo $true -access_token $accessToken
     
     # Check if ApiCall returned an error
-    if (($fileContent -is [hashtable]) -and ($fileContent.ContainsKey('Error'))) {
-        Write-Host "Error downloading action definition file for [$owner/$repo]: StatusCode $($fileContent.StatusCode), Message: $($fileContent.Message)"
+    if ($null -eq $fileContent -or (($fileContent -is [hashtable]) -and $fileContent.ContainsKey('Error') -and $fileContent.Error)) {
+        $downloadStatus = if ($null -eq $fileContent) { 'no response' } else { $fileContent.StatusCode }
+        Write-Host "Error downloading action definition file for [$owner/$repo]: StatusCode $downloadStatus, Message: $($fileContent.Message)"
         
         # Track action file 404 errors if error tracking is initialized
         if ($null -ne $script:errorCounts) {
@@ -1086,7 +1087,7 @@ function GetActionType {
             }
             else {
                 $script:errorCounts.OtherErrors++
-                $script:errorDetails.OtherErrors += "$owner/$repo : StatusCode $($fileContent.StatusCode)"
+                $script:errorDetails.OtherErrors += "$owner/$repo : StatusCode $downloadStatus"
             }
         }
         
@@ -1147,6 +1148,64 @@ function GetActionType {
     return ($actionType, $fileFound, $actionDockerType, $nodeVersion, $dockerImageReference, $description)
 }
 
+function Update-ActionDefinitionInfo {
+    Param (
+        $action,
+        $actionTypeResult,
+        $fileFoundResult,
+        $actionDockerTypeResult,
+        $nodeVersion,
+        $dockerImageReference,
+        $descriptionResult
+    )
+
+    if ($actionTypeResult -eq "Error downloading file") {
+        Set-ActionDefinitionRetryFailure -action $action
+        Write-Host "Keeping existing action metadata; definition download attempt $($action.actionDefinitionRetry.attempts)/3 recorded for [$($action.name)]"
+        return $true
+    }
+    if ($null -eq $actionTypeResult) {
+        return $false
+    }
+
+    $hasActionTypeField = Get-Member -InputObject $action -Name actionType -MemberType Properties
+    if (!$hasActionTypeField -or $null -eq $action.actionType) {
+        $action | Add-Member -Name actionType -MemberType NoteProperty -Force -Value @{
+            actionType = $actionTypeResult
+            fileFound = $fileFoundResult
+            actionDockerType = $actionDockerTypeResult
+            nodeVersion = $nodeVersion
+            dockerImageReference = $dockerImageReference
+            repoUpdatedAt = $action.mirrorLastUpdated
+            actionTypeLastUpdated = Get-Date
+        }
+    }
+    else {
+        $fields = @{
+            actionType = $actionTypeResult
+            fileFound = $fileFoundResult
+            actionDockerType = $actionDockerTypeResult
+            nodeVersion = $nodeVersion
+            dockerImageReference = $dockerImageReference
+            repoUpdatedAt = $action.mirrorLastUpdated
+            actionTypeLastUpdated = Get-Date
+        }
+        foreach ($field in $fields.GetEnumerator()) {
+            if ($action.actionType -is [System.Collections.IDictionary]) {
+                $action.actionType[$field.Key] = $field.Value
+            }
+            else {
+                $action.actionType | Add-Member -Name $field.Key -Value $field.Value -MemberType NoteProperty -Force
+            }
+        }
+    }
+    $action | Add-Member -Name description -Value $descriptionResult -MemberType NoteProperty -Force
+    if ($null -ne $action.actionDefinitionRetry) {
+        $action.actionDefinitionRetry = $null
+    }
+    return $true
+}
+
 function CheckForInfoUpdateNeeded {
     Param (
         $action,
@@ -1159,6 +1218,9 @@ function CheckForInfoUpdateNeeded {
     # skip actions where we cannot find the fork anymore
     if (!$action.mirrorFound) {
         return $false
+    }
+    if ($null -ne $action.actionDefinitionRetry -or $action.actionType.actionType -eq "Error downloading file") {
+        return Test-ActionDefinitionRetryDue -action $action
     }
     # check actionType field missing or not filled actionType in it
     if (!$hasActionTypeField -or ($null -eq $action.actionType.actionType)) {
@@ -1474,38 +1536,12 @@ function GetInfo {
             }
         }
 
-        # store dependent information
-        # todo: do we need to check if the repo still exists and/or is archived?
-        $hasField = Get-Member -inputobject $action -name dependents -Membertype Properties
-        if (!$hasField) {
+        # Refresh missing, invalid, or stale observations without discarding a prior value.
+        if ((Get-DependentsRefreshPriority -action $action) -gt 0) {
             ($owner, $repo) = GetOrgActionInfo($action.name)
-            if ($repo -ne "" -and $owner -ne "") {
-            $dependentsNumber = GetDependentsForRepo -repo $repo -owner $owner
-            if ("" -ne $dependentsNumber) {
-                    $dependents = @{
-                        dependents = $dependentsNumber
-                        dependentsLastUpdated = Get-Date
-                    }
-                    $action | Add-Member -Name dependents -Value $dependents -MemberType NoteProperty
-                    $i++ | Out-Null
-                    $repoHadUpdates = $true
-                }
-            }
-        }
-        else {
-            # check if the last update was more than 7 days ago
-            $lastUpdated = $action.dependents.dependentsLastUpdated
-            $daysSinceLastUpdate = (Get-Date) - $lastUpdated
-            if ($daysSinceLastUpdate.Days -gt 7) {
-                # update the dependents info
-                ($owner, $repo) = GetOrgActionInfo($action.name)
-                $dependentsNumber = GetDependentsForRepo -repo $repo -owner $owner
-                if ("" -ne $dependentsNumber) {
-                    $action.dependents.dependents = $dependentsNumber
-                    $action.dependents.dependentsLastUpdated = Get-Date
-                    $i++ | Out-Null
-                    $repoHadUpdates = $true
-                }
+            if ($repo -and $owner -and (Update-DependentsForAction -action $action -repo $repo -owner $owner)) {
+                $i++ | Out-Null
+                $repoHadUpdates = $true
             }
         }
 
@@ -1518,49 +1554,9 @@ function GetInfo {
             Write-Host "$i/$max - Checking action information for [$($owner)/$($repo)]"
             ($actionTypeResult, $fileFoundResult, $actionDockerTypeResult, $nodeVersion, $dockerImageReference, $descriptionResult) = GetActionType -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime
 
-            If (!$hasActionTypeField) {
-                $actionType = @{
-                    actionType = $actionTypeResult
-                    fileFound = $fileFoundResult
-                    actionDockerType = $actionDockerTypeResult
-                    nodeVersion = $nodeVersion
-                    dockerImageReference = $dockerImageReference
-                    repoUpdatedAt = $action.mirrorLastUpdated
-                    actionTypeLastUpdated = Get-Date
-                }
-
-                $action | Add-Member -Name actionType -Value $actionType -MemberType NoteProperty
+            if (Update-ActionDefinitionInfo -action $action -actionTypeResult $actionTypeResult -fileFoundResult $fileFoundResult -actionDockerTypeResult $actionDockerTypeResult -nodeVersion $nodeVersion -dockerImageReference $dockerImageReference -descriptionResult $descriptionResult) {
                 $i++ | Out-Null
                 $repoHadUpdates = $true
-            }
-            else {
-                $action.actionType.actionType = $actionTypeResult
-                $action.actionType.fileFound = $fileFoundResult
-                $action.actionType.actionDockerType = $actionDockerTypeResult
-                if (!$hasNodeVersionField) {
-                    $action.actionType | Add-Member -Name nodeVersion -Value $nodeVersion -MemberType NoteProperty -Force
-                }
-                else {
-                    $action.actionType.nodeVersion = $nodeVersion
-                }
-                $action.actionType | Add-Member -Name dockerImageReference -Value $dockerImageReference -MemberType NoteProperty -Force
-                # Record the repo change date we parsed against and when we
-                # parsed, so re-parsing is tied to the repo actually changing.
-                $action.actionType | Add-Member -Name repoUpdatedAt -Value $action.mirrorLastUpdated -MemberType NoteProperty -Force
-                $action.actionType | Add-Member -Name actionTypeLastUpdated -Value (Get-Date) -MemberType NoteProperty -Force
-                $i++ | Out-Null
-                $repoHadUpdates = $true
-            }
-
-            # description is a top-level field (matching the marketplace API's
-            # schema), not nested under actionType. Always (re)written, even to
-            # $null, so hasDescriptionField is true afterward and this record
-            # is not re-parsed on every future run just to re-check it.
-            if (!$hasDescriptionField) {
-                $action | Add-Member -Name description -Value $descriptionResult -MemberType NoteProperty
-            }
-            else {
-                $action.description = $descriptionResult
             }
         }
 
