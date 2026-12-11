@@ -8,9 +8,10 @@ The TypeScript collector in `src/collector/` is **under construction** and is no
 wired into production workflows. It currently contains typed action contracts,
 dependent-page observations, action-definition and example-implementation
 inspection, App authentication and rate-limit primitives, GraphQL and REST
-metadata, release history, mirror metadata, container scanning, streaming JSON
-and blob transfers, and experimental local collection and consolidation
-entrypoints. The existing PowerShell implementation remains authoritative:
+metadata, release history and refresh logic, mirror metadata and commit
+comparison, container scanning, streaming JSON and blob transfers, and
+experimental local collection and consolidation entrypoints. The existing
+PowerShell implementation remains authoritative:
 the TypeScript collector is not yet a verified replacement.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
@@ -47,8 +48,9 @@ not invoked by `pnpm test`. Do not run it against production inputs until the
 remaining migration and integration checks are complete.
 
 Offline tests cover only the migrated components; selected dependent-page,
-immutable-release, priority, rate-limit and action-definition decisions are
-also compared directly with the PowerShell functions. They do not establish
+immutable-release, priority, rate-limit, action-definition, mirror comparison,
+and release-refresh decisions are also compared directly with the PowerShell
+functions. They do not establish
 end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
 Do not switch production callers until the connected paths and data contracts
 have been ported and verified together.

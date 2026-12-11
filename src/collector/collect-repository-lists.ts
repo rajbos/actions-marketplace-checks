@@ -14,7 +14,7 @@ function needsRefresh(action: CollectorAction, field: 'tagInfo' | 'releaseInfo',
   return Math.trunc((now.getTime() - checked) / 86_400_000) > 30;
 }
 
-function applyResult<T>(
+export function applyRepositoryListResult<T>(
   action: CollectorAction, field: 'tagInfo' | 'releaseInfo', result: RepositoryListResult<T>,
   checkedAt: Date, report: (message: string) => void,
 ): boolean {
@@ -52,7 +52,7 @@ export async function collectRepositoryTags(
   if (needsRefresh(action, 'tagInfo', checked)) {
     const etag = typeof action.tagInfoEtag === 'string' ? action.tagInfoEtag : null;
     const result = await fetchRepoTags(client, owner, repo, etag, startTime, now());
-    return applyResult(action, 'tagInfo', result, now(), report);
+    return applyRepositoryListResult(action, 'tagInfo', result, now(), report);
   }
   return false;
 }
@@ -64,7 +64,7 @@ export async function collectRepositoryReleases(
   if (needsRefresh(action, 'releaseInfo', now())) {
     const etag = typeof action.releaseInfoEtag === 'string' ? action.releaseInfoEtag : null;
     const result = await fetchRepoReleases(client, owner, repo, etag, startTime, now());
-    return applyResult(action, 'releaseInfo', result, now(), report);
+    return applyRepositoryListResult(action, 'releaseInfo', result, now(), report);
   }
   return false;
 }
