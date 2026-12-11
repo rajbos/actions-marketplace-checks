@@ -13,12 +13,19 @@ export interface GitWorkspaceDependencies {
   disableActions: () => Promise<boolean>;
 }
 
+export class MirrorGitError extends Error {
+  constructor(readonly operation: string, detail: string) {
+    super(`${operation} failed: ${detail}`);
+    this.name = 'MirrorGitError';
+  }
+}
+
 function validRepositoryPart(value: string): boolean {
   return /^[a-z0-9_.-]+$/i.test(value) && value !== '.' && value !== '..' && !value.startsWith('-');
 }
 
 function assertSuccess(result: GitResult, operation: string): void {
-  if (result.exitCode !== 0) throw new Error(`${operation} failed: ${result.stderr || result.stdout || `exit ${result.exitCode}`}`);
+  if (result.exitCode !== 0) throw new MirrorGitError(operation, result.stderr || result.stdout || `exit ${result.exitCode}`);
 }
 
 function upstreamRef(branch: string): string {
