@@ -21,8 +21,9 @@ test('loads only explicit non-empty chunk name arrays', async () => {
   try {
     const path = join(directory, 'names.json');
     await writeFile(path, '\uFEFF["owner_repo"]');
-    const parsed = await parseCollectorArgs([...required, '--names', path, '--partial', 'fixture-partial.json']);
+    const parsed = await parseCollectorArgs([...required, '--names', path, '--partial', 'fixture-partial.json', '--baseline', 'fixture-baseline.json']);
     assert.deepEqual(parsed.requestedNames, ['owner_repo']);
+    assert.equal(parsed.baselineStatusPath, 'fixture-baseline.json');
     await writeFile(path, '[]');
     await assert.rejects(parseCollectorArgs([...required, '--names', path]), /non-empty array/);
   } finally {

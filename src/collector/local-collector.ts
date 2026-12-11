@@ -12,6 +12,7 @@ export interface LocalCollectorOptions {
   marketplacePath: string;
   failureArtifactPath: string;
   partialStatusPath?: string;
+  baselineStatusPath?: string;
   requestedNames?: readonly string[];
   bootstrapMissingStatus?: boolean;
   mirrorOrganization: string;
@@ -23,7 +24,8 @@ export async function runLocalCollector(
   dependencies: Omit<CollectorPipelineDependencies, 'save' | 'scanMetrics'>,
 ): Promise<CollectorPipelineResult> {
   const paths = [options.statusPath, options.marketplacePath, options.failureArtifactPath,
-    ...(options.partialStatusPath ? [options.partialStatusPath] : [])];
+    ...(options.partialStatusPath ? [options.partialStatusPath] : []),
+    ...(options.baselineStatusPath ? [options.baselineStatusPath] : [])];
   if (paths.some((path) => !path.trim())) throw new Error('Collector paths must not be empty');
   const resolvedPaths = paths.map((path) => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path));
   if (new Set(resolvedPaths).size !== resolvedPaths.length) throw new Error('Collector input and output paths must be distinct');
@@ -38,6 +40,7 @@ export async function runLocalCollector(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || !options.bootstrapMissingStatus) throw error;
     status = await bootstrapMirrorStatus(options.mirrorOrganization, dependencies.client);
   }
+  if (options.baselineStatusPath) await writeStatusFile(options.baselineStatusPath, status);
   status = await mergeMarketplaceStatus(status, marketplace, dependencies.client, dependencies.report);
   const metrics: TrivyMetrics = { failures: [], skipped: 0 };
   let pipelineError: unknown;

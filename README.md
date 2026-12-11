@@ -116,6 +116,9 @@ either an authoritative API payload or the projected status snapshot captured
 before that same collection. Supplying an unrelated baseline invalidates the
 merge. A projected status baseline uploads only changes since that snapshot;
 it does not backfill older differences with the API.
+The experimental collector's optional `--baseline` path captures the status
+before marketplace merging and collection. Use it only with output from the
+same completed run; no workflow or conditional uploader links them yet.
 Conflicting changes, removed fields, null replacements of known values, and
 unrecognized array changes are refused. Tag and release list replacements are
 allowed only for unique entries containing exactly their known fields; concurrent

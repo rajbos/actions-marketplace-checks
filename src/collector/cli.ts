@@ -14,6 +14,7 @@ export async function parseCollectorArgs(args: string[]): Promise<LocalCollector
       marketplace: { type: 'string' },
       failures: { type: 'string' },
       partial: { type: 'string' },
+      baseline: { type: 'string' },
       names: { type: 'string' },
       organization: { type: 'string' },
       limit: { type: 'string' },
@@ -36,6 +37,7 @@ export async function parseCollectorArgs(args: string[]): Promise<LocalCollector
     options.requestedNames = parsed;
   }
   if (values.partial) options.partialStatusPath = values.partial;
+  if (values.baseline) options.baselineStatusPath = values.baseline;
   return options;
 }
 

@@ -71,6 +71,35 @@ test('rejects overlapping paths and malformed status before any collection', asy
   }
 });
 
+test('captures an unmodified status baseline before marketplace and collector changes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-local-'));
+  try {
+    const options = { ...fixture(directory), baselineStatusPath: join(directory, 'fixture-baseline.json') };
+    const initial = [{ name: 'owner_repo', owner: 'owner', mirrorFound: false }];
+    await writeFile(options.marketplacePath, JSON.stringify([{ repoUrl: 'owner/repo', verified: true }]));
+    await writeFile(options.statusPath, JSON.stringify(initial));
+    await runLocalCollector(options, dependencies());
+    assert.deepEqual(JSON.parse(await readFile(options.baselineStatusPath, 'utf8')), initial);
+    const after = JSON.parse(await readFile(options.partialStatusPath!, 'utf8'));
+    assert.equal(after[0].verified, true);
+    await assert.rejects(runLocalCollector({ ...options, baselineStatusPath: options.statusPath }, dependencies()), /distinct/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('does not collect if the requested baseline cannot be persisted', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-local-'));
+  try {
+    const options = { ...fixture(directory), baselineStatusPath: join(directory, 'missing', 'baseline.json') };
+    const initial = '[{"name":"owner_repo","mirrorFound":false}]';
+    await writeFile(options.marketplacePath, '[]');
+    await writeFile(options.statusPath, initial);
+    const deps = dependencies();
+    deps.client.request = async () => { throw new Error('Unexpected collection'); };
+    await assert.rejects(runLocalCollector(options, deps), /ENOENT/);
+    assert.equal(await readFile(options.statusPath, 'utf8'), initial);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('attempts partial status even when writing the failure artifact fails', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'collector-local-'));
   try {
