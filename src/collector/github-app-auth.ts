@@ -9,6 +9,7 @@ export interface AppCredential {
 export interface AppToken {
   token: string;
   appId: string;
+  expiresAt?: string | null;
 }
 
 export interface AppApiRequest {
@@ -155,7 +156,7 @@ export class GitHubAppTokenManager {
   constructor(
     appIds: readonly string[],
     privateKeys: readonly string[],
-    private readonly requestToken: (credential: AppCredential, organization: string) => Promise<string>,
+    private readonly requestToken: (credential: AppCredential, organization: string) => Promise<string | InstallationToken>,
     private readonly reportFailure: (appId: string) => void,
   ) {
     this.credentials = appIds.slice(0, privateKeys.length)
@@ -173,16 +174,19 @@ export class GitHubAppTokenManager {
     for (let offset = 0; offset < this.credentials.length; offset++) {
       const index = (this.currentIndex + offset) % this.credentials.length;
       const credential = this.credentials[index]!;
-      let token: string;
+      let issued: string | InstallationToken;
       try {
-        token = await this.requestToken(credential, organization);
+        issued = await this.requestToken(credential, organization);
       } catch {
         this.reportFailure(credential.appId);
         continue;
       }
+      const token = typeof issued === 'string' ? issued : issued.token;
       if (token.trim()) {
         this.currentIndex = index;
-        return { token, appId: credential.appId };
+        return typeof issued === 'string'
+          ? { token, appId: credential.appId }
+          : { token, appId: credential.appId, expiresAt: issued.expiresAt };
       }
       this.reportFailure(credential.appId);
     }

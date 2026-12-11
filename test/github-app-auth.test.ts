@@ -48,6 +48,15 @@ test('token manager rejects missing pairs and exhausted or empty tokens without 
   await assert.rejects(manager.getTokenForOrganization('  '), /organization/);
 });
 
+test('token manager retains installation expiry for the active client token', async () => {
+  const manager = new GitHubAppTokenManager(['1'], ['key'], async () => ({
+    token: 'token1', expiresAt: '2026-03-01T12:30:00Z', installationId: '4',
+    organization: 'example', permissions: null, repositories: null,
+  }), () => {});
+  assert.deepEqual(await manager.getTokenForOrganization('example'),
+    { appId: '1', token: 'token1', expiresAt: '2026-03-01T12:30:00Z' });
+});
+
 test('installation lookup follows pagination and requests a token for the matching account', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const credential = { appId: '123', privateKey: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString() };

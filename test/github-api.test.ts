@@ -128,6 +128,23 @@ test('caches proactive App overview for two minutes', async () => {
   assert.equal(overviews, 2);
 });
 
+test('tracks the active token expiry when the overview contains newly minted tokens', async () => {
+  let timestamp = now.getTime();
+  const requests: GitHubHttpRequest[] = [];
+  const client = new GitHubApiClient('original-token', now, {
+    transport: async (request) => { requests.push(request); return success('{}'); },
+    overview: async () => [app('1', 'fresh-token', 500, 0, 60)],
+    wait: async () => {},
+    now: () => new Date(timestamp),
+    report: () => {},
+  }, new Date(timestamp + 16 * 60_000));
+  await client.request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(requests[0]!.headers.Authorization, `Basic ${Buffer.from('x:original-token').toString('base64')}`);
+  timestamp += 60_000;
+  await client.request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(requests[1]!.headers.Authorization, `Basic ${Buffer.from('x:fresh-token').toString('base64')}`);
+});
+
 test('blocks untrusted links and propagates malformed data explicitly', async () => {
   const client = createClient(async () => success('[]', { link: '<https://example.test/x>; rel="next"' }));
   await assert.rejects(client.request({ method: 'GET', url: 'repos/a/b' }), /Unsupported GitHub API URL/);

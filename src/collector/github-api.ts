@@ -90,14 +90,18 @@ export class GitHubApiClient {
   private readonly rate = new RateLimitCoordinator();
   private cachedOverview: readonly AppRateLimit[] | null = null;
   private overviewAt = 0;
+  private tokenExpiresAt: number | null;
 
   constructor(
     private token: string,
     private readonly jobStartedAt: Date,
     private readonly dependencies: GitHubClientDependencies,
+    tokenExpiresAt: Date | null = null,
   ) {
     if (!token.trim()) throw new Error('GitHub access token is required');
     if (!Number.isFinite(jobStartedAt.getTime())) throw new Error('Invalid job start time');
+    if (tokenExpiresAt !== null && !Number.isFinite(tokenExpiresAt.getTime())) throw new Error('Invalid token expiry');
+    this.tokenExpiresAt = tokenExpiresAt?.getTime() ?? null;
   }
 
   private async overview(refresh = false): Promise<readonly AppRateLimit[]> {
@@ -106,20 +110,34 @@ export class GitHubApiClient {
       this.cachedOverview = await this.dependencies.overview();
       this.overviewAt = now;
     }
-    return this.cachedOverview;
+    const elapsedMinutes = Math.max(0, now - this.overviewAt) / 60_000;
+    return this.cachedOverview.map((app) => ({
+      ...app,
+      waitSeconds: Math.max(0, app.waitSeconds - elapsedMinutes * 60),
+      minutesUntilExpiration: app.minutesUntilExpiration === null ? null : app.minutesUntilExpiration - elapsedMinutes,
+    }));
+  }
+
+  private useApp(app: AppRateLimit): void {
+    this.token = app.token;
+    this.tokenExpiresAt = app.minutesUntilExpiration === null
+      ? null : this.dependencies.now().getTime() + app.minutesUntilExpiration * 60_000;
+    this.cachedOverview = null;
   }
 
   private async checkExpiration(): Promise<string | null> {
     const apps = await this.overview();
     const current = apps.find((app) => app.token === this.token);
-    if (current?.minutesUntilExpiration != null && current.minutesUntilExpiration <= 15) {
+    if (this.tokenExpiresAt === null && current?.minutesUntilExpiration != null) {
+      this.tokenExpiresAt = this.dependencies.now().getTime() + current.minutesUntilExpiration * 60_000;
+    }
+    if (this.tokenExpiresAt !== null && this.tokenExpiresAt - this.dependencies.now().getTime() <= 15 * 60_000) {
       const replacement = selectBestApp(apps, this.rate.tried);
       if (!replacement || replacement.token === this.token || !replacement.token.trim()) {
         return 'All available GitHub App tokens expire within 15 minutes';
       }
-      this.rate.markAttempted(current);
-      this.token = replacement.token;
-      this.cachedOverview = null;
+      if (current) this.rate.markAttempted(current);
+      this.useApp(replacement);
     }
     return null;
   }
@@ -137,8 +155,7 @@ export class GitHubApiClient {
     if (plan.kind === 'stop') return plan.reason;
     if (plan.kind === 'switch') {
       this.rate.markAttempted(plan.app);
-      this.token = plan.app.token;
-      this.cachedOverview = null;
+      this.useApp(plan.app);
       return null;
     }
     await this.dependencies.wait(plan.seconds);
