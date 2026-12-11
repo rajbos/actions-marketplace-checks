@@ -67,13 +67,16 @@ export function mergeConcurrentStatus(
     partialByName.delete(key);
     const base = baseByName.get(key);
     if (!base) {
-      conflicts.push({ action: item.name, path: '' });
+      if (!isDeepStrictEqual(item, update)) conflicts.push({ action: item.name, path: '' });
       return structuredClone(item);
     }
     const merged = mergeValue(base, item, update, item.name, '', conflicts);
     if (!object(merged) || typeof merged.name !== 'string') throw new Error('Invalid merged action');
     return merged as CollectorAction;
   });
-  for (const item of partialByName.values()) conflicts.push({ action: item.name, path: '' });
+  for (const [key, item] of partialByName) {
+    if (baseByName.has(key)) conflicts.push({ action: item.name, path: '' });
+    else actions.push(structuredClone(item));
+  }
   return { actions, conflicts };
 }

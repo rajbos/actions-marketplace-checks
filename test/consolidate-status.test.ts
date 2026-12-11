@@ -46,3 +46,23 @@ test('does not write current status when a conflict or malformed chunk is found'
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('consolidates new mirror records and refuses conflicting concurrent creations', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-merge-'));
+  try {
+    const baseline = join(directory, 'base.json');
+    const current = join(directory, 'current.json');
+    const first = join(directory, 'first.json');
+    const second = join(directory, 'second.json');
+    await writeFile(baseline, '[]');
+    await writeFile(current, '[]');
+    await writeFile(first, '[{"name":"o_a","owner":"o"}]');
+    await writeFile(second, '[{"name":"o_b","owner":"o"}]');
+    await consolidateStatus(baseline, current, [first, second], current);
+    assert.deepEqual(JSON.parse(await readFile(current, 'utf8')), [{ name: 'o_a', owner: 'o' }, { name: 'o_b', owner: 'o' }]);
+    await writeFile(second, '[{"name":"o_a","owner":"different"}]');
+    const prior = await readFile(current, 'utf8');
+    await assert.rejects(consolidateStatus(baseline, current, [first, second], current), StatusConflictError);
+    assert.equal(await readFile(current, 'utf8'), prior);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

@@ -30,8 +30,11 @@ test('preserves current additions and applies explicit deletions only when unmod
   assert.deepEqual(result.conflicts, [{ action: 'owner_repo', path: 'removed' }]);
 });
 
-test('rejects duplicate names and reports absent baseline or current actions', () => {
+test('merges new actions but reports concurrent additions and removals', () => {
   assert.throws(() => mergeConcurrentStatus([], [{ name: 'x' }, { name: 'X' }], []), /duplicate/);
-  const result = mergeConcurrentStatus([], [{ name: 'x' }], [{ name: 'x' }, { name: 'y' }]);
-  assert.deepEqual(result.conflicts, [{ action: 'x', path: '' }, { action: 'y', path: '' }]);
+  const result = mergeConcurrentStatus([{ name: 'removed' }], [{ name: 'x', value: 1 }],
+    [{ name: 'x', value: 2 }, { name: 'y' }, { name: 'removed' }]);
+  assert.deepEqual(result.actions, [{ name: 'x', value: 1 }, { name: 'y' }]);
+  assert.deepEqual(result.conflicts, [{ action: 'x', path: '' }, { action: 'removed', path: '' }]);
+  assert.deepEqual(mergeConcurrentStatus([], [{ name: 'x' }], [{ name: 'x' }]).conflicts, []);
 });
