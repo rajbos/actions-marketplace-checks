@@ -94,6 +94,14 @@ replaces the payload and retries a conflicting write without re-merging it.
 These checks do not establish nested-field preservation or concurrent-writer
 safety. No client, lock, or workflow integration is provided; do not use it
 against production data.
+The separate experimental conditional API client and three-way merge target
+proposed backend routes that are not yet verified or deployed. Their baseline
+must be the authoritative stored payload from which the proposed update was
+derived; supplying a stale or unrelated baseline invalidates the merge.
+Conflicting changes, removed fields, null replacements of known values, and
+array changes other than append-only immutable history are refused. This means
+ordinary tag and release list updates are not supported yet. No workflow uses
+this path.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 

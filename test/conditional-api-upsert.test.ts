@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { conditionalUpsertAction, type ConditionalAction, type ConditionalActionClient } from '../src/collector/conditional-api-upsert.js';
+
+const base: ConditionalAction = {
+  owner: 'o', name: 'r', description: 'old', repoInfo: { stars: 1 },
+  immutableReleaseObservations: [{ id: 1 }],
+};
+
+test('merges independent authoritative changes and uses the fresh ETag', async () => {
+  const proposed = { ...base, description: 'new' };
+  const stored = { ...base, repoInfo: { stars: 2, futureField: true }, newField: 'preserved' };
+  let written = false;
+  const result = await conditionalUpsertAction(base, proposed, {
+    async read() { return { kind: 'found', payload: stored, etag: '"version-2"' }; },
+    async write(payload, precondition) {
+      assert.deepEqual(precondition, { ifMatch: '"version-2"' });
+      assert.equal(payload.description, 'new');
+      assert.deepEqual(payload.repoInfo, { stars: 2, futureField: true });
+      assert.equal(payload.newField, 'preserved');
+      written = true;
+      return 'written';
+    },
+  });
+  assert.equal(result.kind, 'written');
+  assert.equal(written, true);
+});
+
+test('re-reads and merges again when a conditional write conflicts', async () => {
+  let reads = 0;
+  const conditions: unknown[] = [];
+  const result = await conditionalUpsertAction(base, { ...base, description: 'new' }, {
+    async read() { reads++; return { kind: 'found', payload: { ...base, repoInfo: { stars: reads } }, etag: `"${reads}"` }; },
+    async write(payload, condition) {
+      conditions.push(condition);
+      assert.deepEqual(payload.repoInfo, { stars: reads });
+      return reads === 1 ? 'conflict' : 'written';
+    },
+  });
+  assert.deepEqual(conditions, [{ ifMatch: '"1"' }, { ifMatch: '"2"' }]);
+  assert.deepEqual(result, { kind: 'written', attempts: 2 });
+});
+
+test('does not overwrite when concurrent changes affect the same field', async () => {
+  const result = await conditionalUpsertAction(base, { ...base, description: 'candidate' }, {
+    async read() { return { kind: 'found', payload: { ...base, description: 'other' }, etag: '"2"' }; },
+    async write() { throw new Error('Unexpected write'); },
+  });
+  assert.equal(result.kind, 'conflict');
+  if (result.kind === 'conflict') assert.match(result.reason, /description/);
+});
+
+test('uses create-if-absent and refuses to overwrite a concurrently created action', async () => {
+  let reads = 0;
+  const result = await conditionalUpsertAction(null, base, {
+    async read() {
+      reads++;
+      return reads === 1 ? { kind: 'not-found' } : { kind: 'found', payload: base, etag: '"1"' };
+    },
+    async write(_payload, condition) { assert.deepEqual(condition, { ifNoneMatch: '*' }); return 'conflict'; },
+  });
+  assert.equal(result.kind, 'conflict');
+  assert.equal(reads, 2);
+});
+
+test('preserves append-only history and refuses incompatible concurrent additions', async () => {
+  const appended = { ...base, immutableReleaseObservations: [{ id: 1 }, { id: 2 }] };
+  const noWrite: ConditionalActionClient = {
+    async read() { return { kind: 'found', payload: { ...base, immutableReleaseObservations: [{ id: 1 }, { id: 3 }] }, etag: '"2"' }; },
+    async write() { throw new Error('Unexpected write'); },
+  };
+  assert.equal((await conditionalUpsertAction(base, { ...base, immutableReleaseObservations: [] }, noWrite)).kind, 'conflict');
+  assert.equal((await conditionalUpsertAction(base, appended, noWrite)).kind, 'conflict');
+});
+
+test('refuses missing, unknown or unverified array replacements before reading', async () => {
+  const baseline: ConditionalAction = { ...base, nested: { known: 1, future: 'keep' }, tags: ['old'] };
+  const client: ConditionalActionClient = {
+    async read() { throw new Error('Unexpected read'); },
+    async write() { throw new Error('Unexpected write'); },
+  };
+  for (const proposed of [
+    { ...baseline, nested: { known: 2 } },
+    { ...baseline, nested: null },
+    { ...baseline, tags: ['new'] },
+  ]) {
+    const result = await conditionalUpsertAction(baseline, proposed, client);
+    assert.equal(result.kind, 'conflict');
+    assert.equal(result.attempts, 0);
+  }
+});
+
+test('stops after bounded conflicts and rejects malformed authoritative data', async () => {
+  let reads = 0;
+  const conflictClient: ConditionalActionClient = {
+    async read() { reads++; return { kind: 'found', payload: base, etag: '"1"' }; },
+    async write() { return 'conflict'; },
+  };
+  const result = await conditionalUpsertAction(base, { ...base, description: 'new' }, conflictClient, 2);
+  assert.deepEqual(result, { kind: 'conflict', reason: 'Conditional write retry limit exceeded', attempts: 2 });
+  assert.equal(reads, 2);
+  await assert.rejects(conditionalUpsertAction(base, base, {
+    async read() { return { kind: 'found', payload: base, etag: '' }; },
+    async write() { throw new Error('Unexpected write'); },
+  }), /Invalid authoritative/);
+});
