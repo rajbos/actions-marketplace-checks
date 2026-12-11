@@ -57,6 +57,10 @@ export class TrivyScanner {
     private readonly report: (message: string) => void,
   ) {}
 
+  get unavailable(): boolean {
+    return this.availability?.available === false;
+  }
+
   async scan(owner: string, repo: string, dockerType: string | null): Promise<TrivyResult | null> {
     if (dockerType?.toLowerCase() !== 'dockerfile') return null;
     const result: TrivyResult = { critical: 0, high: 0, lastScanned: this.now().toISOString(), scanError: null };
