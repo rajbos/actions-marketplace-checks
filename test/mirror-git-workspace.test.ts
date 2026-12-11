@@ -58,6 +58,7 @@ test('reports non-transient failures, validates refs and does not retry a force 
     async run(_cwd, args) {
       if (args[0] === 'push') { pushes++; return { exitCode: 1, stdout: '', stderr: 'Connection timed out' }; }
       if (args[0] === 'merge') return { exitCode: 1, stdout: 'CONFLICT', stderr: '' };
+      if (args[0] === 'rev-parse') return ok(`${'a'.repeat(40)}\n`);
       return ok();
     },
     wait: async () => {}, upstreamDefaultBranch: async () => 'main', disableActions: async () => true,
@@ -71,6 +72,45 @@ test('reports non-transient failures, validates refs and does not retry a force 
   } finally {
     await workspace.close();
   }
+});
+
+test('force pushes use an explicit lease for the observed remote branch', async () => {
+  const calls: string[][] = [];
+  let present = true;
+  const workspace = await openMirrorGitWorkspace('mirrors', 'o_r', 'o', 'r', {
+    async run(_cwd, args) {
+      calls.push([...args]);
+      if (args[0] === 'show-ref') {
+        return present ? ok() : { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'rev-parse') return ok(`${'a'.repeat(40)}\n`);
+      return ok();
+    },
+    wait: async () => {}, upstreamDefaultBranch: async () => 'main', disableActions: async () => true,
+  });
+  try {
+    await workspace.push('main', true);
+    present = false;
+    await workspace.push('new', true);
+    assert.ok(calls.some((args) => args.includes(`--force-with-lease=refs/heads/main:${'a'.repeat(40)}`)));
+    assert.ok(calls.some((args) => args.includes('--force-with-lease=refs/heads/new:')));
+    assert.ok(calls.every((args) => !args.includes('--force')));
+  } finally { await workspace.close(); }
+});
+
+test('does not force push if the observed remote revision is invalid', async () => {
+  let pushes = 0;
+  const workspace = await openMirrorGitWorkspace('mirrors', 'o_r', 'o', 'r', {
+    async run(_cwd, args) {
+      if (args[0] === 'push') pushes++;
+      return args[0] === 'rev-parse' ? ok('invalid-revision') : ok();
+    },
+    wait: async () => {}, upstreamDefaultBranch: async () => 'main', disableActions: async () => true,
+  });
+  try {
+    await assert.rejects(workspace.push('main', true), /Invalid mirror branch revision/);
+    assert.equal(pushes, 0);
+  } finally { await workspace.close(); }
 });
 
 test('retries transient non-force pushes without retrying rejected updates', async () => {

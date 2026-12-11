@@ -118,9 +118,19 @@ export async function openMirrorGitWorkspace(
     disableActions: dependencies.disableActions,
     async push(branch, force) {
       if (!validMirrorBranch(branch)) throw new Error('Invalid mirror branch');
-      const args = ['push', ...(force ? ['--force'] : []), 'origin', `HEAD:refs/heads/${branch}`];
-      if (force) await checked(args, 'Push mirror');
-      else await runGitWithRetry(dependencies.run, dependencies.wait, working, args, 'Push mirror');
+      const target = `refs/heads/${branch}`;
+      if (force) {
+        const remoteRef = `refs/remotes/origin/${branch}`;
+        const remote = await run(['show-ref', '--verify', '--quiet', remoteRef]);
+        if (remote.exitCode !== 0 && remote.exitCode !== 1) assertGitSuccess(remote, 'Inspect mirror branch');
+        const expected = remote.exitCode === 1 ? '' : (await checked(['rev-parse', '--verify', remoteRef], 'Read mirror branch')).stdout.trim();
+        if (remote.exitCode === 0 && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(expected)) {
+          throw new Error('Invalid mirror branch revision');
+        }
+        await checked(['push', `--force-with-lease=${target}:${expected}`, 'origin', `HEAD:${target}`], 'Push mirror');
+      } else {
+        await runGitWithRetry(dependencies.run, dependencies.wait, working, ['push', 'origin', `HEAD:${target}`], 'Push mirror');
+      }
     },
     async close() { await rm(directory, { recursive: true, force: true }); },
   };
