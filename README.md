@@ -14,6 +14,9 @@ experimental local collection and consolidation entrypoints. The existing
 PowerShell implementation remains authoritative:
 the TypeScript collector is not yet a verified replacement.
 
+The experimental local version refresh also requires exclusive access to its
+status file for the entire read/refresh/write operation; it does not acquire a lock.
+
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
 
