@@ -389,6 +389,10 @@ function needsUpdate(existingAction, candidateAction) {
       if (immutableReleaseObservationsChanged(existingAction, candidateAction)) {
         return true;
       }
+      if (JSON.stringify(existingAction.actionType?.exampleImplementation ?? null) !==
+          JSON.stringify(candidateAction.actionType?.exampleImplementation ?? null)) {
+        return true;
+      }
       return immutableReleasePolicyChanged(existingAction, candidateAction);
     } catch (dateError) {
       // If date comparison fails, assume it needs update to be safe

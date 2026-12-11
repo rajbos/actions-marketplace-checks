@@ -1288,6 +1288,20 @@ function MakeRepoInfoCall {
 
     return $response
 }
+function Set-ExampleImplementationResult {
+    Param (
+        $actionType,
+        $inspection
+    )
+
+    if ($actionType -is [System.Collections.IDictionary]) {
+        $actionType['exampleImplementation'] = $inspection
+    }
+    else {
+        $actionType | Add-Member -Name exampleImplementation -Value $inspection -MemberType NoteProperty -Force
+    }
+}
+
 function GetInfo {
     Param (
         $existingForks,
@@ -1548,6 +1562,15 @@ function GetInfo {
             else {
                 $action.description = $descriptionResult
             }
+        }
+
+        if (($action.actionType -is [hashtable] -or $action.actionType -is [PSCustomObject]) -and (Test-ExampleInspectionNeeded -action $action) -and -not $global:RateLimitExceeded) {
+            ($owner, $repo) = GetOrgActionInfo($action.name)
+            Write-Host "$i/$max - Inspecting example implementation for [$owner/$repo]"
+            $inspection = Get-ExampleImplementation -owner $owner -repo $repo -accessToken $accessToken -mirrorCommitSha $action.mirrorCommitSha
+            Set-ExampleImplementationResult -actionType $action.actionType -inspection $inspection
+            $i++ | Out-Null
+            $repoHadUpdates = $true
         }
 
         # store funding information

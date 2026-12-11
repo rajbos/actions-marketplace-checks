@@ -58,7 +58,7 @@ class StatusJsonSchema {
     [object] $mirrorCommitSha  # Can be string (git SHA) or null; set after a successful mirror sync
     
     # Action type information (typically present but can have varied content)
-    [object] $actionType  # Hashtable with fileFound, actionType, nodeVersion, actionDockerType, dockerBaseImage, dockerfileHasCustomCode, containerScan
+    [object] $actionType  # Also contains optional exampleImplementation inspection evidence
 
     # Short blurb from the action's action.yml (optional, null when not found or not yet parsed)
     [object] $description
