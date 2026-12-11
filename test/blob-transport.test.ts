@@ -9,7 +9,7 @@ test('streams blob upload and response while refusing redirects', async () => {
   const fetcher: typeof fetch = async (input, options) => {
     assert.equal(String(input), 'https://storage.example/container/status/a.json?sig=redacted');
     init = options;
-    return new Response('response', { status: 201 });
+    return new Response('response', { status: 201, headers: { etag: '"fixture"' } });
   };
   const transport = createBlobTransport(fetcher);
   const response = await transport({
@@ -20,6 +20,7 @@ test('streams blob upload and response while refusing redirects', async () => {
   assert.equal((init as RequestInit & { duplex: string }).duplex, 'half');
   assert.equal(await new Response(init?.body).text(), 'onetwo');
   assert.equal(response.status, 201);
+  assert.equal(response.etag, '"fixture"');
   assert.equal(await new Response(Readable.toWeb(response.body!) as ReadableStream).text(), 'response');
 });
 

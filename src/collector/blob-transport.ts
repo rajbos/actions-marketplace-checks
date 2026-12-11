@@ -18,9 +18,10 @@ export function createBlobTransport(fetcher: typeof fetch = fetch): BlobTranspor
       init.duplex = 'half';
     }
     const response = await fetcher(url, init);
+    const etag = response.headers.get('etag');
     // Node's and DOM's ReadableStream declarations differ despite using the same runtime API.
     return response.body
-      ? { status: response.status, body: Readable.fromWeb(response.body as unknown as NodeReadableStream<Uint8Array>) }
-      : { status: response.status };
+      ? { status: response.status, ...(etag === null ? {} : { etag }), body: Readable.fromWeb(response.body as unknown as NodeReadableStream<Uint8Array>) }
+      : { status: response.status, ...(etag === null ? {} : { etag }) };
   };
 }
