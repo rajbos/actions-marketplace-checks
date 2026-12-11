@@ -80,9 +80,11 @@ are not retried. Creation relies on API rate-limit responses rather than
 the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.
-An isolated conditional blob adapter can reject stale ETags or create only if
-absent. It is not integrated into workflow consolidation and does not prevent
-a later unconditional writer from overwriting its result.
+An isolated conditional blob adapter and status consolidator can re-read and
+merge after stale ETags, or create only if absent. Callers must validate artifact
+provenance and provide the baseline from the same blob read. Neither is wired
+into workflows, and they cannot prevent a later unconditional writer from
+overwriting the result.
 Experimental marketplace chunk selection and mirror creation orchestration
 reject ambiguous or duplicate action keys instead of using the last matching
 entry. The local creation runner requires externally held status and failure
