@@ -14,6 +14,7 @@ export interface CollectorPipelineDependencies {
   now: () => Date;
   save: (actions: readonly CollectorAction[]) => Promise<void>;
   report: (message: string) => void;
+  scanMetrics?: TrivyMetrics;
 }
 
 export interface CollectorPipelineResult {
@@ -49,7 +50,7 @@ export async function runCollectorPipeline(
     if (clearStaleContainerScan(action)) staleScansRemoved++;
   }
   await dependencies.save(actions);
-  const scanMetrics: TrivyMetrics = { failures: [], skipped: 0 };
+  const scanMetrics: TrivyMetrics = dependencies.scanMetrics ?? { failures: [], skipped: 0 };
   let extended: ExtendedPassResult | null = null;
   if (!dependencies.client.stoppedReason) {
     try {
