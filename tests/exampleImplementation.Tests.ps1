@@ -14,6 +14,7 @@ Describe 'Example implementation inspection' {
         $script:yaml = "runs:`n  using: node24`n  main: dist/index.js"
         $script:failTree = $false
         $script:docker = $false
+        $script:scriptMode = '100755'
         Mock ApiCall {
             if ($url -match '/commits/HEAD$') {
                 return @{ sha = $script:commitSha; commit = @{ tree = @{ sha = $script:root } } }
@@ -23,7 +24,8 @@ Describe 'Example implementation inspection' {
                 $entries = @(@{ path = 'action.yml'; type = 'blob'; mode = '100644'; sha = $script:definitionSha })
                 if ($script:docker) {
                     $entries += @{ path = 'Dockerfile'; type = 'blob'; mode = '100644'; sha = '2f6124578832d2ce7202d9bb4ff1454fab674a8e' }
-                    $entries += @{ path = 'entrypoint.sh'; type = 'blob'; mode = '100755'; sha = $script:mainSha }
+                    $entries += @{ path = 'dockerfile'; type = 'blob'; mode = '100644'; sha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' }
+                    $entries += @{ path = 'entrypoint.sh'; type = 'blob'; mode = $script:scriptMode; sha = $script:mainSha }
                 }
                 else {
                     $entries += @{ path = 'dist'; type = 'tree'; mode = '040000'; sha = $script:distSha }
@@ -71,6 +73,26 @@ Describe 'Example implementation inspection' {
         (Get-ExampleImplementation -owner example -repo action -accessToken token).status | Should -Be 'match'
         $script:mainSha = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
         (Get-ExampleImplementation -owner example -repo action -accessToken token).status | Should -Be 'inspected_nonmatch'
+    }
+
+    It 'rejects a case-mismatched Docker image path even when Dockerfile exists' {
+        $script:docker = $true
+        $script:yaml = "runs:`n  using: docker`n  image: dockerfile"
+        $result = Get-ExampleImplementation -owner example -repo action -accessToken token
+        $result.status | Should -Be 'unknown'
+        $result.reason | Should -Be 'unsupported_runtime'
+    }
+
+    It 'accepts an exact copied entrypoint with regular non-executable mode but rejects symlinks' {
+        $script:docker = $true
+        $script:yaml = "runs:`n  using: docker`n  image: Dockerfile"
+        $script:mainSha = 'd7335de080b5e79afc917fd4e90b6139ea930e93'
+        $script:scriptMode = '100644'
+        (Get-ExampleImplementation -owner example -repo action -accessToken token).status | Should -Be 'match'
+        $script:scriptMode = '120000'
+        $result = Get-ExampleImplementation -owner example -repo action -accessToken token
+        $result.status | Should -Be 'unknown'
+        $result.reason | Should -Be 'entrypoint_unavailable'
     }
 
     It 'keeps failed or unsupported inspection unknown' {

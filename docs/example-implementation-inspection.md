@@ -7,7 +7,7 @@ repository's default-branch commit, not the marketplace's published release.
 No code is executed. It checks Node 24 `runs.main` against the pinned bundled
 entrypoints in `actions/typescript-action` and `actions/javascript-action`;
 for `actions/hello-world-docker-action`, it checks both its root Dockerfile and
-the executable `entrypoint.sh` copied by that Dockerfile. Only exact blob
+the `entrypoint.sh` copied and made executable by that Dockerfile. Only exact blob
 matches qualify. Metadata, inputs, and repository names may differ, so a match
 means the inspected implementation is identical, not that the whole repository
 or action definition is identical. Hook-bearing definitions are unknown.

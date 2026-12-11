@@ -96,7 +96,7 @@ function Get-ExampleImplementation {
                 @{ repository = 'actions/javascript-action'; commit = '1fead38ed9c0cc1cee241ecea2e5b3e28772eab6'; path = 'dist/index.js'; sha = '70524110fe9c90dc5ada8a02b0cce4831af39295' }
             )
         }
-        elseif ($runs.using -eq 'docker' -and $runs.image -in @('Dockerfile', './Dockerfile')) {
+        elseif ($runs.using -eq 'docker' -and $runs.image -cin @('Dockerfile', './Dockerfile')) {
             $path = 'Dockerfile'
             $references = @(@{ repository = 'actions/hello-world-docker-action'; commit = '8bcd8e1af3c095561f1043123848fc8b2db0f189'; path = 'Dockerfile'; sha = '2f6124578832d2ce7202d9bb4ff1454fab674a8e' })
         }
@@ -119,7 +119,7 @@ function Get-ExampleImplementation {
         }
         if ($runs.using -eq 'docker') {
             $script = Get-ExampleTreeEntry -owner $owner -repo $repo -rootSha $rootSha -path 'entrypoint.sh' -accessToken $accessToken -treeCache $cache
-            if ($null -eq $script -or $script.type -ne 'blob' -or $script.mode -ne '100755') {
+            if ($null -eq $script -or $script.type -ne 'blob' -or $script.mode -notin @('100644', '100755')) {
                 $result.reason = 'entrypoint_unavailable'
                 return $result
             }
