@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fetchDockerfile } from './dockerfile.js';
 import type { GitHubApiClient } from './github-api.js';
 
 export interface TrivyResult {
@@ -80,25 +81,15 @@ export class TrivyScanner {
         result.scanError = `Trivy unavailable: ${this.availability.reason ?? 'unknown reason'}`;
         return result;
       }
-      const base = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents`;
-      let metadata = await this.client.request({ method: 'GET', url: `${base}/Dockerfile` });
-      if (metadata.kind === 'error' && metadata.status === 404) {
-        metadata = await this.client.request({ method: 'GET', url: `${base}/dockerfile` });
-      }
-      const downloadUrl = metadata.kind === 'success' ? object(metadata.data)?.download_url : null;
-      if (typeof downloadUrl !== 'string' || !downloadUrl) {
-        result.scanError = 'Dockerfile not found or unavailable';
-        return result;
-      }
-      const content = await this.client.request({ method: 'GET', url: downloadUrl });
-      if (content.kind !== 'success' || typeof content.data !== 'string') {
-        result.scanError = 'Dockerfile download failed';
+      const dockerfile = await fetchDockerfile(this.client, owner, repo);
+      if (dockerfile.kind === 'error') {
+        result.scanError = dockerfile.reason;
         return result;
       }
       const directory = await mkdtemp(join(tmpdir(), 'collector-trivy-'));
       try {
         const path = join(directory, 'Dockerfile');
-        await writeFile(path, content.data, 'utf8');
+        await writeFile(path, dockerfile.content, 'utf8');
         let scan = await this.run(['config', '--severity', 'CRITICAL,HIGH', '--format', 'json', '--quiet', path]);
         if (scan.exitCode !== 0) scan = await this.run(['fs', '--severity', 'CRITICAL,HIGH', '--format', 'json', '--quiet', path]);
         if (scan.exitCode !== 0) {
