@@ -1,4 +1,5 @@
 import type { GitHubApiClient } from './github-api.js';
+import type { CollectorAction } from './contracts.js';
 
 export async function enableSecretScanning(
   client: Pick<GitHubApiClient, 'request'>, owner: string, repo: string,
@@ -12,4 +13,12 @@ export async function enableSecretScanning(
   });
   if (response.kind === 'expected-status') return response.matched;
   throw new Error(response.kind === 'stopped' ? response.reason : 'Unable to enable secret scanning');
+}
+
+export async function collectSecretScanning(
+  action: CollectorAction, mirrorOrganization: string, client: Pick<GitHubApiClient, 'request'>,
+): Promise<boolean> {
+  if (action.secretScanningEnabled === true) return false;
+  action.secretScanningEnabled = await enableSecretScanning(client, mirrorOrganization, action.name);
+  return true;
 }
