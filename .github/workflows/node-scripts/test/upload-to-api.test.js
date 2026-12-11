@@ -131,6 +131,15 @@ test('immutableReleaseObservationsChanged is false when both histories are empty
   assert.strictEqual(immutableReleaseObservationsChanged(existing, candidate), false);
 });
 
+test('example implementation evidence is uploaded even when repoInfo is unchanged', () => {
+  const existing = { repoInfo: { updated_at: '2024-01-01T00:00:00Z' }, actionType: { actionType: 'Node' } };
+  const inspection = { version: 1, status: 'match', sourceCommit: 'abc' };
+  const candidate = { ...existing, actionType: { ...existing.actionType, exampleImplementation: inspection } };
+  assert.strictEqual(needsUpdate(existing, candidate), true);
+  assert.deepStrictEqual(buildActionData(candidate).actionType.exampleImplementation, inspection);
+  assert.strictEqual(needsUpdate(candidate, JSON.parse(JSON.stringify(candidate))), false);
+});
+
 test('immutableReleaseObservationsChanged is true when the candidate has appended a new observation', () => {
   const existing = {
     immutableReleaseObservations: [

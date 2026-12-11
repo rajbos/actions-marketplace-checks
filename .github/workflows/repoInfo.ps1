@@ -1550,6 +1550,15 @@ function GetInfo {
             }
         }
 
+        if (($action.actionType -is [hashtable] -or $action.actionType -is [PSCustomObject]) -and (Test-ExampleInspectionNeeded -action $action) -and -not $global:RateLimitExceeded) {
+            ($owner, $repo) = GetOrgActionInfo($action.name)
+            Write-Host "$i/$max - Inspecting example implementation for [$owner/$repo]"
+            $inspection = Get-ExampleImplementation -owner $owner -repo $repo -accessToken $accessToken -mirrorCommitSha $action.mirrorCommitSha
+            $action.actionType | Add-Member -Name exampleImplementation -Value $inspection -MemberType NoteProperty -Force
+            $i++ | Out-Null
+            $repoHadUpdates = $true
+        }
+
         # store funding information
         $hasFundingField = Get-Member -inputobject $action -name "fundingInfo" -Membertype Properties
         if (!$hasFundingField) {

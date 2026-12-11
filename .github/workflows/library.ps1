@@ -42,6 +42,7 @@ Write-Host "secretScanningAlertsFile location: [$secretScanningAlertsFile]"
 
 . "$PSScriptRoot/get-github-app-token.ps1"
 . "$PSScriptRoot/github-app-token-manager.ps1"
+. "$PSScriptRoot/example-implementation.ps1"
 
 $script:GitHubAppTokenManagerInstance = $null
 
