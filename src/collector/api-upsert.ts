@@ -32,6 +32,11 @@ function isApiAction(value: unknown): value is ApiAction {
     typeof action.name === 'string' && action.name.trim().length > 0;
 }
 
+export function projectApiAction(action: CollectorAction): ApiAction {
+  if (!isApiAction(action)) throw new Error('Action owner and name are required for API projection');
+  return structuredClone(uploader.buildActionData(action, null));
+}
+
 function updatedAt(action: ApiAction): number {
   const info = action.repoInfo;
   if (!info || typeof info !== 'object' || Array.isArray(info) || !('updated_at' in info) ||

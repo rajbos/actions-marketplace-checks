@@ -102,8 +102,11 @@ safety. No client, lock, or workflow integration is provided; do not use it
 against production data.
 The separate experimental conditional API client and three-way merge target
 backend routes that are not yet deployed or verified end-to-end. Their baseline
-must be the authoritative stored payload from which the proposed update was
-derived; supplying a stale or unrelated baseline invalidates the merge.
+must be the exact source payload from which the proposed update was derived:
+either an authoritative API payload or the projected status snapshot captured
+before that same collection. Supplying an unrelated baseline invalidates the
+merge. A projected status baseline uploads only changes since that snapshot;
+it does not backfill older differences with the API.
 Conflicting changes, removed fields, null replacements of known values, and
 array changes other than append-only immutable history are refused. This means
 ordinary tag and release list updates are not supported yet. No workflow uses

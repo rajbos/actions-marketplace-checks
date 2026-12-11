@@ -1,11 +1,41 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conditionalUpsertAction, type ConditionalAction, type ConditionalActionClient } from '../src/collector/conditional-api-upsert.js';
+import { conditionalUpsertAction, projectStatusApiUpdate, type ConditionalAction, type ConditionalActionClient } from '../src/collector/conditional-api-upsert.js';
 
 const base: ConditionalAction = {
   owner: 'o', name: 'r', description: 'old', repoInfo: { stars: 1 },
   immutableReleaseObservations: [{ id: 1 }],
 };
+
+test('projects a pre-collection status baseline and preserves API-only fields', async () => {
+  const before = { owner: 'o', name: 'r', repoInfo: { stars: 1 }, description: 'old', sourceOnly: 'ignored' };
+  const after = { ...before, repoInfo: { stars: 2 } };
+  const update = projectStatusApiUpdate(before, after);
+  before.repoInfo.stars = 99;
+  assert.deepEqual(update.baseline.repoInfo, { stars: 1 });
+  const result = await conditionalUpsertAction(update.baseline, update.proposed, {
+    async read() { return { kind: 'found', payload: { owner: 'o', name: 'r', repoInfo: { stars: 1, future: 'keep' }, description: 'newer', apiOnly: true }, etag: '"2"' }; },
+    async write(payload) {
+      assert.deepEqual(payload.repoInfo, { stars: 2, future: 'keep' });
+      assert.equal(payload.description, 'newer');
+      assert.equal(payload.apiOnly, true);
+      return 'written';
+    },
+  });
+  assert.equal(result.kind, 'written');
+});
+
+test('projected updates reject API changes to a field changed by collection', async () => {
+  const update = projectStatusApiUpdate(
+    { owner: 'o', name: 'r', description: 'old' },
+    { owner: 'o', name: 'r', description: 'collector' },
+  );
+  const result = await conditionalUpsertAction(update.baseline, update.proposed, {
+    async read() { return { kind: 'found', payload: { owner: 'o', name: 'r', description: 'api' }, etag: '"2"' }; },
+    async write() { throw new Error('Unexpected write'); },
+  });
+  assert.equal(result.kind, 'conflict');
+});
 
 test('merges independent authoritative changes and uses the fresh ETag', async () => {
   const proposed = { ...base, description: 'new' };

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { projectApiAction } from './api-upsert.js';
 import type { CollectorAction } from './contracts.js';
 import { mergeConcurrentStatus } from './concurrent-status-merge.js';
 
@@ -55,9 +56,19 @@ function preservesBaselineFields(before: unknown, after: unknown, path = ''): bo
     preservesBaselineFields(previous[key], next[key], path ? `${path}.${key}` : key));
 }
 
+export function projectStatusApiUpdate(
+  statusBefore: CollectorAction, statusAfter: CollectorAction,
+): { baseline: ConditionalAction; proposed: ConditionalAction } {
+  const baseline = projectApiAction(statusBefore);
+  const proposed = projectApiAction(statusAfter);
+  if (!sameIdentity(baseline, proposed)) throw new Error('Status action identity changed during collection');
+  return { baseline, proposed };
+}
+
 /**
- * The baseline must be the authoritative API payload from which proposed was
- * derived. A null baseline asserts that this action was previously absent.
+ * The baseline must be the unmodified source from which proposed was derived,
+ * either an authoritative payload or a consistent pre-collection projection.
+ * A null baseline asserts that this action was previously absent.
  */
 export async function conditionalUpsertAction(
   baseline: ConditionalAction | null,
