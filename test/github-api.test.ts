@@ -177,6 +177,16 @@ test('expiring tokens rotate before requesting and stop if no safe token remains
   assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
 });
 
+test('external authenticated operations use a safely rotated token and honor a sticky stop', async () => {
+  const expiring = app('1', 'token-1', 500, 0, 15);
+  const client = createClient(async () => { throw new Error('must not request'); },
+    [expiring, app('2', 'token-2', 300, 0, 30)]);
+  assert.equal(await client.withAccessToken(async (token) => token), 'token-2');
+  const stopped = createClient(async () => { throw new Error('must not request'); }, [expiring]);
+  await assert.rejects(stopped.withAccessToken(async () => 'unexpected'), /expire within 15 minutes/);
+  await assert.rejects(stopped.withAccessToken(async () => 'unexpected'), /expire within 15 minutes/);
+});
+
 test('caches proactive App overview for two minutes', async () => {
   let timestamp = now.getTime();
   let overviews = 0;

@@ -111,6 +111,16 @@ export class GitHubApiClient {
     return this.haltReason;
   }
 
+  async withAccessToken<T>(operation: (token: string) => Promise<T>): Promise<T> {
+    if (this.haltReason !== null) throw new Error(this.haltReason);
+    const expirationError = await this.checkExpiration();
+    if (expirationError) {
+      this.stop(expirationError);
+      throw new Error(expirationError);
+    }
+    return operation(this.token);
+  }
+
   private stop(reason: string): GitHubResult {
     this.haltReason = reason;
     return { kind: 'stopped', reason };
