@@ -19,6 +19,11 @@ files and checkpoints its explicit status file. Its CLI requires an assertion
 that an external lock is held; this does not acquire a lock. It is not wired
 into a workflow and must not be used on production inputs before integration
 and parity are verified.
+The experimental AI-description runner and loopback-only Ollama adapter are
+also disconnected from workflows and require the same external-lock assertion.
+Unlike the PowerShell path, failed source fetches or model generation do not
+mark a record checked or erase an existing description; they remain eligible
+for retry.
 
 The experimental local version refresh also requires exclusive access to its
 status file for the entire read/refresh/write operation; it does not acquire a lock.
