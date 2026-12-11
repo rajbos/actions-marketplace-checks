@@ -6,11 +6,13 @@ Goal: Run checks on actions in the marketplace: I have a private datasource of a
 
 The TypeScript collector in `src/collector/` is **under construction** and is not
 wired into production workflows. It currently contains typed action contracts,
-dependent-page parsing and observation handling, action-definition retry
-decisions, App JWT signing and token-manager primitives, immutable-release
-history and coverage calculations, mirror chunk selection, partial-status
-merging, and blob transfer primitives with an injected transport. The existing
-PowerShell implementation remains authoritative.
+dependent-page parsing and observation handling, action-definition parsing and
+retry decisions, App JWT signing and token-manager primitives, rate-limit and
+priority selection, a GitHub client, GraphQL batch requests, tag and release
+retrieval, immutable-release history and coverage calculations, mirror chunk
+selection, partial-status merging, and blob transfer primitives with an injected
+transport. These components are not yet integrated into a complete collector;
+the existing PowerShell implementation remains authoritative.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
@@ -39,9 +41,9 @@ paths are migrated and checked together:
   `update-mirrors*.ps1`, `functions*.ps1`, the description workflows, and
   their workflow callers must retain compatible behavior during migration.
 
-Offline tests cover only the migrated components; dependent-page and
-immutable-release fixtures are also compared directly with the PowerShell
-functions. They do not establish
+Offline tests cover only the migrated components; selected dependent-page,
+immutable-release, priority, rate-limit and action-definition decisions are
+also compared directly with the PowerShell functions. They do not establish
 end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
 Do not switch production callers until the connected paths and data contracts
 have been ported and verified together.

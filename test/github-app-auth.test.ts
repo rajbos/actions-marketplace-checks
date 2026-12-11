@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createVerify, generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
-import { createAppJwt, getInstallationToken, GitHubAppTokenManager } from '../src/collector/github-app-auth.js';
+import { appApiTransport, createAppJwt, getInstallationToken, GitHubAppTokenManager } from '../src/collector/github-app-auth.js';
 
 test('App JWT signs the expected five-minute claims with RS256', () => {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -82,4 +82,17 @@ test('installation lookup rejects off-host links and missing tokens', async () =
   await assert.rejects(getInstallationToken(async (request) => request.method === 'GET'
     ? { status: 200, body: [{ id: 1, account: { login: 'example' } }] }
     : { status: 201, body: {} }, credential, 'example', now), /did not include a token/);
+});
+
+test('App transport forwards bearer authentication and parses the response', async () => {
+  const adapter = appApiTransport(async (request) => {
+    assert.equal(request.headers.Authorization, 'Bearer signed-jwt');
+    assert.equal(request.headers['Content-Type'], 'application/json');
+    assert.equal(request.body, '{"repositories":["one"]}');
+    return { status: 201, body: '{"token":"value"}', headers: { Link: '<https://api.github.com/next>; rel="next"' } };
+  });
+  assert.deepEqual(await adapter({
+    method: 'POST', url: 'https://api.github.com/app/installations/1/access_tokens',
+    jwt: 'signed-jwt', body: { repositories: ['one'] },
+  }), { status: 201, body: { token: 'value' }, link: '<https://api.github.com/next>; rel="next"' });
 });

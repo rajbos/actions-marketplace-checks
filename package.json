@@ -12,7 +12,8 @@
     "test": "pnpm build && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "entities": "6.0.1"
+    "entities": "6.0.1",
+    "yaml": "2.8.2"
   },
   "devDependencies": {
     "@types/node": "22.19.15",

@@ -1,0 +1,249 @@
+import { RateLimitCoordinator, selectBestApp, type AppRateLimit } from './rate-limit.js';
+
+export interface GitHubHttpRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+export interface GitHubHttpResponse {
+  status: number;
+  headers: Record<string, string | undefined>;
+  body: string;
+}
+
+export type GitHubTransport = (request: GitHubHttpRequest) => Promise<GitHubHttpResponse>;
+
+export const fetchGitHub: GitHubTransport = async (request) => {
+  apiUrl(request.url);
+  const init: RequestInit = { method: request.method, headers: request.headers, redirect: 'manual' };
+  if (request.body !== undefined) init.body = request.body;
+  const response = await fetch(request.url, init);
+  return {
+    status: response.status,
+    headers: Object.fromEntries(response.headers.entries()),
+    body: await response.text(),
+  };
+};
+
+export interface GitHubRequest {
+  method: string;
+  url: string;
+  body?: string;
+  etag?: string;
+  conditional?: boolean;
+  maxResultCount?: number;
+  maxRetries?: number;
+  waitForRateLimit?: boolean;
+  expectedStatus?: number;
+}
+
+export type GitHubResult =
+  | { kind: 'success'; data: unknown; etag: string | null }
+  | { kind: 'not-modified'; etag: string | null }
+  | { kind: 'expected-status'; matched: boolean }
+  | { kind: 'error'; status: number; message: string; url: string }
+  | { kind: 'stopped'; reason: string };
+
+export interface GitHubClientDependencies {
+  transport: GitHubTransport;
+  overview: () => Promise<readonly AppRateLimit[]>;
+  wait: (seconds: number) => Promise<void>;
+  now: () => Date;
+  report: (message: string) => void;
+}
+
+function header(headers: Record<string, string | undefined>, name: string): string | undefined {
+  return Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+}
+
+function apiUrl(value: string): string {
+  const url = new URL(value.startsWith('https://') ? value : `https://api.github.com/${value.replace(/^\//, '')}`);
+  if (url.protocol !== 'https:' || !['api.github.com', 'raw.githubusercontent.com'].includes(url.hostname) ||
+      url.port || url.username || url.password) {
+    throw new Error('Unsupported GitHub API URL');
+  }
+  return url.toString();
+}
+
+function nextPage(link: string | undefined): string | null {
+  if (!link) return null;
+  for (const section of link.split(',')) {
+    const match = /<([^>]+)>;\s*rel="next"/i.exec(section);
+    if (match) return apiUrl(match[1]!);
+  }
+  return null;
+}
+
+function errorMessage(body: string): string {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === 'object' && 'message' in parsed && typeof parsed.message === 'string') return parsed.message;
+  } catch {
+    return 'Unknown error';
+  }
+  return 'Unknown error';
+}
+
+export class GitHubApiClient {
+  private readonly rate = new RateLimitCoordinator();
+  private cachedOverview: readonly AppRateLimit[] | null = null;
+  private overviewAt = 0;
+
+  constructor(
+    private token: string,
+    private readonly jobStartedAt: Date,
+    private readonly dependencies: GitHubClientDependencies,
+  ) {
+    if (!token.trim()) throw new Error('GitHub access token is required');
+    if (!Number.isFinite(jobStartedAt.getTime())) throw new Error('Invalid job start time');
+  }
+
+  private async overview(refresh = false): Promise<readonly AppRateLimit[]> {
+    const now = this.dependencies.now().getTime();
+    if (refresh || this.cachedOverview === null || now - this.overviewAt >= 120_000) {
+      this.cachedOverview = await this.dependencies.overview();
+      this.overviewAt = now;
+    }
+    return this.cachedOverview;
+  }
+
+  private async checkExpiration(): Promise<string | null> {
+    const apps = await this.overview();
+    const current = apps.find((app) => app.token === this.token);
+    if (current?.minutesUntilExpiration != null && current.minutesUntilExpiration <= 15) {
+      const replacement = selectBestApp(apps, this.rate.tried);
+      if (!replacement || replacement.token === this.token || !replacement.token.trim()) {
+        return 'All available GitHub App tokens expire within 15 minutes';
+      }
+      this.rate.markAttempted(current);
+      this.token = replacement.token;
+      this.cachedOverview = null;
+    }
+    return null;
+  }
+
+  private async planRateLimit(fallbackSeconds: number | null): Promise<string | null> {
+    const apps = await this.overview(true);
+    const remaining = 3600 - (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000;
+    if (apps.length === 0 && fallbackSeconds !== null && fallbackSeconds > 0) {
+      if (fallbackSeconds > 1200 || fallbackSeconds > remaining) return 'Rate-limit reset exceeds job limits';
+      await this.dependencies.wait(fallbackSeconds);
+      this.cachedOverview = null;
+      return null;
+    }
+    const plan = this.rate.planExhausted(apps, remaining);
+    if (plan.kind === 'stop') return plan.reason;
+    if (plan.kind === 'switch') {
+      this.rate.markAttempted(plan.app);
+      this.token = plan.app.token;
+      this.cachedOverview = null;
+      return null;
+    }
+    await this.dependencies.wait(plan.seconds);
+    this.rate.resetAfterWait();
+    this.cachedOverview = null;
+    return null;
+  }
+
+  async request(options: GitHubRequest): Promise<GitHubResult> {
+    if (!options.url) throw new Error('GitHub API URL is required');
+    const maxRetries = options.maxRetries ?? 10;
+    const maxCount = options.maxResultCount ?? 0;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || !Number.isInteger(maxCount) || maxCount < 0) {
+      throw new Error('Invalid GitHub API retry or pagination limit');
+    }
+    let url: string | null = apiUrl(options.url);
+    let retries = 0;
+    let backoff = 5;
+    let data: unknown = undefined;
+    let firstEtag: string | null = null;
+    let pageCount = 0;
+    const visited = new Set<string>();
+    while (url) {
+      if (visited.has(url)) return { kind: 'stopped', reason: 'GitHub pagination loop detected' };
+      const expirationError = await this.checkExpiration();
+      if (expirationError) return { kind: 'stopped', reason: expirationError };
+      const headers: Record<string, string> = {
+        Authorization: `Basic ${Buffer.from(`x:${this.token}`, 'ascii').toString('base64')}`,
+        'User-Agent': 'actions-marketplace-checks',
+      };
+      if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+      if (pageCount === 0 && options.conditional && options.etag) headers['If-None-Match'] = options.etag;
+      const request: GitHubHttpRequest = { method: options.method, url, headers };
+      if (options.body !== undefined && !['GET', 'DELETE'].includes(options.method.toUpperCase())) request.body = options.body;
+      let response: GitHubHttpResponse;
+      try {
+        response = await this.dependencies.transport(request);
+      } catch {
+        this.dependencies.report(`GitHub request failed for ${new URL(url).pathname}`);
+        return { kind: 'error', status: 0, message: 'GitHub transport failed', url };
+      }
+      if (response.status === 304 && options.conditional && pageCount === 0) {
+        return { kind: 'not-modified', etag: options.etag ?? null };
+      }
+      const message = errorMessage(response.body);
+      const isPrimary = message.startsWith('API rate limit exceeded for user ID') ||
+        message.startsWith('API rate limit exceeded for installation ID') || response.status === 429;
+      const isSecondary = message.startsWith('You have exceeded a secondary rate limit') ||
+        message === 'was submitted too quickly';
+      const remainingHeader = header(response.headers, 'x-ratelimit-remaining');
+      const resetHeader = header(response.headers, 'x-ratelimit-reset');
+      const nowSeconds = this.dependencies.now().getTime() / 1000;
+      const isExhausted = remainingHeader !== undefined && Number(remainingHeader) === 0 &&
+        resetHeader !== undefined && Number(resetHeader) > nowSeconds;
+      if (isPrimary || isSecondary || isExhausted) {
+        if (options.waitForRateLimit === false) {
+          if (isPrimary || isSecondary) return { kind: 'stopped', reason: 'GitHub rate limit reached' };
+        } else {
+          if (retries++ >= maxRetries) return { kind: 'stopped', reason: 'GitHub API retry limit exceeded' };
+          if (isSecondary) {
+            const seconds = message === 'was submitted too quickly' ? backoff : backoff === 5 ? 120 : backoff * 2;
+            if (seconds > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + seconds > 3600) {
+              return { kind: 'stopped', reason: 'GitHub rate-limit wait exceeds job limits' };
+            }
+            await this.dependencies.wait(seconds);
+            backoff = message === 'was submitted too quickly' ? seconds * 2 : seconds;
+          } else {
+            const fallback = response.status >= 400 && resetHeader && Number(resetHeader) > nowSeconds
+              ? Number(resetHeader) - nowSeconds
+              : message.startsWith('API rate limit exceeded for installation ID') ? 60 : null;
+            const error = await this.planRateLimit(fallback);
+            if (error) return { kind: 'stopped', reason: error };
+          }
+          continue;
+        }
+      }
+      if (options.expectedStatus !== undefined) return { kind: 'expected-status', matched: response.status === options.expectedStatus };
+      if (response.status < 200 || response.status >= 300) {
+        this.dependencies.report(`GitHub request failed with HTTP ${response.status} for ${new URL(url).pathname}`);
+        return { kind: 'error', status: response.status, message, url };
+      }
+      let page: unknown;
+      if (new URL(url).hostname === 'raw.githubusercontent.com') {
+        page = response.body;
+      } else {
+        try {
+          page = JSON.parse(response.body);
+        } catch {
+          this.dependencies.report(`Invalid GitHub JSON response for ${new URL(url).pathname}`);
+          return { kind: 'error', status: response.status, message: 'Invalid GitHub JSON response', url };
+        }
+      }
+      if (pageCount === 0) {
+        data = page;
+        firstEtag = header(response.headers, 'etag') ?? null;
+      } else if (Array.isArray(data) && Array.isArray(page)) {
+        data.push(...page);
+      } else {
+        return { kind: 'error', status: response.status, message: 'Invalid GitHub pagination response', url };
+      }
+      visited.add(url);
+      pageCount++;
+      if (maxCount && Array.isArray(data) && data.length > maxCount) break;
+      url = nextPage(header(response.headers, 'link'));
+    }
+    return { kind: 'success', data, etag: firstEtag };
+  }
+}

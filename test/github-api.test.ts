@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { GitHubApiClient, type GitHubClientDependencies, type GitHubHttpRequest, type GitHubHttpResponse } from '../src/collector/github-api.js';
+import type { AppRateLimit } from '../src/collector/rate-limit.js';
+
+const now = new Date('2026-01-01T00:00:00Z');
+const app = (appId: string, token: string, remaining: number, waitSeconds = 0, minutesUntilExpiration = 60): AppRateLimit =>
+  ({ appId, token, remaining, waitSeconds, minutesUntilExpiration });
+const success = (body: string, headers: GitHubHttpResponse['headers'] = {}): GitHubHttpResponse => ({ status: 200, body, headers });
+const rateError = (headers: GitHubHttpResponse['headers'] = {}): GitHubHttpResponse =>
+  ({ status: 403, body: '{"message":"API rate limit exceeded for installation ID"}', headers });
+
+function createClient(
+  transport: GitHubClientDependencies['transport'],
+  overview: AppRateLimit[] = [],
+  waits: number[] = [],
+  reports: string[] = [],
+): GitHubApiClient {
+  return new GitHubApiClient('token-1', now, {
+    transport,
+    overview: async () => overview,
+    wait: async (seconds) => { waits.push(seconds); },
+    now: () => now,
+    report: (message) => { reports.push(message); },
+  });
+}
+
+test('preserves conditional request shape and does not retry 304', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const client = createClient(async (request) => {
+    requests.push(request);
+    return { status: 304, body: '', headers: {} };
+  });
+  assert.deepEqual(await client.request({ method: 'GET', url: '/repos/a/b', conditional: true, etag: '"old"' }),
+    { kind: 'not-modified', etag: '"old"' });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0]!.headers['If-None-Match'], '"old"');
+  assert.equal(requests[0]!.headers.Authorization, `Basic ${Buffer.from('x:token-1').toString('base64')}`);
+});
+
+test('paginates without forwarding ETag and retains the first response ETag', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const client = createClient(async (request) => {
+    requests.push(request);
+    return requests.length === 1
+      ? success('[{"id":1},{"id":2}]', { ETag: '"new"', Link: '<https://api.github.com/repos/a/b?page=2>; rel="next"' })
+      : success('[{"id":3}]');
+  });
+  assert.deepEqual(await client.request({ method: 'GET', url: 'repos/a/b', conditional: true, etag: '"old"' }),
+    { kind: 'success', data: [{ id: 1 }, { id: 2 }, { id: 3 }], etag: '"new"' });
+  assert.equal(requests[1]!.headers['If-None-Match'], undefined);
+});
+
+test('later page errors are returned as errors rather than incomplete success', async () => {
+  let calls = 0;
+  const messages: string[] = [];
+  const client = createClient(async () => ++calls === 1
+    ? success('[{"id":1}]', { Link: '<https://api.github.com/repos/a/b?page=2>; rel="next"' })
+    : { status: 404, headers: {}, body: '{"message":"Not Found"}' }, [], [], messages);
+  assert.deepEqual(await client.request({ method: 'GET', url: 'repos/a/b' }),
+    { kind: 'error', status: 404, message: 'Not Found', url: 'https://api.github.com/repos/a/b?page=2' });
+  assert.equal(messages.length, 1);
+});
+
+test('rate-limit retries switch Apps and retain method, body and conditional headers', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const client = createClient(async (request) => {
+    requests.push(request);
+    return requests.length === 1 ? rateError() : success('{"ok":true}');
+  }, [app('1', 'token-1', 0, 60), app('2', 'token-2', 500)]);
+  assert.deepEqual(await client.request({ method: 'POST', url: 'repos/a/b', body: '{"hello":1}', conditional: true, etag: '"old"' }),
+    { kind: 'success', data: { ok: true }, etag: null });
+  assert.equal(requests[1]!.headers.Authorization, `Basic ${Buffer.from('x:token-2').toString('base64')}`);
+  assert.equal(requests[1]!.body, '{"hello":1}');
+  assert.equal(requests[1]!.headers['If-None-Match'], '"old"');
+});
+
+test('rate-limit waits are bounded, use earliest exhausted App, and retry same page', async () => {
+  const waits: number[] = [];
+  let calls = 0;
+  const client = createClient(async () => ++calls === 1 ? rateError() : success('[]'),
+    [app('1', 'token-1', 0, 600), app('2', 'token-2', 0, 300)], waits);
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(waits, [300]);
+  const stopped = createClient(async () => rateError(), [app('1', 'token-1', 0, 1201)], waits);
+  assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
+  assert.deepEqual(waits, [300]);
+});
+
+test('rate-limit fallback and retry bounds handle missing App overview', async () => {
+  let calls = 0;
+  const waits: number[] = [];
+  const client = createClient(async () => ++calls === 1 ? rateError() : success('{}'), [], waits);
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(waits, [60]);
+  const limited = createClient(async () => rateError(), [app('1', 'token-1', 0, 1)]);
+  assert.deepEqual(await limited.request({ method: 'GET', url: 'repos/a/b', maxRetries: 0 }),
+    { kind: 'stopped', reason: 'GitHub API retry limit exceeded' });
+});
+
+test('expiring tokens rotate before requesting and stop if no safe token remains', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const expiring = app('1', 'token-1', 500, 0, 15);
+  const client = createClient(async (request) => { requests.push(request); return success('{}'); },
+    [expiring, app('2', 'token-2', 300, 0, 30)]);
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.equal(requests[0]!.headers.Authorization, `Basic ${Buffer.from('x:token-2').toString('base64')}`);
+  const stopped = createClient(async () => { throw new Error('must not request'); }, [expiring]);
+  assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
+});
+
+test('caches proactive App overview for two minutes', async () => {
+  let timestamp = now.getTime();
+  let overviews = 0;
+  const client = new GitHubApiClient('token-1', now, {
+    transport: async () => success('{}'),
+    overview: async () => { overviews++; return []; },
+    wait: async () => {},
+    now: () => new Date(timestamp),
+    report: () => {},
+  });
+  await client.request({ method: 'GET', url: 'repos/a/b' });
+  timestamp += 119_000;
+  await client.request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(overviews, 1);
+  timestamp += 1_000;
+  await client.request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(overviews, 2);
+});
+
+test('blocks untrusted links and propagates malformed data explicitly', async () => {
+  const client = createClient(async () => success('[]', { link: '<https://example.test/x>; rel="next"' }));
+  await assert.rejects(client.request({ method: 'GET', url: 'repos/a/b' }), /Unsupported GitHub API URL/);
+  const malformed = createClient(async () => success('not-json'));
+  assert.equal((await malformed.request({ method: 'GET', url: 'repos/a/b' })).kind, 'error');
+  await assert.rejects(client.request({ method: 'GET', url: 'https://example.test/x' }), /Unsupported GitHub API URL/);
+});

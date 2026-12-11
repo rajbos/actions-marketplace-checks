@@ -1,4 +1,5 @@
 import { createSign } from 'node:crypto';
+import type { GitHubTransport } from './github-api.js';
 
 export interface AppCredential {
   appId: string;
@@ -33,6 +34,30 @@ export interface InstallationToken {
 }
 
 type AppApi = (request: AppApiRequest) => Promise<AppApiResponse>;
+
+export function appApiTransport(transport: GitHubTransport): AppApi {
+  return async (request) => {
+    const response = await transport({
+      method: request.method,
+      url: request.url,
+      headers: {
+        Authorization: `Bearer ${request.jwt}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'actions-marketplace-checks',
+        ...(request.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(request.body ? { body: JSON.stringify(request.body) } : {}),
+    });
+    let body: unknown;
+    try {
+      body = JSON.parse(response.body);
+    } catch {
+      throw new Error('Invalid GitHub App API response');
+    }
+    const link = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'link')?.[1];
+    return link === undefined ? { status: response.status, body } : { status: response.status, body, link };
+  };
+}
 
 function objectValue(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
