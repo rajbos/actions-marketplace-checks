@@ -14,6 +14,11 @@ experimental local collection and consolidation entrypoints. The existing
 PowerShell implementation remains authoritative:
 the TypeScript collector is not yet a verified replacement.
 
+The experimental description-backfill core selects known action definition
+files and checkpoints through an injected callback. It is not wired into a
+workflow; its six-hour job and authentication lifecycle still need integration
+with the shared client's rate-limit budget before it can replace PowerShell.
+
 The experimental local version refresh also requires exclusive access to its
 status file for the entire read/refresh/write operation; it does not acquire a lock.
 
