@@ -7,6 +7,9 @@ test('extracts repository coordinates and removes duplicate owner prefixes', () 
   assert.deepEqual(splitRepositoryUrl('https://github.com/github/github_safe-settings/path'), { owner: 'github', repo: 'safe-settings' });
   assert.deepEqual(splitRepositoryUrl('owner/owner-action/path'), { owner: 'owner', repo: 'action' });
   assert.equal(splitRepositoryUrl('owner'), null);
+  assert.equal(splitRepositoryUrl('https://example.test/owner/repo'), null);
+  assert.equal(splitRepositoryUrl('http://github.com/owner/repo'), null);
+  assert.equal(splitRepositoryUrl('https://user@github.com/owner/repo'), null);
 });
 
 test('merges case-insensitively without overwriting existing verified values', async () => {

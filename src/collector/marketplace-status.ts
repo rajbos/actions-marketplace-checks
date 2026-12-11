@@ -7,7 +7,7 @@ function keyFor(item: MarketplaceAction, name: string): string | undefined {
   return Object.keys(item).find((key) => key.toLowerCase() === name.toLowerCase());
 }
 
-function valueFor(item: MarketplaceAction, name: string): unknown {
+export function valueFor(item: MarketplaceAction, name: string): unknown {
   const key = keyFor(item, name);
   return key === undefined ? undefined : item[key];
 }
@@ -24,7 +24,9 @@ export function splitRepositoryUrl(value: string): { owner: string; repo: string
   let path = value;
   if (/^https?:\/\//i.test(value)) {
     try {
-      path = new URL(value).pathname;
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.port) return null;
+      path = url.pathname;
     } catch {
       return null;
     }

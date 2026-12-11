@@ -79,6 +79,11 @@ wired into production. Creation relies on API rate-limit responses rather than
 the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.
+Experimental marketplace chunk selection and mirror creation orchestration
+reject ambiguous or duplicate action keys instead of using the last matching
+entry. The local creation runner requires externally held status and failure
+locks, and its two state files are not updated transactionally. These components
+are not wired into the production mirror-creation workflow.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation; it also requires external locking for shared status and queue files.
