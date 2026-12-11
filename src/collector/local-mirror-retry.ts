@@ -3,7 +3,7 @@ import { readMirrorRetryQueue, writeMirrorRetryQueue } from './mirror-retry-queu
 import type { MirrorUpdateDependencies } from './mirror-update.js';
 
 export async function runLocalMirrorRetries(
-  path: string, limit: number, dependencies: Pick<MirrorUpdateDependencies, 'sync' | 'create' | 'now' | 'report'>,
+  path: string, limit: number, dependencies: Pick<MirrorUpdateDependencies, 'sync' | 'create' | 'now' | 'report' | 'stoppedReason'>,
 ): ReturnType<typeof processMirrorRetries> {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid retry limit');
   const queue = await readMirrorRetryQueue(path);

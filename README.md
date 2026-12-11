@@ -71,9 +71,10 @@ an external lock across its read/modify/write cycle.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation; it also requires external locking for shared status and queue files.
-The opt-in mirror update CLI can create repositories and push changes. Its
-`--exclusive-lock-held` flag is an assertion by the caller, not a lock; do
-not use it against production inputs before migration and integration are verified.
+The opt-in mirror update and retry CLIs can create repositories and push
+changes. Their `--exclusive-lock-held` flag is an assertion by the caller, not
+a lock; do not use them against production inputs before migration and
+integration are verified.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.

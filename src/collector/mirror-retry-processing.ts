@@ -4,8 +4,8 @@ import type { MirrorUpdateDependencies } from './mirror-update.js';
 
 export async function processMirrorRetries(
   queue: MirrorRetryEntry[], limit: number,
-  dependencies: Pick<MirrorUpdateDependencies, 'sync' | 'create' | 'now' | 'report'>,
-): Promise<{ processed: number; succeeded: number; failed: number; skipped: number; remaining: number }> {
+  dependencies: Pick<MirrorUpdateDependencies, 'sync' | 'create' | 'now' | 'report' | 'stoppedReason'>,
+): Promise<{ processed: number; succeeded: number; failed: number; skipped: number; remaining: number; stopped: string | null }> {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid retry limit');
   const now = dependencies.now();
   if (!Number.isFinite(now.getTime())) throw new Error('Invalid retry time');
@@ -13,8 +13,14 @@ export async function processMirrorRetries(
     const when = Date.parse(item.nextAttempt);
     return !Number.isFinite(when) || when <= now.getTime();
   }).slice(0, limit);
-  const summary = { processed: 0, succeeded: 0, failed: 0, skipped: 0, remaining: 0 };
+  const summary: { processed: number; succeeded: number; failed: number; skipped: number; remaining: number; stopped: string | null } =
+    { processed: 0, succeeded: 0, failed: 0, skipped: 0, remaining: 0, stopped: null };
   for (const item of ready) {
+    const stopped = dependencies.stoppedReason?.();
+    if (stopped) {
+      summary.stopped = stopped;
+      break;
+    }
     if (!queue.includes(item)) continue;
     summary.processed++;
     const upstream = getUpstreamCoordinates(item.name);
@@ -43,5 +49,6 @@ export async function processMirrorRetries(
     summary.failed++;
   }
   summary.remaining = queue.length;
+  summary.stopped ??= dependencies.stoppedReason?.() ?? null;
   return summary;
 }
