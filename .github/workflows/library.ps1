@@ -3836,6 +3836,80 @@ function Test-ImmutableReleasesNeedsRefresh {
     }
 }
 
+function Get-DependentsRefreshPriority {
+    Param ( $action )
+
+    if ($null -eq $action.dependents -or
+        "$($action.dependents.dependents)" -notmatch '^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$' -or
+        !$action.dependents.dependentsLastUpdated) {
+        return 30
+    }
+
+    try {
+        if (((Get-Date) - [datetime]$action.dependents.dependentsLastUpdated).Days -gt 7) {
+            return 20
+        }
+    }
+    catch {
+        return 30
+    }
+    return 0
+}
+
+function Test-ActionDefinitionRetryRevisionChanged {
+    Param ( $action )
+
+    $previous = $action.actionDefinitionRetry.repoUpdatedAt
+    $current = $action.mirrorLastUpdated
+    if ($null -eq $current) { return $false }
+    if ($null -eq $previous) { return $true }
+    try {
+        return ([datetime]$previous).ToUniversalTime() -ne ([datetime]$current).ToUniversalTime()
+    }
+    catch {
+        return "$previous" -ne "$current"
+    }
+}
+
+function Test-ActionDefinitionRetryDue {
+    Param ( $action )
+
+    $retry = $action.actionDefinitionRetry
+    if ($null -eq $retry) {
+        return $action.actionType.actionType -eq 'Error downloading file'
+    }
+    if (Test-ActionDefinitionRetryRevisionChanged -action $action) {
+        return $true
+    }
+    if ([int]$retry.attempts -ge 3) {
+        return $false
+    }
+    try {
+        return ([datetime]::UtcNow - ([datetime]$retry.lastAttempt).ToUniversalTime()).TotalHours -ge 24
+    }
+    catch {
+        return $true
+    }
+}
+
+function Set-ActionDefinitionRetryFailure {
+    Param ( $action )
+
+    $attempts = 0
+    $repoUpdatedAt = $action.mirrorLastUpdated
+    if ($null -ne $action.actionDefinitionRetry -and -not (Test-ActionDefinitionRetryRevisionChanged -action $action)) {
+        $attempts = [int]$action.actionDefinitionRetry.attempts
+        if ($null -eq $repoUpdatedAt) {
+            $repoUpdatedAt = $action.actionDefinitionRetry.repoUpdatedAt
+        }
+    }
+    $action | Add-Member -Name actionDefinitionRetry -MemberType NoteProperty -Force -Value @{
+        attempts = $attempts + 1
+        lastAttempt = [datetime]::UtcNow
+        repoUpdatedAt = $repoUpdatedAt
+    }
+}
+
 function Get-RepoPriorityScore {
     Param (
         $action
@@ -3855,7 +3929,11 @@ function Get-RepoPriorityScore {
     }
 
     $hasActionType = Get-Member -inputobject $action -name "actionType" -Membertype Properties
-    if (!$hasActionType -or ($null -eq $action.actionType.actionType)) {
+    if ((!$hasActionType -or ($null -eq $action.actionType.actionType)) -and
+        ($null -eq $action.actionDefinitionRetry -or (Test-ActionDefinitionRetryDue -action $action))) {
+        $score += 80
+    }
+    elseif (Test-ActionDefinitionRetryDue -action $action) {
         $score += 80
     }
 
@@ -3884,19 +3962,9 @@ function Get-RepoPriorityScore {
         $score += 40
     }
 
-    $hasDependents = Get-Member -inputobject $action -name "dependents" -Membertype Properties
-    if (!$hasDependents) {
-        $score += 30
-    }
+    $score += Get-DependentsRefreshPriority -action $action
 
     # Stale data checks (lower priority)
-    if ($hasDependents -and $action.dependents.dependentsLastUpdated) {
-        $daysSinceLastUpdate = ((Get-Date) - $action.dependents.dependentsLastUpdated).Days
-        if ($daysSinceLastUpdate -gt 7) {
-            $score += 20
-        }
-    }
-
     $hasFundingInfo = Get-Member -inputobject $action -name "fundingInfo" -Membertype Properties
     if ($hasFundingInfo -and $action.fundingInfo.lastChecked) {
         $daysSinceLastCheck = ((Get-Date) - $action.fundingInfo.lastChecked).Days

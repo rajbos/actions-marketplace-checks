@@ -11,8 +11,28 @@ const {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  canUploadWithoutDependentLoss,
   buildActionData
 } = require('../src/upload-to-api');
+
+test('dependent observations trigger uploads without a repository update, but unknown values do not', () => {
+  const existing = { owner: 'o', name: 'n', repoInfo: { updated_at: '2025-01-01T00:00:00Z' } };
+  const observed = { ...existing, dependents: { dependents: '0', dependentsLastUpdated: '2025-01-02T00:00:00Z' } };
+  assert.strictEqual(needsUpdate(existing, observed), true);
+  assert.deepStrictEqual(buildActionData(observed).dependents, observed.dependents);
+  assert.strictEqual(needsUpdate(observed, observed), false);
+  assert.strictEqual(needsUpdate(observed, { ...existing, dependents: { dependents: '', dependentsLastUpdated: '2025-01-03T00:00:00Z' } }), false);
+  assert.strictEqual(needsUpdate(observed, existing), false);
+  const refreshed = { ...observed, dependents: { ...observed.dependents, dependentsLastUpdated: '2025-01-03T00:00:00Z' } };
+  assert.strictEqual(needsUpdate(observed, refreshed), true);
+  assert.deepStrictEqual(buildActionData(existing, observed).dependents, observed.dependents);
+  assert.deepStrictEqual(buildActionData({ ...existing, dependents: { dependents: '' } }, observed).dependents, observed.dependents);
+  assert.strictEqual('dependents' in buildActionData({ ...existing, dependents: { dependents: '' } }), false);
+  assert.deepStrictEqual(buildActionData(refreshed, observed).dependents, refreshed.dependents);
+  assert.strictEqual(canUploadWithoutDependentLoss(existing, false), false);
+  assert.strictEqual(canUploadWithoutDependentLoss(existing, true), true);
+  assert.strictEqual(canUploadWithoutDependentLoss(observed, false), true);
+});
 
 test('parseSemverLike parses basic v-prefixed tags', () => {
   const parsed = parseSemverLike('v3.2.1');

@@ -13,6 +13,29 @@ Information being loaded (see the [report workflow](.github/workflows/report.yml
 |Security alerts|Fork the Action and enabling Dependabot (works only for Node actions), then read back the security alerts|
 |Container vulnerabilities|Trivy scan results for Docker-based actions with Dockerfiles, showing Critical and High severity vulnerabilities|
 |Funding information|Checks for FUNDING.yml file in .github folder, parses it to count funding platforms|
+|Dependents|Approximate number of dependent repositories shown by GitHub's dependency graph|
+
+Dependent counts are collected from the upstream repository's public dependents page.
+The optional `dependents` object contains the count as a string (including `"0"`
+when GitHub reports zero) and `dependentsLastUpdated` for the last successful
+observation. Missing data or a failed lookup is unknown, not zero; failures leave
+any previous observation unchanged. GitHub's counts are approximate, may not
+cover all uses, and can refer to a selected package on repositories with multiple
+packages. GitHub page access is separate from the REST API rate limit; lookups
+stop for the current process on HTTP 403 or 429 and resume on a later run.
+Successful dependent observations also trigger API uploads when repository
+metadata has not otherwise changed; unknown observations do not trigger uploads
+or replace an existing observation during an unrelated upload. If the API's
+existing-action list is unavailable, uploads with unknown counts fail safely
+instead of risking replacement of a prior observation. Older zero values
+may include defaults from other sources and cannot be verified retrospectively
+without a fresh observation.
+
+Action-definition download failures preserve existing action type and description.
+There are at most three attempts for the same repository change date, at least
+24 hours apart; a newer repository change resets that budget. Retry state remains
+in the processing status, and historical `Error downloading file` results are
+eligible for the same bounded retry.
 
 ## Container Security Scanning
 

@@ -59,6 +59,7 @@ class StatusJsonSchema {
     
     # Action type information (typically present but can have varied content)
     [object] $actionType  # Also contains optional exampleImplementation inspection evidence
+    [object] $actionDefinitionRetry  # Local retry state for failed action definition downloads
 
     # Short blurb from the action's action.yml (optional, null when not found or not yet parsed)
     [object] $description
