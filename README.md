@@ -6,14 +6,12 @@ Goal: Run checks on actions in the marketplace: I have a private datasource of a
 
 The TypeScript collector in `src/collector/` is **under construction** and is not
 wired into production workflows. It currently contains typed action contracts,
-dependent-page parsing and observation handling, action-definition parsing and
-retry decisions, App JWT signing and token-manager primitives, rate-limit and
-priority selection, a GitHub client, GraphQL batch requests, tag and release
-retrieval, immutable-release history and coverage calculations, mirror chunk
-selection, partial-status merging, repository and funding metadata, and
-streaming blob transfers with a concrete HTTPS transport. These components are
-not yet integrated into a complete collector; the existing PowerShell
-implementation remains authoritative.
+dependent-page observations, action-definition and example-implementation
+inspection, App authentication and rate-limit primitives, GraphQL and REST
+metadata, release history, mirror metadata, container scanning, streaming JSON
+and blob transfers, and experimental local collection and consolidation
+entrypoints. The existing PowerShell implementation remains authoritative:
+the TypeScript collector is not yet a verified replacement.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
@@ -26,9 +24,9 @@ pnpm test
 The collector cannot safely replace PowerShell until the remaining connected
 paths are migrated and checked together:
 
-- `repoInfo.ps1` and `repoInfo-chunk.ps1`, including metadata and GraphQL
-  collection, priority selection, Trivy and secret scanning, persistence,
-  failure propagation, and direct and chunked entrypoints.
+- `repoInfo.ps1` and `repoInfo-chunk.ps1`: verify the integrated collector
+  against all existing behavior, including API retries, time budgets, summary
+  and artifact contracts, Trivy installation, and failure propagation.
 - The transport and collector integration for `dependents.ps1`, including
   sharing the lookup stop state across the process; its API upload behavior
   also spans `api-upsert.ps1` and `node-scripts/upload-to-api.js`.
@@ -38,9 +36,15 @@ paths are migrated and checked together:
   blob reads/writes, retry handling, priority scoring, and partial status merge.
 - The direct and chunked callers in `repoInfo.yml` and `analyze.yml`, including
   artifact handling, always-run consolidation, concurrent status updates, and
-  API upload. Shared library consumers such as `releaseInfo-refresh.ps1`,
+  API upload. The experimental conflict-aware consolidation requires a shared
+  baseline and an external lock across its read/merge/write cycle; it is not
+  wired into these workflows. Shared library consumers such as `releaseInfo-refresh.ps1`,
   `update-mirrors*.ps1`, `functions*.ps1`, the description workflows, and
   their workflow callers must retain compatible behavior during migration.
+
+The local entrypoint can make GitHub requests and enable secret scanning; it is
+not invoked by `pnpm test`. Do not run it against production inputs until the
+remaining migration and integration checks are complete.
 
 Offline tests cover only the migrated components; selected dependent-page,
 immutable-release, priority, rate-limit and action-definition decisions are
