@@ -52,6 +52,11 @@ export interface GitHubClientDependencies {
   wait: (seconds: number) => Promise<void>;
   now: () => Date;
   report: (message: string) => void;
+  jobBudgetSeconds?: number;
+}
+
+export function validateGitHubJobBudget(seconds: number): void {
+  if (!Number.isFinite(seconds) || seconds <= 0) throw new Error('Invalid GitHub job budget');
 }
 
 function header(headers: Record<string, string | undefined>, name: string): string | undefined {
@@ -104,6 +109,7 @@ export class GitHubApiClient {
   private tokenExpiresAt: number | null;
   private exhaustedResetAt: number | null = null;
   private haltReason: string | null = null;
+  private readonly jobBudgetSeconds: number;
 
   constructor(
     private token: string,
@@ -115,6 +121,8 @@ export class GitHubApiClient {
     if (!token.trim()) throw new Error('GitHub access token is required');
     if (!Number.isFinite(jobStartedAt.getTime())) throw new Error('Invalid job start time');
     if (tokenExpiresAt !== null && !Number.isFinite(tokenExpiresAt.getTime())) throw new Error('Invalid token expiry');
+    this.jobBudgetSeconds = dependencies.jobBudgetSeconds ?? 3600;
+    validateGitHubJobBudget(this.jobBudgetSeconds);
     this.tokenExpiresAt = tokenExpiresAt?.getTime() ?? null;
   }
 
@@ -181,7 +189,7 @@ export class GitHubApiClient {
     const apps = await this.overview(true);
     const current = apps.find((app) => this.activeAppId !== null ? app.appId === this.activeAppId : app.token === this.token);
     if (current && !this.rate.tried.has(current.appId)) this.rate.markAttempted(current);
-    const remaining = 3600 - (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000;
+    const remaining = this.jobBudgetSeconds - (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000;
     if (apps.length === 0 && fallbackSeconds !== null && fallbackSeconds > 0) {
       if (fallbackSeconds > 1200 || fallbackSeconds > remaining) return 'Rate-limit reset exceeds job limits';
       await this.dependencies.wait(fallbackSeconds);
@@ -267,14 +275,14 @@ export class GitHubApiClient {
         } else {
           if (retries++ >= maxRetries) return this.stop('GitHub API retry limit exceeded');
           if (hasRetryAfter) {
-            if (retryAfter > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + retryAfter > 3600) {
+            if (retryAfter > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + retryAfter > this.jobBudgetSeconds) {
               return this.stop('GitHub rate-limit wait exceeds job limits');
             }
             await this.dependencies.wait(retryAfter);
             this.cachedOverview = null;
           } else if (isSecondary) {
             const seconds = message === 'was submitted too quickly' ? backoff : backoff === 5 ? 120 : backoff * 2;
-            if (seconds > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + seconds > 3600) {
+            if (seconds > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + seconds > this.jobBudgetSeconds) {
               return this.stop('GitHub rate-limit wait exceeds job limits');
             }
             await this.dependencies.wait(seconds);

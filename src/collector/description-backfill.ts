@@ -12,6 +12,14 @@ export function selectDescriptionBackfillActions(actions: readonly CollectorActi
   });
 }
 
+export function validateDescriptionBackfillBudget(startTime: Date, maxRuntimeMinutes: number, maxSingleWaitMinutes: number): void {
+  if (!Number.isFinite(startTime.getTime()) || !Number.isSafeInteger(maxRuntimeMinutes) ||
+      !Number.isSafeInteger(maxSingleWaitMinutes) || maxRuntimeMinutes > 340 ||
+      maxSingleWaitMinutes < 20 || maxSingleWaitMinutes >= maxRuntimeMinutes) {
+    throw new Error('Invalid description backfill time budget');
+  }
+}
+
 export async function backfillDescriptions(
   actions: readonly CollectorAction[],
   client: Pick<GitHubApiClient, 'request' | 'stoppedReason'>,
@@ -25,11 +33,7 @@ export async function backfillDescriptions(
   },
 ): Promise<{ candidates: number; processed: number; updated: number; notFound: number; errors: number; stopped: string | null }> {
   const { maxRuntimeMinutes, maxSingleWaitMinutes } = dependencies;
-  if (!Number.isFinite(startTime.getTime()) || !Number.isFinite(maxRuntimeMinutes) ||
-      !Number.isFinite(maxSingleWaitMinutes) || maxRuntimeMinutes <= 0 ||
-      maxSingleWaitMinutes < 0 || maxSingleWaitMinutes >= maxRuntimeMinutes) {
-    throw new Error('Invalid description backfill time budget');
-  }
+  validateDescriptionBackfillBudget(startTime, maxRuntimeMinutes, maxSingleWaitMinutes);
   const selected = selectDescriptionBackfillActions(actions);
   const summary = { candidates: selected.length, processed: 0, updated: 0, notFound: 0, errors: 0, stopped: null as string | null };
   for (const action of selected) {

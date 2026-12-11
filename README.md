@@ -14,10 +14,11 @@ experimental local collection and consolidation entrypoints. The existing
 PowerShell implementation remains authoritative:
 the TypeScript collector is not yet a verified replacement.
 
-The experimental description-backfill core selects known action definition
-files and checkpoints through an injected callback. It is not wired into a
-workflow; its six-hour job and authentication lifecycle still need integration
-with the shared client's rate-limit budget before it can replace PowerShell.
+The experimental description-backfill runner selects known action definition
+files and checkpoints its explicit status file. Its CLI requires an assertion
+that an external lock is held; this does not acquire a lock. It is not wired
+into a workflow and must not be used on production inputs before integration
+and parity are verified.
 
 The experimental local version refresh also requires exclusive access to its
 status file for the entire read/refresh/write operation; it does not acquire a lock.
@@ -95,13 +96,14 @@ These checks do not establish nested-field preservation or concurrent-writer
 safety. No client, lock, or workflow integration is provided; do not use it
 against production data.
 The separate experimental conditional API client and three-way merge target
-proposed backend routes that are not yet verified or deployed. Their baseline
+backend routes that are not yet deployed or verified end-to-end. Their baseline
 must be the authoritative stored payload from which the proposed update was
 derived; supplying a stale or unrelated baseline invalidates the merge.
 Conflicting changes, removed fields, null replacements of known values, and
 array changes other than append-only immutable history are refused. This means
 ordinary tag and release list updates are not supported yet. No workflow uses
-this path.
+this path. Legacy-key writers must be stopped before conditional uploads:
+absence across legacy and canonical keys cannot be checked atomically.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 

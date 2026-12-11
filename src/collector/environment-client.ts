@@ -1,11 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { appApiTransport, getInstallationToken, type AppCredential } from './github-app-auth.js';
 import { createGitHubClient } from './github-client-factory.js';
-import { fetchGitHub, GitHubApiClient } from './github-api.js';
+import { fetchGitHub, GitHubApiClient, validateGitHubJobBudget } from './github-api.js';
 
 export async function createEnvironmentClient(
   env: NodeJS.ProcessEnv, startTime: Date, now: () => Date, report: (message: string) => void,
+  jobBudgetSeconds = 3600,
 ): Promise<GitHubApiClient> {
+  validateGitHubJobBudget(jobBudgetSeconds);
   const credentials: AppCredential[] = [];
   for (const suffix of ['', '_2', '_3']) {
     const appId = env[`APP_ID${suffix}`]?.trim() ?? '';
@@ -20,12 +22,12 @@ export async function createEnvironmentClient(
     return createGitHubClient(
       credentials, organization, startTime,
       (credential, target) => getInstallationToken(appApiTransport(fetchGitHub), credential, target, now()),
-      fetchGitHub, now, wait, report,
+      fetchGitHub, now, wait, report, jobBudgetSeconds,
     );
   }
   const token = env.GITHUB_TOKEN?.trim();
   if (!token) throw new Error('GitHub App credentials or GITHUB_TOKEN are required');
   return new GitHubApiClient(token, startTime, {
-    transport: fetchGitHub, overview: async () => [], wait, now, report,
+    transport: fetchGitHub, overview: async () => [], wait, now, report, jobBudgetSeconds,
   });
 }

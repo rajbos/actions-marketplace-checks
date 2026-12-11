@@ -1,6 +1,6 @@
 import { getAppRateLimitOverview } from './app-rate-overview.js';
 import { GitHubAppTokenManager, type AppCredential, type InstallationToken } from './github-app-auth.js';
-import { GitHubApiClient, type GitHubTransport } from './github-api.js';
+import { GitHubApiClient, validateGitHubJobBudget, type GitHubTransport } from './github-api.js';
 
 export async function createGitHubClient(
   credentials: readonly AppCredential[],
@@ -11,7 +11,9 @@ export async function createGitHubClient(
   now: () => Date,
   wait: (seconds: number) => Promise<void>,
   report: (message: string) => void,
+  jobBudgetSeconds = 3600,
 ): Promise<GitHubApiClient> {
+  validateGitHubJobBudget(jobBudgetSeconds);
   const validCredentials = credentials.filter(({ appId, privateKey }) => appId.trim() && privateKey.trim());
   const manager = new GitHubAppTokenManager(
     validCredentials.map(({ appId }) => appId),
@@ -22,7 +24,7 @@ export async function createGitHubClient(
   const initial = await manager.getTokenForOrganization(organization);
   const expiration = initial.expiresAt ? new Date(initial.expiresAt) : null;
   return new GitHubApiClient(initial.token, jobStartedAt, {
-    transport, now, wait, report,
+    transport, now, wait, report, jobBudgetSeconds,
     overview: () => getAppRateLimitOverview(validCredentials, organization, issueToken, transport, now, report),
   }, expiration, initial.appId);
 }

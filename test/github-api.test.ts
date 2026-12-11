@@ -38,6 +38,36 @@ test('preserves conditional request shape and does not retry 304', async () => {
   assert.equal(requests[0]!.headers.Authorization, `Basic ${Buffer.from('x:token-1').toString('base64')}`);
 });
 
+test('long-running jobs retain the 20-minute wait cap and use their explicit budget', async () => {
+  const later = new Date(now.getTime() + 61 * 60_000);
+  const makeClient = (jobBudgetSeconds?: number) => {
+    let calls = 0;
+    const waits: number[] = [];
+    const client = new GitHubApiClient('token-1', now, {
+      transport: async () => ++calls === 1
+        ? { status: 429, headers: { 'retry-after': '30' }, body: '{}' }
+        : success('{}'),
+      overview: async () => [], wait: async (seconds) => { waits.push(seconds); },
+      now: () => later, report: () => {},
+      ...(jobBudgetSeconds === undefined ? {} : { jobBudgetSeconds }),
+    });
+    return { client, waits };
+  };
+  const standard = makeClient();
+  assert.equal((await standard.client.request({ method: 'GET', url: 'rate_limit' })).kind, 'stopped');
+  assert.deepEqual(standard.waits, []);
+  const extended = makeClient(340 * 60);
+  assert.equal((await extended.client.request({ method: 'GET', url: 'rate_limit' })).kind, 'success');
+  assert.deepEqual(extended.waits, [30]);
+  const tooLong = new GitHubApiClient('token-1', now, {
+    transport: async () => ({ status: 429, headers: { 'retry-after': '1201' }, body: '{}' }),
+    overview: async () => [], wait: async () => { throw new Error('Unexpected wait'); },
+    now: () => later, report: () => {}, jobBudgetSeconds: 340 * 60,
+  });
+  assert.equal((await tooLong.request({ method: 'GET', url: 'rate_limit' })).kind, 'stopped');
+  assert.throws(() => makeClient(0), /Invalid GitHub job budget/);
+});
+
 test('paginates without forwarding ETag and retains the first response ETag', async () => {
   const requests: GitHubHttpRequest[] = [];
   const client = createClient(async (request) => {
