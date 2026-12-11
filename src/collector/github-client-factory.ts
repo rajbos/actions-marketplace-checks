@@ -24,5 +24,5 @@ export async function createGitHubClient(
   return new GitHubApiClient(initial.token, jobStartedAt, {
     transport, now, wait, report,
     overview: () => getAppRateLimitOverview(validCredentials, organization, issueToken, transport, now, report),
-  }, expiration);
+  }, expiration, initial.appId);
 }

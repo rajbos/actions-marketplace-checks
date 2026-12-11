@@ -99,6 +99,7 @@ export class GitHubApiClient {
     private readonly jobStartedAt: Date,
     private readonly dependencies: GitHubClientDependencies,
     tokenExpiresAt: Date | null = null,
+    private activeAppId: string | null = null,
   ) {
     if (!token.trim()) throw new Error('GitHub access token is required');
     if (!Number.isFinite(jobStartedAt.getTime())) throw new Error('Invalid job start time');
@@ -132,6 +133,7 @@ export class GitHubApiClient {
   private useApp(app: AppRateLimit): void {
     if (this.token !== app.token) this.exhaustedResetAt = null;
     this.token = app.token;
+    this.activeAppId = app.appId;
     this.tokenExpiresAt = app.minutesUntilExpiration === null
       ? null : this.dependencies.now().getTime() + app.minutesUntilExpiration * 60_000;
     this.cachedOverview = null;
@@ -139,7 +141,7 @@ export class GitHubApiClient {
 
   private async checkExpiration(): Promise<string | null> {
     const apps = await this.overview();
-    const current = apps.find((app) => app.token === this.token);
+    const current = apps.find((app) => this.activeAppId !== null ? app.appId === this.activeAppId : app.token === this.token);
     if (this.tokenExpiresAt === null && current?.minutesUntilExpiration != null) {
       this.tokenExpiresAt = this.dependencies.now().getTime() + current.minutesUntilExpiration * 60_000;
     }
@@ -148,7 +150,7 @@ export class GitHubApiClient {
       if (!replacement || replacement.token === this.token || !replacement.token.trim()) {
         return 'All available GitHub App tokens expire within 15 minutes';
       }
-      if (current) this.rate.markAttempted(current);
+      if (current && current.appId !== replacement.appId) this.rate.markAttempted(current);
       this.useApp(replacement);
     }
     return null;
@@ -156,6 +158,8 @@ export class GitHubApiClient {
 
   private async planRateLimit(fallbackSeconds: number | null): Promise<string | null> {
     const apps = await this.overview(true);
+    const current = apps.find((app) => this.activeAppId !== null ? app.appId === this.activeAppId : app.token === this.token);
+    if (current && !this.rate.tried.has(current.appId)) this.rate.markAttempted(current);
     const remaining = 3600 - (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000;
     if (apps.length === 0 && fallbackSeconds !== null && fallbackSeconds > 0) {
       if (fallbackSeconds > 1200 || fallbackSeconds > remaining) return 'Rate-limit reset exceeds job limits';

@@ -75,6 +75,22 @@ test('rate-limit retries switch Apps and retain method, body and conditional hea
   assert.equal(requests[1]!.headers['If-None-Match'], '"old"');
 });
 
+test('does not reselect the exhausted App when the overview contains freshly minted tokens', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const client = new GitHubApiClient('original-token', now, {
+    transport: async (request) => {
+      requests.push(request);
+      return requests.length === 1 ? rateError() : success('{}');
+    },
+    overview: async () => [app('1', 'fresh-token-1', 1000), app('2', 'fresh-token-2', 500)],
+    wait: async () => {},
+    now: () => now,
+    report: () => {},
+  }, new Date(now.getTime() + 60 * 60_000), '1');
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.equal(requests[1]!.headers.Authorization, `Basic ${Buffer.from('x:fresh-token-2').toString('base64')}`);
+});
+
 test('never replays a successful write that consumes the last rate-limit request', async () => {
   const requests: GitHubHttpRequest[] = [];
   const waits: number[] = [];
