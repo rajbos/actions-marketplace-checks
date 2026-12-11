@@ -25,6 +25,19 @@ function formatTime(date: Date): string {
   return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+export function updateMirrorRetryEntry(entry: MirrorRetryEntry, errorMessage: string, errorType: string, now: Date): void {
+  if (!isRetryEntry(entry)) throw new Error('Invalid retry queue entry');
+  if (!errorType.trim() || !Number.isFinite(now.getTime())) throw new Error('Invalid mirror retry details');
+  if (entry.attempts >= Number.MAX_SAFE_INTEGER) throw new Error('Retry attempt count exceeds the supported range');
+  const attempts = entry.attempts + 1;
+  const nextAttempt = formatTime(new Date(now.getTime() + Math.min(180, 2 ** attempts) * 60_000));
+  entry.attempts = attempts;
+  entry.errorMessage = errorMessage;
+  entry.errorType = errorType;
+  entry.lastAttempt = formatTime(now);
+  entry.nextAttempt = nextAttempt;
+}
+
 export function enqueueMirrorRetry(
   queue: MirrorRetryEntry[], name: string, errorMessage: string, errorType: string, now: Date,
 ): void {
@@ -44,26 +57,29 @@ export function enqueueMirrorRetry(
     throw new Error('Retry attempt count exceeds the supported range');
   }
   for (const entry of matching) {
-    entry.attempts++;
-    entry.errorMessage = errorMessage;
-    entry.errorType = errorType;
-    entry.lastAttempt = time;
-    const wait = Math.min(180, 2 ** entry.attempts);
-    entry.nextAttempt = formatTime(new Date(now.getTime() + wait * 60_000));
+    updateMirrorRetryEntry(entry, errorMessage, errorType, now);
   }
 }
 
 export async function enqueueMirrorRetryFile(
   path: string, name: string, errorMessage: string, errorType: string, now: Date,
 ): Promise<void> {
+  const queue = await readMirrorRetryQueue(path);
+  enqueueMirrorRetry(queue, name, errorMessage, errorType, now);
+  await writeMirrorRetryQueue(path, queue);
+}
+
+export async function readMirrorRetryQueue(path: string): Promise<MirrorRetryEntry[]> {
   if (!path.trim()) throw new Error('Retry queue path must not be empty');
-  let queue: MirrorRetryEntry[];
   try {
-    queue = await readJsonArray(path, isRetryEntry);
+    return await readJsonArray(path, isRetryEntry);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    queue = [];
+    return [];
   }
-  enqueueMirrorRetry(queue, name, errorMessage, errorType, now);
+}
+
+export async function writeMirrorRetryQueue(path: string, queue: readonly MirrorRetryEntry[]): Promise<void> {
+  if (!path.trim()) throw new Error('Retry queue path must not be empty');
   await writeJsonArray(path, queue, isRetryEntry);
 }
