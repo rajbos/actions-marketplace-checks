@@ -11,6 +11,8 @@ export interface MirrorUpdateDependencies {
   enqueueRetry: (name: string, message: string, errorType: string) => Promise<void>;
   now: () => Date;
   report: (message: string) => void;
+  stoppedReason?: () => string | null;
+  progress?: (summary: MirrorUpdateSummary) => void;
 }
 
 export interface MirrorUpdateSummary {
@@ -22,6 +24,8 @@ export interface MirrorUpdateSummary {
   failed: number;
   skipped: number;
   mirrorsCreated: number;
+  stopped: string | null;
+  failedRepos: Array<{ name: string; errorType: string; errorMessage: string }>;
 }
 
 function timestamp(now: () => Date): string {
@@ -31,21 +35,28 @@ function timestamp(now: () => Date): string {
 }
 
 export async function updateMirrors(
-  actions: readonly CollectorAction[], limit: number, dependencies: MirrorUpdateDependencies,
+  actions: readonly CollectorAction[], limit: number, dependencies: MirrorUpdateDependencies, mode: 'direct' | 'chunk' = 'direct',
 ): Promise<MirrorUpdateSummary> {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid mirror update limit');
   const summary: MirrorUpdateSummary = {
     processed: 0, synced: 0, upToDate: 0, conflicts: 0,
-    upstreamNotFound: 0, failed: 0, skipped: 0, mirrorsCreated: 0,
+    upstreamNotFound: 0, failed: 0, skipped: 0, mirrorsCreated: 0, stopped: null, failedRepos: [],
   };
   for (const action of actions) {
     if (summary.processed >= limit) break;
+    const stopped = dependencies.stoppedReason?.();
+    if (stopped) {
+      summary.stopped = stopped;
+      dependencies.progress?.(summary);
+      break;
+    }
     action.mirrorFound ??= true;
     action.upstreamFound ??= true;
     const upstream = getUpstreamCoordinates(action.name);
     if (!upstream) {
       summary.skipped++;
       dependencies.report(`Could not resolve upstream for ${action.name}`);
+      dependencies.progress?.(summary);
       continue;
     }
     const cachedSha = typeof action.mirrorCommitSha === 'string' ? action.mirrorCommitSha : null;
@@ -67,9 +78,9 @@ export async function updateMirrors(
       }
     }
     if (result.kind === 'success') {
-      if (result.mergeType === 'none') summary.upToDate++;
+      if (result.mergeType === 'none' && !(mode === 'chunk' && created)) summary.upToDate++;
       else summary.synced++;
-      if (result.mergeType !== 'none' || created) action.lastSynced = timestamp(dependencies.now);
+      if (mode === 'chunk' || result.mergeType !== 'none' || created) action.lastSynced = timestamp(dependencies.now);
       if (result.mirrorSha) action.mirrorCommitSha = result.mirrorSha;
       if (Object.hasOwn(action, 'lastSyncError')) action.lastSyncError = null;
     } else {
@@ -84,10 +95,18 @@ export async function updateMirrors(
       action.lastSyncError = result.message;
       action.lastSyncErrorType = result.errorType;
       action.lastSyncAttempt = timestamp(dependencies.now);
+      summary.failedRepos.push({ name: action.name, errorType: result.errorType, errorMessage: result.message });
       dependencies.report(`Mirror sync failed for ${action.name}: ${result.message}`);
-      if (enqueueCreationFailure) await dependencies.enqueueRetry(action.name, result.message, result.errorType);
     }
     summary.processed++;
+    dependencies.progress?.(summary);
+    if (enqueueCreationFailure && result.kind === 'error') {
+      await dependencies.enqueueRetry(action.name, result.message, result.errorType);
+    }
+  }
+  if (!summary.stopped) {
+    summary.stopped = dependencies.stoppedReason?.() ?? null;
+    if (summary.stopped) dependencies.progress?.(summary);
   }
   return summary;
 }

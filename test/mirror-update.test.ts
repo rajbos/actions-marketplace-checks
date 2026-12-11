@@ -28,7 +28,7 @@ test('preserves counters, timestamps and cached SHA for successful syncs', async
     { kind: 'success', mergeType: 'merge', mirrorSha: 'new' },
   ]);
   const summary = await updateMirrors([first, second], 2, deps);
-  assert.deepEqual(summary, { processed: 2, synced: 1, upToDate: 1, conflicts: 0, upstreamNotFound: 0, failed: 0, skipped: 0, mirrorsCreated: 0 });
+  assert.deepEqual(summary, { processed: 2, synced: 1, upToDate: 1, conflicts: 0, upstreamNotFound: 0, failed: 0, skipped: 0, mirrorsCreated: 0, stopped: null, failedRepos: [] });
   assert.deepEqual(deps.calls, ['old', null]);
   assert.equal(first.lastSyncError, null);
   assert.equal(first.lastSynced, undefined);
@@ -94,4 +94,18 @@ test('retains creation failure details and propagates retry queue failures', asy
   await assert.rejects(updateMirrors([action], 1, deps), /queue unavailable/);
   assert.equal(action.lastSyncError, 'creation denied');
   assert.equal(action.lastSyncErrorType, 'mirror_create_failed');
+});
+
+test('chunk mode timestamps unchanged mirrors and honors a sticky stop', async () => {
+  const action: CollectorAction = { name: 'o_a' };
+  const deps = dependencies([{ kind: 'success', mergeType: 'none', mirrorSha: 'same' }]);
+  let stopped: string | null = null;
+  deps.stoppedReason = () => stopped;
+  const result = await updateMirrors([action], 1, deps, 'chunk');
+  assert.equal(action.lastSynced, '2026-03-01T12:00:00Z');
+  assert.equal(result.upToDate, 1);
+  stopped = 'rate limit';
+  const second = await updateMirrors([{ name: 'o_b' }], 1, deps, 'chunk');
+  assert.equal(second.processed, 0);
+  assert.equal(second.stopped, 'rate limit');
 });
