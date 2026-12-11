@@ -55,7 +55,8 @@ export async function fetchDefaultBranchCommit(
 
 export type MirrorComparison =
   | { kind: 'compared'; inSync: boolean; sourceSha: string; mirrorSha: string; sourceBranch: string; mirrorBranch: string | null; usedCachedMirrorSha: boolean }
-  | { kind: 'source-not-found' | 'mirror-not-found' }
+  | { kind: 'source-not-found' }
+  | { kind: 'mirror-not-found' }
   | { kind: 'error'; reason: string };
 
 export async function compareMirrorCommits(
