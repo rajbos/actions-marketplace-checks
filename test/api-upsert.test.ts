@@ -29,7 +29,7 @@ test('zero upload limit performs no API calls', async () => {
   assert.equal(result.uploaded, 0);
 });
 
-test('refuses uploads without an authoritative existing list', async () => {
+test('refuses uploads without an existing list', async () => {
   const reports: string[] = [];
   await assert.rejects(upsertMarketplaceActions([{ name: 'r', owner: 'o', dependents: { dependents: 0, dependentsLastUpdated: '2026-01-01' } }], 1, {
     async listActions() { throw new Error('fixture secret'); },
