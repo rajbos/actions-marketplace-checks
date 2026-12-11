@@ -9,6 +9,15 @@ export interface FailedMirrorCreation {
   [key: string]: unknown;
 }
 
+export interface MarketplaceMirrorCreationSummary {
+  candidates: number;
+  attempted: number;
+  created: number;
+  failed: number;
+  invalid: number;
+  stopped: string | null;
+}
+
 export function isFailedMirrorCreation(value: unknown): value is FailedMirrorCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
@@ -27,8 +36,9 @@ export async function createMarketplaceMirrors(
     create: (upstream: { owner: string; repo: string }) => Promise<{ kind: 'success' } | { kind: 'error'; message: string }>;
     report: (message: string) => void;
     checkpoint?: () => Promise<void>;
+    progress?: (summary: MarketplaceMirrorCreationSummary) => void;
   },
-): Promise<{ candidates: number; attempted: number; created: number; failed: number; stopped: string | null }> {
+): Promise<MarketplaceMirrorCreationSummary> {
   if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isFinite(startTime.getTime())) {
     throw new Error('Invalid mirror creation limit or start time');
   }
@@ -47,12 +57,14 @@ export async function createMarketplaceMirrors(
     failedIndex.set(key, item);
   }
   const candidates = new Map<string, { owner: string; repo: string; name: string }>();
+  let invalid = 0;
   for (const action of actions) {
     const repoUrl = valueFor(action, 'repoUrl');
     if (typeof repoUrl !== 'string' || !repoUrl.trim()) continue;
     const coordinates = splitRepositoryUrl(repoUrl);
     if (!coordinates || !validRepositoryPart(coordinates.owner) || !validRepositoryPart(coordinates.repo)) {
       dependencies.report('Skipping invalid upstream repository URL');
+      invalid++;
       continue;
     }
     const name = `${coordinates.owner}_${coordinates.repo}`;
@@ -64,7 +76,8 @@ export async function createMarketplaceMirrors(
     if (!known.has(key) && !existing) candidates.set(key, { ...coordinates, name });
   }
   const sorted = [...candidates.values()].sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-  const summary = { candidates: sorted.length, attempted: 0, created: 0, failed: 0, stopped: null as string | null };
+  const summary = { candidates: sorted.length, attempted: 0, created: 0, failed: 0, invalid, stopped: null as string | null };
+  dependencies.progress?.({ ...summary });
   for (const candidate of sorted) {
     if (summary.created >= limit) break;
     const time = dependencies.now();
@@ -95,7 +108,9 @@ export async function createMarketplaceMirrors(
       summary.failed++;
       dependencies.report(`Mirror creation failed for ${candidate.name}: ${result.message}`);
     }
+    dependencies.progress?.({ ...summary });
     if (dependencies.checkpoint) await dependencies.checkpoint();
   }
+  dependencies.progress?.({ ...summary });
   return summary;
 }

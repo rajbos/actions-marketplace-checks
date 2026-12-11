@@ -6,7 +6,7 @@ import {
 import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './status-reader.js';
 import { writeJsonArray, writeStatusFile } from './status-file.js';
 
-async function canonicalPath(path: string): Promise<string> {
+export async function canonicalPath(path: string): Promise<string> {
   const absolute = resolve(path);
   try { return await realpath(absolute); }
   catch (error) {
