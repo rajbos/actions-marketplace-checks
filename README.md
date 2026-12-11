@@ -96,7 +96,8 @@ until all artifacts are written successfully. Consumers must reject incomplete
 or stale summaries; its external failure-queue lock assertion does not acquire a lock.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
-consolidation; it also requires external locking for shared status and queue files.
+consolidation. Missing requested mirrors and failed artifact writes leave the
+summary incomplete; it also requires external locking for shared status and queue files.
 The opt-in mirror update and retry CLIs can create repositories and push
 changes. Their `--exclusive-lock-held` flag is an assertion by the caller, not
 a lock; do not use them against production inputs before migration and

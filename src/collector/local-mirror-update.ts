@@ -22,6 +22,7 @@ export async function runLocalMirrorUpdate(
       new Set(options.names.map((name) => name.toLowerCase())).size !== options.names.length)) {
     throw new Error('Invalid mirror chunk configuration');
   }
+  if (options.mode === 'chunk') await writeJsonValue(options.summaryPath, { chunkId: options.chunkId, incomplete: true });
   const status = await readCollectorStatus(options.statusPath);
   const byName = new Map<string, typeof status[number]>();
   for (const action of status) {
@@ -29,9 +30,11 @@ export async function runLocalMirrorUpdate(
     if (byName.has(key)) throw new Error(`Duplicate action name: ${action.name}`);
     byName.set(key, action);
   }
+  let missing = false;
   const selected = options.mode === 'direct' ? status : options.names.flatMap((name) => {
     const action = byName.get(name.toLowerCase());
     if (action) return [action];
+    missing = true;
     dependencies.report(`Mirror ${name} was not found in status`);
     return [];
   });
@@ -40,6 +43,7 @@ export async function runLocalMirrorUpdate(
     failed: 0, skipped: 0, mirrorsCreated: 0, stopped: null, failedRepos: [],
   };
   let failure: unknown;
+  let failed = false;
   try {
     return await updateMirrors(selected, options.mode === 'direct' ? options.limit : selected.length, {
       ...dependencies,
@@ -47,26 +51,36 @@ export async function runLocalMirrorUpdate(
       progress: (summary) => { latest = summary; },
     }, options.mode);
   } catch (error) {
+    failed = true;
     failure = error;
     throw error;
   } finally {
     const writes: Promise<void>[] = [];
+    let errors: unknown[];
     if (options.mode === 'direct') {
       writes.push(writeStatusFile(options.statusPath, status));
+      errors = (await Promise.allSettled(writes))
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map((result) => result.reason);
     } else {
       writes.push(writeStatusFile(options.partialPath, selected));
-      writes.push(writeJsonValue(options.summaryPath, {
+      const summary = {
         chunkId: options.chunkId, synced: latest.synced, upToDate: latest.upToDate, mirrorsCreated: latest.mirrorsCreated,
         conflicts: latest.conflicts, upstreamNotFound: latest.upstreamNotFound, failed: latest.failed,
         skipped: latest.skipped, totalProcessed: latest.processed, failedRepos: latest.failedRepos,
-        stopped: latest.stopped, incomplete: failure !== undefined,
-      }));
+        stopped: latest.stopped,
+      };
+      writes.push(writeJsonValue(options.summaryPath, { ...summary, incomplete: true }));
+      errors = (await Promise.allSettled(writes))
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map((result) => result.reason);
+      if (!errors.length && !failed && !missing && !latest.stopped) {
+        try { await writeJsonValue(options.summaryPath, { ...summary, incomplete: false }); }
+        catch (error) { errors.push(error); }
+      }
     }
-    const errors = (await Promise.allSettled(writes))
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map((result) => result.reason);
     if (errors.length) {
-      if (failure !== undefined) errors.unshift(failure);
+      if (failed) errors.unshift(failure);
       throw new AggregateError(errors, 'Failed to write mirror update artifacts');
     }
   }

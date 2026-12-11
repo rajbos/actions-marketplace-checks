@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -33,9 +33,34 @@ test('writes chunk status and legacy-shaped summary while leaving input unchange
     const summary = JSON.parse(await readFile(summaryPath, 'utf8'));
     assert.deepEqual(summary, {
       chunkId: 2, synced: 0, upToDate: 1, mirrorsCreated: 0, conflicts: 0, upstreamNotFound: 0,
-      failed: 0, skipped: 0, totalProcessed: 1, failedRepos: [], stopped: null, incomplete: false,
+      failed: 0, skipped: 0, totalProcessed: 1, failedRepos: [], stopped: null, incomplete: true,
     });
     assert.equal(reports.length, 1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('only marks chunk complete after its partial output is persisted', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mirror-update-local-'));
+  try {
+    const statusPath = join(directory, 'status.json');
+    const partialPath = join(directory, 'partial.json');
+    const summaryPath = join(directory, 'summary.json');
+    const options = { mode: 'chunk' as const, statusPath, queuePath: join(directory, 'queue.json'), partialPath, summaryPath, chunkId: 1, names: ['o_a'] };
+    const deps: Omit<MirrorUpdateDependencies, 'enqueueRetry' | 'progress'> = {
+      now, report: () => {}, async sync() { return { kind: 'success', mergeType: 'none', mirrorSha: 'sha' }; },
+      async create() { throw new Error('Unexpected create'); },
+    };
+    await writeFile(statusPath, '[{"name":"o_a"}]');
+    await runLocalMirrorUpdate(options, deps);
+    assert.equal(JSON.parse(await readFile(summaryPath, 'utf8')).incomplete, false);
+    await rm(partialPath);
+    await mkdir(partialPath);
+    await assert.rejects(runLocalMirrorUpdate(options, deps), /Failed to write mirror update artifacts/);
+    assert.equal(JSON.parse(await readFile(summaryPath, 'utf8')).incomplete, true);
+    await writeFile(statusPath, '[invalid');
+    await writeFile(summaryPath, '{"incomplete":false}');
+    await assert.rejects(runLocalMirrorUpdate(options, deps));
+    assert.equal(JSON.parse(await readFile(summaryPath, 'utf8')).incomplete, true);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
