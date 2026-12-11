@@ -38,6 +38,24 @@ function preservesHistory(before: ConditionalAction, after: ConditionalAction): 
     previous.every((entry, index) => isDeepStrictEqual(entry, next[index]));
 }
 
+function isKnownRepositoryList(value: unknown, key: 'tagInfo' | 'releaseInfo'): boolean {
+  if (!Array.isArray(value)) return false;
+  const identityField = key === 'tagInfo' ? 'tag' : 'tag_name';
+  const fields = key === 'tagInfo' ? ['tag', 'sha'] : ['tag_name', 'target_commitish'];
+  const seen = new Set<string>();
+  return value.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const record = item as Record<string, unknown>;
+    if (Object.keys(record).length !== fields.length ||
+        fields.some((field) => typeof record[field] !== 'string' || record[field] === '')) return false;
+    const identity = record[identityField];
+    if (typeof identity !== 'string') return false;
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
+}
+
 function preservesBaselineFields(before: unknown, after: unknown, path = ''): boolean {
   if (before == null) return true;
   if (after == null) return false;
@@ -45,6 +63,9 @@ function preservesBaselineFields(before: unknown, after: unknown, path = ''): bo
     if (path === 'immutableReleaseObservations') {
       return Array.isArray(after) && before.length <= after.length &&
         before.every((entry, index) => isDeepStrictEqual(entry, after[index]));
+    }
+    if ((path === 'tagInfo' || path === 'releaseInfo') && !isDeepStrictEqual(before, after)) {
+      return isKnownRepositoryList(before, path) && isKnownRepositoryList(after, path);
     }
     return isDeepStrictEqual(before, after);
   }

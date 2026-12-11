@@ -117,9 +117,10 @@ before that same collection. Supplying an unrelated baseline invalidates the
 merge. A projected status baseline uploads only changes since that snapshot;
 it does not backfill older differences with the API.
 Conflicting changes, removed fields, null replacements of known values, and
-array changes other than append-only immutable history are refused. This means
-ordinary tag and release list updates are not supported yet. No workflow uses
-this path. Legacy-key writers must be stopped before conditional uploads:
+unrecognized array changes are refused. Tag and release list replacements are
+allowed only for unique entries containing exactly their known fields; concurrent
+list changes still conflict. Immutable history remains append-only. No workflow
+uses this path. Legacy-key writers must be stopped before conditional uploads:
 absence across legacy and canonical keys cannot be checked atomically.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:

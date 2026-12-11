@@ -120,6 +120,44 @@ test('refuses missing, unknown or unverified array replacements before reading',
   }
 });
 
+test('conditionally replaces known repository lists while preserving unrelated API fields', async () => {
+  const baseline = { ...base, tagInfo: [{ tag: 'v1', sha: 'a' }], releaseInfo: [{ tag_name: 'v1', target_commitish: 'main' }] };
+  const proposed = { ...baseline, tagInfo: [{ tag: 'v2', sha: 'b' }], releaseInfo: [] };
+  const result = await conditionalUpsertAction(baseline, proposed, {
+    async read() { return { kind: 'found', payload: { ...baseline, apiOnly: 'preserved' }, etag: '"2"' }; },
+    async write(payload, condition) {
+      assert.deepEqual(condition, { ifMatch: '"2"' });
+      assert.deepEqual(payload.tagInfo, proposed.tagInfo);
+      assert.deepEqual(payload.releaseInfo, []);
+      assert.equal(payload.apiOnly, 'preserved');
+      return 'written';
+    },
+  });
+  assert.equal(result.kind, 'written');
+});
+
+test('rejects unknown list fields, duplicate keys and concurrent list changes', async () => {
+  const baseline = { ...base, tagInfo: [{ tag: 'v1', sha: 'a' }] };
+  const proposed = { ...baseline, tagInfo: [{ tag: 'v2', sha: 'b' }] };
+  const noRead: ConditionalActionClient = {
+    async read() { throw new Error('Unexpected read'); },
+    async write() { throw new Error('Unexpected write'); },
+  };
+  const unsafeUpdates: Array<[ConditionalAction, ConditionalAction]> = [
+    [{ ...baseline, tagInfo: [{ tag: 'v1', sha: 'a', future: true }] }, proposed],
+    [baseline, { ...baseline, tagInfo: [{ tag: 'v2', sha: 'b' }, { tag: 'v2', sha: 'c' }] }],
+    [baseline, { ...baseline, tagInfo: [{ tag: 'v2', sha: 'b', future: true }] }],
+  ];
+  for (const [before, after] of unsafeUpdates) {
+    assert.equal((await conditionalUpsertAction(before, after, noRead)).kind, 'conflict');
+  }
+  const result = await conditionalUpsertAction(baseline, proposed, {
+    async read() { return { kind: 'found', payload: { ...baseline, tagInfo: [{ tag: 'v1', sha: 'a', future: true }] }, etag: '"2"' }; },
+    async write() { throw new Error('Unexpected write'); },
+  });
+  assert.equal(result.kind, 'conflict');
+});
+
 test('stops after bounded conflicts and rejects malformed authoritative data', async () => {
   let reads = 0;
   const conflictClient: ConditionalActionClient = {
