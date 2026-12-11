@@ -91,6 +91,8 @@ export class GitHubApiClient {
   private cachedOverview: readonly AppRateLimit[] | null = null;
   private overviewAt = 0;
   private tokenExpiresAt: number | null;
+  private exhaustedResetAt: number | null = null;
+  private haltReason: string | null = null;
 
   constructor(
     private token: string,
@@ -102,6 +104,15 @@ export class GitHubApiClient {
     if (!Number.isFinite(jobStartedAt.getTime())) throw new Error('Invalid job start time');
     if (tokenExpiresAt !== null && !Number.isFinite(tokenExpiresAt.getTime())) throw new Error('Invalid token expiry');
     this.tokenExpiresAt = tokenExpiresAt?.getTime() ?? null;
+  }
+
+  get stoppedReason(): string | null {
+    return this.haltReason;
+  }
+
+  private stop(reason: string): GitHubResult {
+    this.haltReason = reason;
+    return { kind: 'stopped', reason };
   }
 
   private async overview(refresh = false): Promise<readonly AppRateLimit[]> {
@@ -119,6 +130,7 @@ export class GitHubApiClient {
   }
 
   private useApp(app: AppRateLimit): void {
+    if (this.token !== app.token) this.exhaustedResetAt = null;
     this.token = app.token;
     this.tokenExpiresAt = app.minutesUntilExpiration === null
       ? null : this.dependencies.now().getTime() + app.minutesUntilExpiration * 60_000;
@@ -165,6 +177,7 @@ export class GitHubApiClient {
   }
 
   async request(options: GitHubRequest): Promise<GitHubResult> {
+    if (this.haltReason !== null) return { kind: 'stopped', reason: this.haltReason };
     if (!options.url) throw new Error('GitHub API URL is required');
     const maxRetries = options.maxRetries ?? 10;
     const maxCount = options.maxResultCount ?? 0;
@@ -181,7 +194,15 @@ export class GitHubApiClient {
     while (url) {
       if (visited.has(url)) return { kind: 'stopped', reason: 'GitHub pagination loop detected' };
       const expirationError = await this.checkExpiration();
-      if (expirationError) return { kind: 'stopped', reason: expirationError };
+      if (expirationError) return this.stop(expirationError);
+      if (this.exhaustedResetAt !== null && options.waitForRateLimit !== false) {
+        const remaining = this.exhaustedResetAt - this.dependencies.now().getTime() / 1000;
+        if (remaining > 0) {
+          const error = await this.planRateLimit(remaining);
+          if (error) return this.stop(error);
+        }
+        this.exhaustedResetAt = null;
+      }
       const headers: Record<string, string> = {
         Authorization: `Basic ${Buffer.from(`x:${this.token}`, 'ascii').toString('base64')}`,
         'User-Agent': 'actions-marketplace-checks',
@@ -210,15 +231,18 @@ export class GitHubApiClient {
       const nowSeconds = this.dependencies.now().getTime() / 1000;
       const isExhausted = remainingHeader !== undefined && Number(remainingHeader) === 0 &&
         resetHeader !== undefined && Number(resetHeader) > nowSeconds;
-      if (isPrimary || isSecondary || isExhausted) {
+      if (isExhausted && response.status >= 200 && response.status < 300) {
+        this.exhaustedResetAt = Number(resetHeader);
+      }
+      if (response.status >= 400 && (isPrimary || isSecondary || isExhausted)) {
         if (options.waitForRateLimit === false) {
           if (isPrimary || isSecondary) return { kind: 'stopped', reason: 'GitHub rate limit reached' };
         } else {
-          if (retries++ >= maxRetries) return { kind: 'stopped', reason: 'GitHub API retry limit exceeded' };
+          if (retries++ >= maxRetries) return this.stop('GitHub API retry limit exceeded');
           if (isSecondary) {
             const seconds = message === 'was submitted too quickly' ? backoff : backoff === 5 ? 120 : backoff * 2;
             if (seconds > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + seconds > 3600) {
-              return { kind: 'stopped', reason: 'GitHub rate-limit wait exceeds job limits' };
+              return this.stop('GitHub rate-limit wait exceeds job limits');
             }
             await this.dependencies.wait(seconds);
             backoff = message === 'was submitted too quickly' ? seconds * 2 : seconds;
@@ -227,7 +251,7 @@ export class GitHubApiClient {
               ? Number(resetHeader) - nowSeconds
               : message.startsWith('API rate limit exceeded for installation ID') ? 60 : null;
             const error = await this.planRateLimit(fallback);
-            if (error) return { kind: 'stopped', reason: error };
+            if (error) return this.stop(error);
           }
           continue;
         }

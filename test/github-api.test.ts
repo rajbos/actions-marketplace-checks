@@ -75,6 +75,39 @@ test('rate-limit retries switch Apps and retain method, body and conditional hea
   assert.equal(requests[1]!.headers['If-None-Match'], '"old"');
 });
 
+test('never replays a successful write that consumes the last rate-limit request', async () => {
+  const requests: GitHubHttpRequest[] = [];
+  const waits: number[] = [];
+  const reset = Math.floor(now.getTime() / 1000) + 60;
+  const client = createClient(async (request) => {
+    requests.push(request);
+    return requests.length === 1
+      ? success('{}', { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) })
+      : success('{}');
+  }, [], waits);
+  assert.deepEqual(await client.request({ method: 'PATCH', url: 'repos/a/b', body: '{}', expectedStatus: 200 }),
+    { kind: 'expected-status', matched: true });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(waits, []);
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(waits, [60]);
+  assert.equal(requests.length, 2);
+});
+
+test('waits between pages without replaying a successfully fetched page', async () => {
+  let calls = 0;
+  const waits: number[] = [];
+  const client = createClient(async () => ++calls === 1
+    ? success('[1]', {
+      link: '<https://api.github.com/repos/a/b?page=2>; rel="next"',
+      'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(Math.floor(now.getTime() / 1000) + 30),
+    }) : success('[2]'), [], waits);
+  assert.deepEqual(await client.request({ method: 'GET', url: 'repos/a/b' }),
+    { kind: 'success', data: [1, 2], etag: null });
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [30]);
+});
+
 test('rate-limit waits are bounded, use earliest exhausted App, and retry same page', async () => {
   const waits: number[] = [];
   let calls = 0;
@@ -96,6 +129,25 @@ test('rate-limit fallback and retry bounds handle missing App overview', async (
   const limited = createClient(async () => rateError(), [app('1', 'token-1', 0, 1)]);
   assert.deepEqual(await limited.request({ method: 'GET', url: 'repos/a/b', maxRetries: 0 }),
     { kind: 'stopped', reason: 'GitHub API retry limit exceeded' });
+});
+
+test('stops future calls after exhausting the job rate-limit budget', async () => {
+  let calls = 0;
+  const client = createClient(async () => { calls++; return rateError(); }, [app('1', 'token-1', 0, 1201)]);
+  const first = await client.request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(first.kind, 'stopped');
+  assert.ok(client.stoppedReason);
+  assert.deepEqual(await client.request({ method: 'GET', url: 'repos/c/d' }), first);
+  assert.equal(calls, 1);
+});
+
+test('a non-waiting rate check does not halt subsequent requests', async () => {
+  let calls = 0;
+  const client = createClient(async () => ++calls === 1 ? rateError() : success('{}'));
+  assert.equal((await client.request({ method: 'GET', url: 'rate_limit', waitForRateLimit: false })).kind, 'stopped');
+  assert.equal(client.stoppedReason, null);
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.equal(calls, 2);
 });
 
 test('expiring tokens rotate before requesting and stop if no safe token remains', async () => {
