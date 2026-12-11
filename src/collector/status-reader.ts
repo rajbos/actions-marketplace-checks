@@ -6,7 +6,7 @@ import StreamArray from 'stream-json/streamers/StreamArray.js';
 import type { CollectorAction } from './contracts.js';
 import type { MarketplaceAction } from './marketplace-status.js';
 
-async function readJsonArray<T>(path: string, validate: (value: unknown) => value is T): Promise<T[]> {
+export async function readJsonArray<T>(path: string, validate: (value: unknown) => value is T): Promise<T[]> {
   const result: T[] = [];
   let first = true;
   const stripBom = new Transform({

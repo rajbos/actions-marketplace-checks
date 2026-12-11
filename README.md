@@ -62,7 +62,9 @@ The experimental mirror update logic clears a cached SHA when a mirror is
 reported missing and retains the actual creation or retry error; the current
 PowerShell path can retain the stale SHA and overwrite those error details.
 Mirror creation, Git synchronization and retry queue implementations are not
-connected to this logic.
+connected to this logic. The experimental file-backed retry queue rejects
+malformed input rather than overwriting it and requires an external lock across
+its read/modify/write cycle.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
