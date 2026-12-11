@@ -78,6 +78,12 @@ integration are verified.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.
+The experimental API-upsert module is not a production replacement: it refuses
+missing or ambiguous API listings, omitted top-level stored fields, older
+repository data, and non-append-only immutable history. These checks do not
+establish nested-field preservation, backend replacement semantics, or
+concurrent-writer safety. No client, lock, or workflow integration is provided;
+do not use it against production data.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
