@@ -62,10 +62,11 @@ The experimental mirror update logic clears a cached SHA when a mirror is
 reported missing and retains the actual creation or retry error; the current
 PowerShell path can retain the stale SHA and overwrite those error details.
 The experimental sync orchestration stops on an inconclusive API comparison
-instead of attempting Git operations. Its Git workspace adapter is tested
-only with mocked commands, does not retry pushes, and is not wired into
-production. Mirror creation is not connected. The experimental file-backed
-retry queue rejects malformed input rather than overwriting it and requires
+instead of attempting Git operations. The sync and creation Git workspace
+adapters are tested only with mocked commands, do not retry pushes, and are not
+wired into production. Creation relies on API rate-limit responses rather than
+the PowerShell script's unconditional post-create delay. The experimental
+file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter

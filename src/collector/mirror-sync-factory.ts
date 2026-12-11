@@ -1,4 +1,5 @@
 import { compareMirrorCommits, fetchDefaultBranchCommit } from './mirror-comparison.js';
+import { disableMirrorActions } from './mirror-actions.js';
 import type { GitHubApiClient } from './github-api.js';
 import { createMirrorGitRunner } from './mirror-git-runner.js';
 import { MirrorGitError, openMirrorGitWorkspace, type GitWorkspaceDependencies } from './mirror-git-workspace.js';
@@ -24,14 +25,7 @@ export function createMirrorSync(
             if (result.kind !== 'success') throw new Error('Unable to determine upstream default branch');
             return result.branch;
           },
-          async disableActions() {
-            const result = await client.request({
-              method: 'PUT', url: `repos/${encodeURIComponent(mirrorOwner)}/${encodeURIComponent(mirrorName)}/actions/permissions`,
-              body: JSON.stringify({ enabled: false }), expectedStatus: 204,
-            });
-            if (result.kind === 'stopped') throw new Error(result.reason);
-            return result.kind === 'expected-status' && result.matched;
-          },
+          disableActions: () => disableMirrorActions(client, mirrorOwner, mirrorName),
         }),
         report,
       });

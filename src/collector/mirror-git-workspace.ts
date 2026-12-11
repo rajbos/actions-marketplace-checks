@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { GitResult } from './mirror-git-runner.js';
 import { validMirrorBranch, type MirrorSyncWorkspace } from './mirror-sync.js';
 
-type GitRun = (cwd: string, args: readonly string[]) => Promise<GitResult>;
+export type GitRun = (cwd: string, args: readonly string[]) => Promise<GitResult>;
 
 export interface GitWorkspaceDependencies {
   run: GitRun;
@@ -20,12 +20,25 @@ export class MirrorGitError extends Error {
   }
 }
 
-function validRepositoryPart(value: string): boolean {
+export function validRepositoryPart(value: string): boolean {
   return /^[a-z0-9_.-]+$/i.test(value) && value !== '.' && value !== '..' && !value.startsWith('-');
 }
 
-function assertSuccess(result: GitResult, operation: string): void {
+export function assertGitSuccess(result: GitResult, operation: string): void {
   if (result.exitCode !== 0) throw new MirrorGitError(operation, result.stderr || result.stdout || `exit ${result.exitCode}`);
+}
+
+export async function runGitWithRetry(
+  run: GitRun, wait: (seconds: number) => Promise<void>, cwd: string, args: readonly string[], label: string,
+): Promise<void> {
+  let result: GitResult | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    result = await run(cwd, args);
+    if (result.exitCode === 0) return;
+    if (!/could not read Username|Connection refused|Connection timed out|SSL|Network is unreachable/i.test(`${result.stdout}\n${result.stderr}`)) break;
+    if (attempt < 2) await wait(5 * 2 ** attempt);
+  }
+  assertGitSuccess(result!, label);
 }
 
 function upstreamRef(branch: string): string {
@@ -45,21 +58,12 @@ export async function openMirrorGitWorkspace(
   const run = (args: readonly string[]) => dependencies.run(working, args);
   const checked = async (args: readonly string[], label: string) => {
     const result = await run(args);
-    assertSuccess(result, label);
+    assertGitSuccess(result, label);
     return result;
   };
-  const retry = async (cwd: string, args: readonly string[], label: string) => {
-    let result: GitResult | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      result = await dependencies.run(cwd, args);
-      if (result.exitCode === 0) return;
-      if (!/could not read Username|Connection refused|Connection timed out|SSL|Network is unreachable/i.test(`${result.stdout}\n${result.stderr}`)) break;
-      if (attempt < 2) await dependencies.wait(5 * 2 ** attempt);
-    }
-    assertSuccess(result!, label);
-  };
   try {
-    await retry(directory, ['clone', '--', `https://github.com/${mirrorOwner}/${mirrorRepo}.git`, working], 'Clone mirror');
+    await runGitWithRetry(dependencies.run, dependencies.wait, directory,
+      ['clone', '--', `https://github.com/${mirrorOwner}/${mirrorRepo}.git`, working], 'Clone mirror');
     await checked(['config', 'user.email', 'actions-marketplace-checks@example.com'], 'Configure Git email');
     await checked(['config', 'user.name', 'actions-marketplace-checks'], 'Configure Git name');
     await checked(['remote', 'add', 'upstream', `https://github.com/${upstreamOwner}/${upstreamRepo}.git`], 'Configure upstream');
@@ -79,12 +83,12 @@ export async function openMirrorGitWorkspace(
       return remote.exitCode === 0 && remote.stdout.trim().startsWith('origin/')
         ? remote.stdout.trim().slice('origin/'.length) : 'main';
     },
-    async fetchUpstream() { await retry(working, ['fetch', 'upstream'], 'Fetch upstream'); },
+    async fetchUpstream() { await runGitWithRetry(dependencies.run, dependencies.wait, working, ['fetch', 'upstream'], 'Fetch upstream'); },
     async hasUpstreamBranch(branch) {
       const result = await run(['show-ref', '--verify', '--quiet', upstreamRef(branch)]);
       if (result.exitCode === 0) return true;
       if (result.exitCode === 1) return false;
-      assertSuccess(result, 'Check upstream branch');
+      assertGitSuccess(result, 'Check upstream branch');
       return false;
     },
     upstreamDefaultBranch: dependencies.upstreamDefaultBranch,
@@ -92,7 +96,7 @@ export async function openMirrorGitWorkspace(
       const result = await run(['rev-parse', '--verify', 'HEAD']);
       if (result.exitCode === 0) return result.stdout.trim();
       if (/unknown revision|does not have any commits yet|needed a single revision/i.test(result.stderr)) return null;
-      assertSuccess(result, 'Read mirror HEAD');
+      assertGitSuccess(result, 'Read mirror HEAD');
       return null;
     },
     async mergeUpstream(branch) {
@@ -101,13 +105,13 @@ export async function openMirrorGitWorkspace(
       const output = `${result.stdout}\n${result.stderr}`;
       if (/conflict/i.test(output)) return 'conflict';
       if (/refusing to merge unrelated histories/i.test(output)) return 'unrelated-histories';
-      assertSuccess(result, 'Merge upstream');
+      assertGitSuccess(result, 'Merge upstream');
       throw new Error('Unexpected Git merge result');
     },
     async abortMerge() {
       const result = await run(['merge', '--abort']);
       if (result.exitCode !== 0 && !/no merge to abort|MERGE_HEAD missing/i.test(result.stderr)) {
-        assertSuccess(result, 'Abort merge');
+        assertGitSuccess(result, 'Abort merge');
       }
     },
     async resetToUpstream(branch) { await checked(['reset', '--hard', upstreamRef(branch)], 'Reset mirror'); },
