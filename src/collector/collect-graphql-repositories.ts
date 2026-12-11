@@ -16,7 +16,7 @@ export function repositoryMetadataNeedsRefresh(action: CollectorAction, now: Dat
 }
 
 export async function prefetchRepositoryMetadata(
-  actions: readonly CollectorAction[], client: Pick<GitHubApiClient, 'request'>,
+  actions: readonly CollectorAction[], client: Pick<GitHubApiClient, 'request'> & Partial<Pick<GitHubApiClient, 'stoppedReason'>>,
   startTime: Date, now: () => Date, report: (message: string) => void,
 ): Promise<Map<string, RepositoryBatchEntry>> {
   const candidates: RepositoryPair[] = [];
@@ -27,6 +27,7 @@ export async function prefetchRepositoryMetadata(
   }
   const entries = new Map<string, RepositoryBatchEntry>();
   for (let index = 0; index < candidates.length; index += 50) {
+    if (client.stoppedReason) break;
     if (now().getTime() - startTime.getTime() > 50 * 60_000) {
       report('Stopping GraphQL prefetch: collector time budget exceeded');
       break;

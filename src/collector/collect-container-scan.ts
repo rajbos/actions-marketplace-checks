@@ -22,7 +22,7 @@ export function clearStaleContainerScan(action: CollectorAction): boolean {
 }
 
 export async function collectContainerScan(
-  action: CollectorAction, owner: string, repo: string, scanner: TrivyScanner, now: () => Date, metrics: TrivyMetrics,
+  action: CollectorAction, owner: string, repo: string, scanner: Pick<TrivyScanner, 'scan' | 'unavailable'>, now: () => Date, metrics: TrivyMetrics,
 ): Promise<boolean> {
   const definition = action.actionType;
   if (!definition || definition.actionType?.toLowerCase() !== 'docker' ||

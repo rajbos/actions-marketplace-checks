@@ -38,17 +38,33 @@ export async function collectRepositoryLists(
   report: (message: string) => void,
 ): Promise<number> {
   let updated = 0;
+  if (await collectRepositoryTags(action, owner, repo, client, startTime, now, report)) updated++;
+  if (await collectRepositoryReleases(action, owner, repo, client, startTime, now, report)) updated++;
+  return updated;
+}
+
+export async function collectRepositoryTags(
+  action: CollectorAction, owner: string, repo: string, client: Pick<GitHubApiClient, 'request'>,
+  startTime: Date, now: () => Date, report: (message: string) => void,
+): Promise<boolean> {
   const checked = now();
   if (!Number.isFinite(checked.getTime())) throw new Error('Invalid collection time');
   if (needsRefresh(action, 'tagInfo', checked)) {
     const etag = typeof action.tagInfoEtag === 'string' ? action.tagInfoEtag : null;
     const result = await fetchRepoTags(client, owner, repo, etag, startTime, now());
-    if (applyResult(action, 'tagInfo', result, now(), report)) updated++;
+    return applyResult(action, 'tagInfo', result, now(), report);
   }
+  return false;
+}
+
+export async function collectRepositoryReleases(
+  action: CollectorAction, owner: string, repo: string, client: Pick<GitHubApiClient, 'request'>,
+  startTime: Date, now: () => Date, report: (message: string) => void,
+): Promise<boolean> {
   if (needsRefresh(action, 'releaseInfo', now())) {
     const etag = typeof action.releaseInfoEtag === 'string' ? action.releaseInfoEtag : null;
     const result = await fetchRepoReleases(client, owner, repo, etag, startTime, now());
-    if (applyResult(action, 'releaseInfo', result, now(), report)) updated++;
+    return applyResult(action, 'releaseInfo', result, now(), report);
   }
-  return updated;
+  return false;
 }
