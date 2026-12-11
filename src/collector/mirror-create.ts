@@ -15,7 +15,11 @@ export interface MirrorCreationDependencies {
 export async function createMirror(
   owner: string, repo: string, dependencies: MirrorCreationDependencies,
 ): Promise<{ kind: 'success' } | { kind: 'error'; message: string }> {
-  if (!owner.trim() || !repo.trim()) return { kind: 'error', message: 'Invalid upstream owner or repository' };
+  const safePart = (value: string) => value.trim().length > 0 && value !== '.' && value !== '..' &&
+    !/[\u0000-\u001f\u007f/\\]/.test(value);
+  if (!safePart(owner) || !repo.split('/').every(safePart)) {
+    return { kind: 'error', message: 'Invalid upstream owner or repository' };
+  }
   const name = `${owner}_${repo.replaceAll('/', '_')}`;
   const source = await dependencies.sourceExists(owner, repo);
   if (source.kind === 'error') return source;

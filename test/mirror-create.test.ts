@@ -29,6 +29,13 @@ test('does not create after an inconclusive existence check', async () => {
   assert.deepEqual(f.calls, ['source:owner/repo']);
 });
 
+test('rejects unsafe repository coordinates before any API operation', async () => {
+  const f = fixture();
+  assert.deepEqual(await createMirror('owner', '../repo', f.dependencies),
+    { kind: 'error', message: 'Invalid upstream owner or repository' });
+  assert.deepEqual(f.calls, []);
+});
+
 test('recognizes a concurrent create and avoids initialization when a mirror exists', async () => {
   const f = fixture();
   let checks = 0;
