@@ -21,7 +21,7 @@ export interface MirrorSyncWorkspace {
   close: () => Promise<void>;
 }
 
-function validBranch(value: string): boolean {
+export function validMirrorBranch(value: string): boolean {
   return value.length > 0 && value !== '@' && !value.startsWith('-') &&
     !value.includes('..') && !value.includes('@{') && !/[\u0000-\u0020\u007f~^:?*[\\]/.test(value) &&
     !value.endsWith('.') && value.split('/').every((part) => part.length > 0 && !part.startsWith('.') && !part.endsWith('.lock'));
@@ -43,7 +43,7 @@ export async function syncMirror(operations: MirrorSyncOperations): Promise<Mirr
   let failure: unknown;
   try {
     let branch = await workspace.currentBranch();
-    if (!validBranch(branch)) throw new Error('Invalid mirror branch');
+    if (!validMirrorBranch(branch)) throw new Error('Invalid mirror branch');
     await workspace.fetchUpstream();
     let force = false;
     if (!await workspace.hasUpstreamBranch(branch)) {
@@ -51,7 +51,7 @@ export async function syncMirror(operations: MirrorSyncOperations): Promise<Mirr
         branch = 'master';
       } else {
         const upstreamBranch = await workspace.upstreamDefaultBranch();
-        if (!validBranch(upstreamBranch) || upstreamBranch === branch || !await workspace.hasUpstreamBranch(upstreamBranch)) {
+        if (!validMirrorBranch(upstreamBranch) || upstreamBranch === branch || !await workspace.hasUpstreamBranch(upstreamBranch)) {
           throw new Error('Upstream branch not found');
         }
         branch = upstreamBranch;

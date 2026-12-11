@@ -62,10 +62,11 @@ The experimental mirror update logic clears a cached SHA when a mirror is
 reported missing and retains the actual creation or retry error; the current
 PowerShell path can retain the stale SHA and overwrite those error details.
 The experimental sync orchestration stops on an inconclusive API comparison
-instead of attempting Git operations. Mirror creation and a real Git workspace
-adapter are not connected to this logic. The experimental file-backed retry
-queue rejects malformed input rather than overwriting it and requires an
-external lock across its read/modify/write cycle.
+instead of attempting Git operations. Its Git workspace adapter is tested
+only with mocked commands, does not retry pushes, and is not wired into
+production. Mirror creation is not connected. The experimental file-backed
+retry queue rejects malformed input rather than overwriting it and requires
+an external lock across its read/modify/write cycle.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
