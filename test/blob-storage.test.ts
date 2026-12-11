@@ -58,6 +58,7 @@ test('upload skips identical bytes and uploads a stable snapshot when content ch
       return { status: 200, body: Readable.from([remote]) };
     }
     assert.equal(request.headers?.['x-ms-blob-type'], 'BlockBlob');
+    assert.equal(request.headers?.['Content-Length'], '3');
     let body = '';
     for await (const chunk of request.body!) body += chunk.toString();
     uploads.push(body);

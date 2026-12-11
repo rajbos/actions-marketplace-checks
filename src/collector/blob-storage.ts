@@ -138,7 +138,11 @@ export class BlobStorage {
         const body = createReadStream(snapshot);
         try {
           const response = await this.transport({
-            method: 'PUT', url, headers: { 'x-ms-blob-type': 'BlockBlob', 'Content-Type': 'application/json' }, body,
+            method: 'PUT', url, headers: {
+              'x-ms-blob-type': 'BlockBlob',
+              'Content-Type': 'application/json',
+              'Content-Length': String((await stat(snapshot)).size),
+            }, body,
           });
           response.body?.destroy();
           if (response.status === 200 || response.status === 201) return true;

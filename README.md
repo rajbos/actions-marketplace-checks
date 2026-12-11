@@ -10,9 +10,10 @@ dependent-page parsing and observation handling, action-definition parsing and
 retry decisions, App JWT signing and token-manager primitives, rate-limit and
 priority selection, a GitHub client, GraphQL batch requests, tag and release
 retrieval, immutable-release history and coverage calculations, mirror chunk
-selection, partial-status merging, and blob transfer primitives with an injected
-transport. These components are not yet integrated into a complete collector;
-the existing PowerShell implementation remains authoritative.
+selection, partial-status merging, repository and funding metadata, and
+streaming blob transfers with a concrete HTTPS transport. These components are
+not yet integrated into a complete collector; the existing PowerShell
+implementation remains authoritative.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
