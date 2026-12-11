@@ -67,6 +67,9 @@ only with mocked commands, does not retry pushes, and is not wired into
 production. Mirror creation is not connected. The experimental file-backed
 retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.
+The experimental GitHub client honors a valid `Retry-After` on rate-limit
+responses, bounded by the 20-minute and remaining-job limits; this is stricter
+than the current PowerShell backoff in those cases.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 

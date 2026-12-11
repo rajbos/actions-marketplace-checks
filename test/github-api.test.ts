@@ -177,6 +177,24 @@ test('expiring tokens rotate before requesting and stop if no safe token remains
   assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
 });
 
+test('accepts a Retry-After HTTP date and refuses excessive numeric values', async () => {
+  const waits: number[] = [];
+  let calls = 0;
+  const client = new GitHubApiClient('token-1', now, {
+    transport: async () => ++calls === 1
+      ? { status: 403, headers: { 'retry-after': new Date(now.getTime() + 30_000).toUTCString() }, body: '{}' }
+      : success('{}'),
+    overview: async () => [], wait: async (seconds) => { waits.push(seconds); }, now: () => now, report: () => {},
+  });
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(waits, [30]);
+  const stopped = new GitHubApiClient('token-1', now, {
+    transport: async () => ({ status: 429, headers: { 'retry-after': '999999999999999999999999' }, body: '{}' }),
+    overview: async () => [app('2', 'token-2', 500, 0, 60)], wait: async () => {}, now: () => now, report: () => {},
+  });
+  assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
+});
+
 test('external authenticated operations use a safely rotated token and honor a sticky stop', async () => {
   const expiring = app('1', 'token-1', 500, 0, 15);
   const client = createClient(async () => { throw new Error('must not request'); },
@@ -185,6 +203,24 @@ test('external authenticated operations use a safely rotated token and honor a s
   const stopped = createClient(async () => { throw new Error('must not request'); }, [expiring]);
   await assert.rejects(stopped.withAccessToken(async () => 'unexpected'), /expire within 15 minutes/);
   await assert.rejects(stopped.withAccessToken(async () => 'unexpected'), /expire within 15 minutes/);
+});
+
+test('honors Retry-After rate limits without exceeding the wait budget', async () => {
+  const waits: number[] = [];
+  let calls = 0;
+  const client = new GitHubApiClient('token-1', now, {
+    transport: async () => ++calls === 1
+      ? { status: 429, headers: { 'Retry-After': '12' }, body: '{}' }
+      : success('{}'),
+    overview: async () => [], wait: async (seconds) => { waits.push(seconds); }, now: () => now, report: () => {},
+  });
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(waits, [12]);
+  const stopped = new GitHubApiClient('token-1', now, {
+    transport: async () => ({ status: 403, headers: { 'retry-after': '1201' }, body: '{}' }),
+    overview: async () => [], wait: async () => { throw new Error('must not wait'); }, now: () => now, report: () => {},
+  });
+  assert.equal((await stopped.request({ method: 'GET', url: 'repos/a/b' })).kind, 'stopped');
 });
 
 test('caches proactive App overview for two minutes', async () => {

@@ -86,6 +86,17 @@ function errorMessage(body: string): string {
   return 'Unknown error';
 }
 
+function retryAfterSeconds(value: string | undefined, now: Date): number | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isSafeInteger(seconds) ? seconds : Infinity;
+  }
+  const timestamp = Date.parse(trimmed);
+  return Number.isFinite(timestamp) ? Math.max(0, Math.ceil((timestamp - now.getTime()) / 1000)) : null;
+}
+
 export class GitHubApiClient {
   private readonly rate = new RateLimitCoordinator();
   private cachedOverview: readonly AppRateLimit[] | null = null;
@@ -240,6 +251,8 @@ export class GitHubApiClient {
         message.startsWith('API rate limit exceeded for installation ID') || response.status === 429;
       const isSecondary = message.startsWith('You have exceeded a secondary rate limit') ||
         message === 'was submitted too quickly';
+      const retryAfter = retryAfterSeconds(header(response.headers, 'retry-after'), this.dependencies.now());
+      const hasRetryAfter = retryAfter !== null && (response.status === 403 || response.status === 429);
       const remainingHeader = header(response.headers, 'x-ratelimit-remaining');
       const resetHeader = header(response.headers, 'x-ratelimit-reset');
       const nowSeconds = this.dependencies.now().getTime() / 1000;
@@ -248,12 +261,18 @@ export class GitHubApiClient {
       if (isExhausted && response.status >= 200 && response.status < 300) {
         this.exhaustedResetAt = Number(resetHeader);
       }
-      if (response.status >= 400 && (isPrimary || isSecondary || isExhausted)) {
+      if (response.status >= 400 && (isPrimary || isSecondary || isExhausted || hasRetryAfter)) {
         if (options.waitForRateLimit === false) {
-          if (isPrimary || isSecondary) return { kind: 'stopped', reason: 'GitHub rate limit reached' };
+          if (isPrimary || isSecondary || hasRetryAfter) return { kind: 'stopped', reason: 'GitHub rate limit reached' };
         } else {
           if (retries++ >= maxRetries) return this.stop('GitHub API retry limit exceeded');
-          if (isSecondary) {
+          if (hasRetryAfter) {
+            if (retryAfter > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + retryAfter > 3600) {
+              return this.stop('GitHub rate-limit wait exceeds job limits');
+            }
+            await this.dependencies.wait(retryAfter);
+            this.cachedOverview = null;
+          } else if (isSecondary) {
             const seconds = message === 'was submitted too quickly' ? backoff : backoff === 5 ? 120 : backoff * 2;
             if (seconds > 1200 || (this.dependencies.now().getTime() - this.jobStartedAt.getTime()) / 1000 + seconds > 3600) {
               return this.stop('GitHub rate-limit wait exceeds job limits');
