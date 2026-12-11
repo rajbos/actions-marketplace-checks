@@ -29,6 +29,9 @@ test('dependent refresh handles malformed, fresh, and stale observations', () =>
   assert.equal(dependentsRefreshPriority(action, now), 30);
   action.dependents!.dependents = '1,23';
   assert.equal(dependentsRefreshPriority(action, now), 30);
+  action.dependents!.dependents = 50;
+  action.dependents!.dependentsLastUpdated = now.toISOString();
+  assert.equal(dependentsRefreshPriority(action, now), 0);
 });
 
 test('definition retries preserve metadata, cap attempts and reset on changed revision', () => {

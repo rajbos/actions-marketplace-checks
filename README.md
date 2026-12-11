@@ -6,11 +6,14 @@ Goal: Run checks on actions in the marketplace: I have a private datasource of a
 
 The TypeScript collector in `src/collector/` is **under construction** and is not
 wired into production workflows. It currently contains typed action contracts,
-dependent-observation handling, action-definition retry decisions, and mirror
-chunk selection. The existing PowerShell implementation remains authoritative.
+dependent-page parsing and observation handling, action-definition retry
+decisions, App JWT signing and token-manager primitives, immutable-release
+history and coverage calculations, mirror chunk selection, partial-status
+merging, and blob transfer primitives with an injected transport. The existing
+PowerShell implementation remains authoritative.
 
-Use Node.js 22.13 or later and pnpm 11.5.0 (the version pinned in
-`package.json`):
+Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
+`package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -23,9 +26,9 @@ paths are migrated and checked together:
 - `repoInfo.ps1` and `repoInfo-chunk.ps1`, including metadata and GraphQL
   collection, priority selection, Trivy and secret scanning, persistence,
   failure propagation, and direct and chunked entrypoints.
-- `dependents.ps1`, including public-page parsing and the process-wide stop
-  after HTTP 403/429; its API upload behavior also spans `api-upsert.ps1`
-  and `node-scripts/upload-to-api.js`.
+- The transport and collector integration for `dependents.ps1`, including
+  sharing the lookup stop state across the process; its API upload behavior
+  also spans `api-upsert.ps1` and `node-scripts/upload-to-api.js`.
 - The collector's shared `library.ps1` functions and
   `get-github-app-token.ps1` / `github-app-token-manager.ps1`: GitHub App
   token rotation, REST and GraphQL rate-limit handling, conditional requests,
@@ -36,7 +39,9 @@ paths are migrated and checked together:
   `update-mirrors*.ps1`, `functions*.ps1`, the description workflows, and
   their workflow callers must retain compatible behavior during migration.
 
-Offline tests cover only the migrated decision logic; they do not establish
+Offline tests cover only the migrated components; dependent-page and
+immutable-release fixtures are also compared directly with the PowerShell
+functions. They do not establish
 end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
 Do not switch production callers until the connected paths and data contracts
 have been ported and verified together.

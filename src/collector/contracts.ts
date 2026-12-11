@@ -1,5 +1,5 @@
 export interface DependentObservation {
-  dependents?: string | null;
+  dependents?: string | number | null;
   dependentsLastUpdated?: string | null;
   [key: string]: unknown;
 }

@@ -11,6 +11,9 @@
     "build": "tsc -p tsconfig.json",
     "test": "pnpm build && node --test dist/test/*.test.js"
   },
+  "dependencies": {
+    "entities": "6.0.1"
+  },
   "devDependencies": {
     "@types/node": "22.19.15",
     "typescript": "5.9.3"

@@ -16,7 +16,7 @@ function revisionChanged(action: CollectorAction): boolean {
 
 export function actionDefinitionRetryDue(action: CollectorAction, now: Date): boolean {
   const retry = action.actionDefinitionRetry;
-  if (!retry) return action.actionType?.actionType === 'Error downloading file';
+  if (!retry) return action.actionType?.actionType?.toLowerCase() === 'error downloading file';
   if (revisionChanged(action)) return true;
   if (retry.attempts >= 3) return false;
   const lastAttempt = Date.parse(retry.lastAttempt);
