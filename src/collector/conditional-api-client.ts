@@ -26,16 +26,19 @@ export function createConditionalApiClient(
     'x-functions-key': functionKey,
     accept: 'application/json',
   });
+  const requireNoStore = (response: Response) => {
+    if (!response.headers.get('cache-control')?.split(',').some((directive) => directive.trim().toLowerCase() === 'no-store')) {
+      throw new Error('Conditional API response does not prohibit caching');
+    }
+  };
 
   return {
     async read(owner: string, name: string): Promise<AuthoritativeAction> {
       const response = await send(`/api/actions/authoritative/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, {
         method: 'GET', headers: headers(),
       });
-      if (!response.ok && response.status !== 404) throw new Error(`Authoritative action read failed (${response.status})`);
-      if (!response.headers.get('cache-control')?.split(',').some((directive) => directive.trim().toLowerCase() === 'no-store')) {
-        throw new Error('Authoritative action response does not prohibit caching');
-      }
+      if (response.status !== 200 && response.status !== 404) throw new Error(`Authoritative action read failed (${response.status})`);
+      requireNoStore(response);
       if (response.status === 404) return { kind: 'not-found' };
       let data: unknown;
       try { data = await response.json(); } catch { throw new Error('Invalid authoritative action response'); }
@@ -62,8 +65,20 @@ export function createConditionalApiClient(
         method: 'POST', headers: { ...headers(), ...condition, 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      requireNoStore(response);
       if (response.status === 412) return 'conflict';
-      if (!response.ok) throw new Error(`Conditional action write failed (${response.status})`);
+      const creating = 'ifNoneMatch' in precondition;
+      if (response.status !== (creating ? 201 : 200)) throw new Error(`Conditional action write failed (${response.status})`);
+      let data: unknown;
+      try { data = await response.json(); } catch { throw new Error('Invalid conditional action write response'); }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid conditional action write response');
+      const result = data as Record<string, unknown>;
+      if (result.updated !== true || result.created !== creating ||
+          typeof result.owner !== 'string' || result.owner.toLowerCase() !== payload.owner.toLowerCase() ||
+          typeof result.name !== 'string' || result.name.toLowerCase() !== payload.name.toLowerCase() ||
+          typeof result.lastSyncedUtc !== 'string' || !Number.isFinite(Date.parse(result.lastSyncedUtc))) {
+        throw new Error('Invalid conditional action write response');
+      }
       return 'written';
     },
   };

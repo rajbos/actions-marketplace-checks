@@ -125,6 +125,9 @@ allowed only for unique entries containing exactly their known fields; concurren
 list changes still conflict. Immutable history remains append-only. No workflow
 uses this path. Legacy-key writers must be stopped before conditional uploads:
 absence across legacy and canonical keys cannot be checked atomically.
+The experimental client requires an uncached response and a matching
+create/replace acknowledgement; a malformed success response is an error,
+not proof that no write occurred.
 
 Information being loaded (see the [report workflow](.github/workflows/report.yml)) for all actions in that dataset:
 
