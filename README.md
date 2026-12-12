@@ -85,7 +85,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner; shared status coordination and workflow integration incomplete. |
 | `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
 | `dependabot-updates.yml` / `dependabot-updates.ps1` | No TypeScript workflow replacement. |
-| `ossf-scan.yml` / `ossf-scan.ps1` | No TypeScript workflow replacement. |
+| `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner with same-filesystem status locking; production workflow and blob integration incomplete. |
 | `environment-state.yml` / `environment-state.ps1` | No TypeScript workflow replacement. |
 | `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
@@ -173,6 +173,9 @@ changes. Their `--exclusive-lock-held` flag is an assertion by the caller, not
 a lock; `--local-locks` acquires local status and queue locks instead. Neither
 provides distributed coordination; do not use them against production inputs
 before migration and integration are verified.
+The experimental `ossf:scan` command uses the scorecard API and a local
+status lock. Unlike the PowerShell scanner, it fails on unexpected HTTP errors
+instead of recording a successful check; it has no production blob integration.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.
