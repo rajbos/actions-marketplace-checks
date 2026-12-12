@@ -89,7 +89,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
 | `report.yml` / `report.ps1` | Experimental local report and alert-artifact workflow; exact formatting, edge-case parity and GitHub workflow integration incomplete. |
 | `semver-check.yml` / `semver-check.ps1` | Experimental local selection, checker-module adapter and summary; production workflow integration and live checker parity incomplete. |
-| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | No TypeScript workflow replacement. |
+| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | Experimental local prepare/execute and status reconciliation; production workflow integration and live behavior unverified. |
 | `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Experimental opt-in plan-and-execute CLI; production workflow integration and live behavior unverified. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
 | `validate-blob-token.yml` | Local opt-in blob-access validator; production workflow integration incomplete. |
@@ -161,6 +161,20 @@ that a baseline predates deletion; the caller must establish that provenance
 and coordinate writers. Its local file locks are not distributed. A
 fixture-tested conditional blob reconciliation helper exists, but is not yet
 integrated into an executable workflow or production cleanup.
+
+The experimental `cleanup:invalid` workflow snapshots a local status baseline,
+selects only explicit missing/unavailable upstreams, validates mirror IDs,
+and journals deletions before reconciling confirmed results locally, even on a
+partial failure. Preparation requires `--status`, `--work`, `--owner`,
+`--limit`, and either `--fixture` or explicit `--fetch`; execution additionally
+requires the run path, displayed plan SHA-256, owner confirmation, `--execute`,
+and `--all-writers-stopped`. Fixture plans cannot execute. Unlike the legacy
+script, it does not repair malformed entries or write during preparation, and
+its limit caps planned targets rather than continuing after failed deletions.
+An inaccessible target remains untouched and makes the run incomplete. Status
+hashes do not prove provenance, local locks do not coordinate other hosts, and
+deletion still has the name-based identity race described above. No automatic
+blob write or production workflow integration is enabled.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes

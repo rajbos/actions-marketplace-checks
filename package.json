@@ -13,6 +13,7 @@
     "blob:validate": "node dist/src/collector/blob-validation-cli.js",
     "collector:workflow": "node dist/src/collector/collector-workflow-cli.js",
     "cleanup:all": "node dist/src/collector/cleanup-all-cli.js",
+    "cleanup:invalid": "node dist/src/collector/cleanup-invalid-cli.js",
     "cleanup:reconcile": "node dist/src/collector/cleanup-reconcile-cli.js",
     "creation:workflow": "node dist/src/collector/creation-workflow-cli.js",
     "dependabot:run": "node dist/src/collector/dependabot-cli.js",
