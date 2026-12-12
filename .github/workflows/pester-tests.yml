@@ -59,6 +59,12 @@ jobs:
           Write-Host "First 10 lines of actions.json:"
           Get-Content "actions.json" -TotalCount 10 | ForEach-Object { Write-Host $_ }
       
+      - name: Install test dependencies
+        if: steps.ps1-check.outputs.changed == 'true'
+        run: |
+          . ./.github/workflows/library.ps1
+          Install-ModuleWithRetry -ModuleName "powershell-yaml"
+
       - name: Run Pester Tests
         if: steps.ps1-check.outputs.changed == 'true'
         run: Invoke-Pester -Output Normal

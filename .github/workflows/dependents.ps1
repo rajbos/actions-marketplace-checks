@@ -1,3 +1,5 @@
+$script:dependentsLookupStopped = $false
+
 function GetDependentsForRepo {
     Param (
         [Parameter(Mandatory=$true)]
@@ -6,35 +8,39 @@ function GetDependentsForRepo {
         [string]$owner
     )
 
+    if ($script:dependentsLookupStopped) {
+        return ""
+    }
+
     try {
-        # make the request
         $url = "https://github.com/$owner/$repo/network/dependents"
-        $content = Invoke-WebRequest -Uri $url -UseBasicParsing
-
-        # check for 404 status code
-        if ($response.StatusCode -eq 404) {
-            Write-Host "404 Not Found: The repository or owner does not exist."
+        $response = Invoke-WebRequest -Uri $url -UseBasicParsing
+        if ($response.StatusCode -ne 200) {
+            if ($response.StatusCode -eq 403 -or $response.StatusCode -eq 429) {
+                $script:dependentsLookupStopped = $true
+            }
+            Write-Host "Unexpected status $($response.StatusCode) loading dependents for [$owner/$repo]"
             return ""
         }
 
-        # find the text where it says "10 repositories"
-        $regex = [regex]"\d{1,3}(,\d{1,3})*\s*\n\s*Repositories"
-        $myMatches = $regex.Matches($content.Content)
-        # check for regex matches
-        if ($myMatches.Count -eq 1) {
-            # replace all spaces with nothing
-            $found = $myMatches[0].Value.Replace(" ", "").Replace("`n", "").Replace("Repositories", "")
-            Write-Debug "Found match: $found"
+        $tabs = [regex]::Matches($response.Content, '(?is)<a\b[^>]*\bhref\s*=\s*["''][^"'']*[?&](?:amp;)?dependent_type=REPOSITORY(?:&amp;[^"'']*)?["''][^>]*>.*?</a>')
+        if ($tabs.Count -eq 1) {
+            $text = [System.Net.WebUtility]::HtmlDecode(($tabs[0].Value -replace '(?s)<[^>]*>', ' '))
+            if ($text -match '^\s*([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\s+Repositories\s*$') {
+                return $Matches[1]
+            }
+        }
 
-            return $found
-        }
-        else {
-            Write-Debug "Found $($myMatches.Count) matches for owner [$owner] and repo [$repo]: https://github.com/$owner/$repo/network/dependents"
-            return ""
-        }
+        Write-Host "Could not identify a unique repository dependents count for [$owner/$repo]"
+        return ""
     }
     catch {
-        if ($_.Exception.Response.StatusCode -eq 404) {
+        $statusCode = $_.Exception.Response.StatusCode
+        if ($statusCode -eq 403 -or $statusCode -eq 429) {
+            $script:dependentsLookupStopped = $true
+            Write-Host "Stopping dependent lookups after HTTP $statusCode for [$owner/$repo]"
+        }
+        elseif ($statusCode -eq 404) {
             Write-Host "404 Not Found: The repository or owner does not exist for [$owner/$repo]"
         } else {
             Write-Host "Error loading dependents for owner [$owner/$repo]:"
@@ -42,6 +48,33 @@ function GetDependentsForRepo {
         }
         return ""
     }
+}
+
+function Update-DependentsForAction {
+    Param (
+        [Parameter(Mandatory=$true)] $action,
+        [Parameter(Mandatory=$true)] [string] $owner,
+        [Parameter(Mandatory=$true)] [string] $repo
+    )
+
+    $count = GetDependentsForRepo -owner $owner -repo $repo
+    if ([string]::IsNullOrEmpty($count)) {
+        return $false
+    }
+
+    if ($null -eq $action.dependents -or
+        ($action.dependents -isnot [System.Collections.IDictionary] -and $action.dependents -isnot [PSCustomObject])) {
+        $action | Add-Member -Name dependents -Value @{} -MemberType NoteProperty -Force
+    }
+    if ($action.dependents -is [System.Collections.IDictionary]) {
+        $action.dependents['dependents'] = $count
+        $action.dependents['dependentsLastUpdated'] = Get-Date
+    }
+    else {
+        $action.dependents | Add-Member -Name dependents -Value $count -MemberType NoteProperty -Force
+        $action.dependents | Add-Member -Name dependentsLastUpdated -Value (Get-Date) -MemberType NoteProperty -Force
+    }
+    return $true
 }
 
 function main {
