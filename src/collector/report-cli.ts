@@ -1,5 +1,5 @@
 import { closeSync, openSync, writeSync } from 'node:fs';
-import { appendFile, mkdir, mkdtemp, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,7 +9,7 @@ import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage, type BlobVersion } from './conditional-blob-storage.js';
 import { createEnvironmentClient } from './environment-client.js';
 import type { GitHubApiClient } from './github-api.js';
-import { canonicalPath } from './local-file-lock.js';
+import { pathsReferToSameFile } from './local-file-lock.js';
 import { collectReportAction, newReportData } from './report-data.js';
 import { renderReport } from './report-render.js';
 import { scanJsonArray } from './status-reader.js';
@@ -73,18 +73,8 @@ export async function runReportCli(
   if (values['upload-alerts'] && !values['legacy-writers-stopped']) throw new Error('Uploading requires --legacy-writers-stopped');
   if (env.GITHUB_STEP_SUMMARY?.trim()) {
     const protectedPaths = [values.status, ...(values['alerts-fixture'] ? [values['alerts-fixture']] : [])];
-    const summaryPath = await canonicalPath(env.GITHUB_STEP_SUMMARY);
-    const normalize = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
-    let summaryStats;
-    try { summaryStats = await stat(summaryPath); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
     for (const path of protectedPaths) {
-      const canonical = await canonicalPath(path);
-      const inputStats = await stat(canonical);
-      if (normalize(canonical) === normalize(summaryPath) ||
-          summaryStats && inputStats.ino !== 0 && inputStats.dev === summaryStats.dev && inputStats.ino === summaryStats.ino) {
+      if (await pathsReferToSameFile(path, env.GITHUB_STEP_SUMMARY)) {
         throw new Error('Report summary must not overwrite an input');
       }
     }

@@ -22,6 +22,7 @@
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
     "ossf:workflow": "node dist/src/collector/scorecard-workflow-cli.js",
     "report:workflow": "node dist/src/collector/report-cli.js",
+    "semver:workflow": "node dist/src/collector/semver-cli.js",
     "status:validate": "node dist/src/collector/status-schema-cli.js",
     "test": "pnpm build && node --test dist/test/*.test.js"
   },

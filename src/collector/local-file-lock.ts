@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { open, realpath, rm } from 'node:fs/promises';
+import { open, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 
 export async function canonicalPath(path: string): Promise<string> {
@@ -9,6 +9,21 @@ export async function canonicalPath(path: string): Promise<string> {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return join(await realpath(dirname(absolute)), basename(absolute));
   }
+}
+
+export async function pathsReferToSameFile(first: string, second: string): Promise<boolean> {
+  const [a, b] = await Promise.all([canonicalPath(first), canonicalPath(second)]);
+  const key = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+  if (key(a) === key(b)) return true;
+  const info = async (path: string) => {
+    try { return await stat(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+  const [left, right] = await Promise.all([info(a), info(b)]);
+  return !!left && !!right && left.ino !== 0 && left.dev === right.dev && left.ino === right.ino;
 }
 
 export async function withLocalFileLocks<T>(

@@ -88,7 +88,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
 | `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
 | `report.yml` / `report.ps1` | Experimental local report and alert-artifact workflow; exact formatting, edge-case parity and GitHub workflow integration incomplete. |
-| `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
+| `semver-check.yml` / `semver-check.ps1` | Experimental local selection, checker-module adapter and summary; production workflow integration and live checker parity incomplete. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
 | `validate-blob-token.yml` | Local opt-in blob-access validator; production workflow integration incomplete. |
@@ -121,6 +121,19 @@ directory, which must be inspected before retrying. Unlike the legacy
 always-run upload, alert retrieval or report failures never publish stale
 artifacts. Formatting and malformed-input behavior are not fully equivalent;
 the production workflow remains on PowerShell.
+
+The experimental `pnpm semver:workflow --status <path> --output-directory
+<new-directory> --check-live` selects repositories and invokes an installed
+`GitHubActionVersioning` PowerShell module with fresh GitHub App tokens.
+It checkpoints results as it goes. The token is sent to the checker process
+over standard input, not in command-line arguments. The command performs real
+GitHub reads and must not be run without explicit authorization; tests use
+stubbed operations and a local fake module only. App tokens without a usable
+expiry and critically low GraphQL limits with an unavailable or distant reset
+stop the run rather than proceeding. Errors produce a nonzero result, and
+interrupted runs may leave a partial output directory. The production workflow
+still uses PowerShell; module-version, deployed authentication and complete
+output parity have not been verified.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
