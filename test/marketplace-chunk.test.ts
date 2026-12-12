@@ -32,3 +32,17 @@ test('does not derive an action key from a non-GitHub URL', () => {
   const result = selectMarketplaceChunk([{ repoUrl: 'https://example.test/owner/repo' }], ['owner_repo']);
   assert.deepEqual(result.notFound, ['owner_repo']);
 });
+
+test('resolves forkedRepoName when a marketplace entry also has a different name', () => {
+  const action = { name: 'display/slug', forkedRepoName: 'owner_repo', repoUrl: 'owner/repo' };
+  assert.deepEqual(selectMarketplaceChunk([action], ['owner_repo']).selected, [action]);
+  assert.throws(() => selectMarketplaceChunk([action], ['owner_repo', 'display/slug']), /same action/);
+  assert.throws(() => selectMarketplaceChunk([
+    action, { name: 'OWNER_REPO', repoUrl: 'other/repo' },
+  ], ['owner_repo']), /Ambiguous/);
+});
+
+test('resolves a repository URL after the legacy duplicate owner prefix is removed', () => {
+  const result = selectMarketplaceChunk([{ repoUrl: 'https://github.com/github/github_safe-settings' }], ['github_safe-settings']);
+  assert.equal(result.selected.length, 1);
+});

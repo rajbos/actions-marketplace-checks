@@ -1,4 +1,4 @@
-import { valueFor, type MarketplaceAction } from './marketplace-status.js';
+import { splitRepositoryUrl, valueFor, type MarketplaceAction } from './marketplace-status.js';
 
 function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -6,15 +6,8 @@ function nonempty(value: unknown): value is string {
 
 function repositoryKey(value: string): string | null {
   const text = value.trim();
-  if (/^[^/]+\/[^/]+$/.test(text)) return text.toLowerCase();
-  try {
-    const url = new URL(text);
-    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.port) return null;
-    const [owner, repo] = url.pathname.split('/').filter(Boolean);
-    return owner && repo ? `${owner}/${repo}`.toLowerCase() : null;
-  } catch {
-    return null;
-  }
+  const coordinates = splitRepositoryUrl(text);
+  return coordinates ? `${coordinates.owner}/${coordinates.repo}`.toLowerCase() : null;
 }
 
 export function selectMarketplaceChunk(
@@ -26,10 +19,12 @@ export function selectMarketplaceChunk(
     const mirror = valueFor(action, 'forkedRepoName');
     const repoUrl = valueFor(action, 'repoUrl');
     const fromRepoUrl = !nonempty(name) && !nonempty(mirror) && nonempty(repoUrl) ? repositoryKey(repoUrl) : null;
-    const key = nonempty(name) ? name.toLowerCase() : nonempty(mirror) ? mirror.toLowerCase() : fromRepoUrl;
-    if (!key) continue;
-    if (byName.has(key)) throw new Error(`Ambiguous marketplace action key: ${key}`);
-    byName.set(key, fromRepoUrl ? { ...action, name: fromRepoUrl } : action);
+    const keys = [nonempty(name) ? name.toLowerCase() : null, nonempty(mirror) ? mirror.toLowerCase() : null, fromRepoUrl];
+    const indexed = fromRepoUrl ? { ...action, name: fromRepoUrl } : action;
+    for (const key of new Set(keys.filter((value): value is string => value !== null))) {
+      if (byName.has(key)) throw new Error(`Ambiguous marketplace action key: ${key}`);
+      byName.set(key, indexed);
+    }
   }
   const selected: MarketplaceAction[] = [];
   const notFound: string[] = [];
