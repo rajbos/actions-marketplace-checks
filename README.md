@@ -89,7 +89,8 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
 | `report.yml` / `report.ps1` | Experimental local report and alert-artifact workflow; exact formatting, edge-case parity and GitHub workflow integration incomplete. |
 | `semver-check.yml` / `semver-check.ps1` | Experimental local selection, checker-module adapter and summary; production workflow integration and live checker parity incomplete. |
-| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
+| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | No TypeScript workflow replacement. |
+| `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Experimental opt-in plan-and-execute CLI; production workflow integration and live behavior unverified. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
 | `validate-blob-token.yml` | Local opt-in blob-access validator; production workflow integration incomplete. |
 | `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch; workflow integration incomplete. |
@@ -134,6 +135,21 @@ stop the run rather than proceeding. Errors produce a nonzero result, and
 interrupted runs may leave a partial output directory. The production workflow
 still uses PowerShell; module-version, deployed authentication and complete
 output parity have not been verified.
+
+The experimental `cleanup:all` command separates planning from deletion.
+`plan` requires an owner, limit, new plan path and either a local fixture or
+explicit `--fetch`; fixture plans cannot be executed. `execute` requires
+`--execute`, the exact plan SHA-256, exact owner confirmation,
+`--all-writers-stopped`, and a new durable journal path. It verifies repository
+IDs before deletion, stops on uncertain outcomes, and never modifies status.
+An inaccessible target stops execution; deletes do not wait and retry on rate
+limits after the identity check.
+Inspect an interrupted journal before recovery. The hash detects changed plan
+bytes, not forged provenance; the writer-stoppage flag is an operator
+assertion, not a distributed lock. GitHub's name-based DELETE is not atomic
+with the identity check, so a concurrent rename/recreation can still race it.
+Do not run either live mode or switch the production workflow without explicit
+authorization and coordination; tests use fixture inputs and mocked clients.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
