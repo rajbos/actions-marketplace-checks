@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -9,6 +9,7 @@ import { prepareBlobCollectorWorkflow, prepareLocalCollectorWorkflow, runLocalCo
 import { consolidateBlobCollectorRun, consolidateLocalCollectorRun } from '../src/collector/local-collector-run.js';
 import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storage.js';
 import { runWorkflowCli } from '../src/collector/collector-workflow-cli.js';
+import { hashFile } from '../src/collector/local-collector-run.js';
 import type { CollectorPipelineDependencies } from '../src/collector/collector-pipeline.js';
 
 const now = () => new Date('2026-03-01T12:00:00Z');
@@ -21,6 +22,108 @@ function dependencies(request: CollectorPipelineDependencies['client']['request'
     now, report: () => {},
   };
 }
+
+test('imports independent worker artifacts and consolidates them through the CLI', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-artifacts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true},{"name":"o_b","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const run = await prepareLocalCollectorWorkflow({
+    statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+    limit: 2, mode: 'chunked', numberOfChunks: 2,
+  }, deps, deps);
+  assert.equal(run.chunks, 2);
+  const workers = [join(directory, 'worker-0'), join(directory, 'worker-1')];
+  for (const [id, worker] of workers.entries()) {
+    await cp(run.runDirectory, worker, { recursive: true });
+    assert.equal((await runLocalCollectorChunk(worker, id, async () => deps, () => {})).complete, true);
+    assert.equal(await runWorkflowCli(['import', '--run', run.runDirectory, '--chunk', String(id), '--artifact', worker], {}), 0);
+  }
+  await assert.rejects(runWorkflowCli(['import', '--run', run.runDirectory, '--chunk', '0', '--artifact', workers[0]!], {}), /EEXIST/);
+  assert.equal(await runWorkflowCli(['consolidate', '--run', run.runDirectory, '--status', statusPath], {}), 0);
+  assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), [
+    { name: 'o_a', mirrorFound: false }, { name: 'o_b', mirrorFound: false },
+  ]);
+});
+
+test('rejects tampered and misassigned worker artifacts before importing', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-artifacts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const run = await prepareLocalCollectorWorkflow({
+    statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+    limit: 1, mode: 'chunked', numberOfChunks: 1,
+  }, deps, deps);
+  const worker = join(directory, 'worker');
+  await cp(run.runDirectory, worker, { recursive: true });
+  await runLocalCollectorChunk(worker, 0, async () => deps, () => {});
+  const partial = join(worker, 'chunk-0-partial.json');
+  await writeFile(partial, '[{"name":"o_wrong"}]');
+  const args = ['import', '--run', run.runDirectory, '--chunk', '0', '--artifact', worker];
+  await assert.rejects(runWorkflowCli(args, {}), /hash mismatch/);
+  const manifestPath = join(worker, 'chunk-0-manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.statusHash = await hashFile(partial);
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await assert.rejects(runWorkflowCli(args, {}), /names do not match/);
+  manifest.runId = '00000000-0000-0000-0000-000000000000';
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await assert.rejects(runWorkflowCli(args, {}), /provenance or hash mismatch/);
+  assert.equal((await readdir(run.runDirectory)).some((name) => name.startsWith('chunk-0-')), false);
+});
+
+test('import rolls back new files without replacing an existing artifact', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-artifacts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const run = await prepareLocalCollectorWorkflow({
+    statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+    limit: 1, mode: 'chunked', numberOfChunks: 1,
+  }, deps, deps);
+  const worker = join(directory, 'worker');
+  await cp(run.runDirectory, worker, { recursive: true });
+  await runLocalCollectorChunk(worker, 0, async () => deps, () => {});
+  const existing = join(run.runDirectory, 'chunk-0-manifest.json');
+  await writeFile(existing, 'existing');
+  await assert.rejects(runWorkflowCli(['import', '--run', run.runDirectory, '--chunk', '0', '--artifact', worker], {}), /EEXIST/);
+  assert.equal(await readFile(existing, 'utf8'), 'existing');
+  assert.deepEqual((await readdir(run.runDirectory)).filter((name) => name.startsWith('chunk-0-')), ['chunk-0-manifest.json']);
+});
+
+test('imported partial work is saved but propagates incomplete status', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-artifacts-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const run = await prepareLocalCollectorWorkflow({
+    statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+    limit: 1, mode: 'chunked', numberOfChunks: 1,
+  }, deps, deps);
+  const worker = join(directory, 'worker');
+  await cp(run.runDirectory, worker, { recursive: true });
+  await runLocalCollectorChunk(worker, 0, async () => deps, () => {});
+  const manifestPath = join(worker, 'chunk-0-manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.complete = false;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  assert.equal(await runWorkflowCli(['import', '--run', run.runDirectory, '--chunk', '0', '--artifact', worker], {}), 0);
+  assert.equal(await runWorkflowCli(['consolidate', '--run', run.runDirectory, '--status', statusPath], {}), 1);
+  assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), [{ name: 'o_a', mirrorFound: false }]);
+});
 
 test('runs chunked collection and merges independent concurrent status changes', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));

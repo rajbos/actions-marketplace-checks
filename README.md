@@ -77,7 +77,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | Workflow / shared consumer | TypeScript status |
 |---|---|
 | `repoInfo.yml` / `repoInfo.ps1` | Local direct collector workflow; parity and remote integration incomplete. |
-| `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector and recoverable consolidation; GitHub artifacts, remote coordination and API publication not integrated. |
+| `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector, artifact import and recoverable consolidation; GitHub workflow integration and remote coordination incomplete. |
 | `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged mirror update with same-filesystem status/queue locks; production workflow integration and distributed coordination incomplete. |
 | `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner with same-filesystem queue locking; distributed coordination and workflow integration incomplete. |
 | `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner and experimental conditional blob stages; production integration incomplete. |
@@ -111,6 +111,14 @@ opt-in with `--api-max-writes` and `--legacy-writers-stopped`, plus
 The flag is an operator assertion, not a mechanism that stops legacy writers.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
+For independent workers, copy the prepared run directory to each worker and
+return each chunk's `partial`, `failures`, and `manifest` files. The `import
+--run <run-directory> --chunk <id> --artifact <directory>` command validates
+the assignment and hashes before adding those files; existing artifacts are
+never replaced. This enables offline artifact handoff, not GitHub Actions
+artifact transfer or distributed locking. Hashes detect corruption and mixing
+of runs, not malicious fabrication by a worker. Interrupted imports can leave
+unmanifested files that require inspection before retrying.
 Chunked selection uses the pre-preparation baseline, while direct selection
 uses the prepared status, matching their respective PowerShell callers.
 The combined command runs chunks sequentially. Independent chunks can run

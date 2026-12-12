@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
+import { importCollectorChunk } from './collector-artifact-import.js';
 import { DependentLookup } from './dependents.js';
 import { createDependentTransport } from './dependent-transport.js';
 import { consolidateBlobCollectorRun, consolidateLocalCollectorRun } from './local-collector-run.js';
@@ -35,12 +36,13 @@ export async function runWorkflowCli(
       status: { type: 'string' }, marketplace: { type: 'string' }, work: { type: 'string' },
       organization: { type: 'string' }, limit: { type: 'string' }, mode: { type: 'string' },
       chunks: { type: 'string' }, chunk: { type: 'string' }, run: { type: 'string' },
+      artifact: { type: 'string' },
       'blob-file': { type: 'string' }, attempts: { type: 'string' },
       'api-max-writes': { type: 'string' }, 'legacy-writers-stopped': { type: 'boolean', default: false },
     },
   });
   const report = (message: string) => console.log(message);
-  if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, consolidate or consolidate-blob');
+  if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, import, consolidate or consolidate-blob');
   let api: { client: ReturnType<typeof createConditionalApiClient>; maxWrites: number } | undefined;
   if (values['api-max-writes'] !== undefined || values['legacy-writers-stopped']) {
     const maxWrites = values['api-max-writes'];
@@ -58,6 +60,13 @@ export async function runWorkflowCli(
     const result = await consolidateLocalCollectorRun(values.run, values.status, report, api);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
+  }
+  if (positionals[0] === 'import') {
+    if (!values.run || !values.artifact || values.chunk === undefined || !/^\d+$/.test(values.chunk) ||
+        !Number.isSafeInteger(Number(values.chunk))) throw new Error('Import requires --run, --artifact and numeric --chunk');
+    await importCollectorChunk(values.run, Number(values.chunk), values.artifact);
+    report(`Imported collector chunk ${values.chunk}`);
+    return 0;
   }
   if (positionals[0] === 'consolidate-blob') {
     if (!values.run || !values['blob-file'] || !env.COLLECTOR_BLOB_SAS_URL ||
