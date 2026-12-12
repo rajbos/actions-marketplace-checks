@@ -90,7 +90,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
-| `scan-organizations.yml` | No TypeScript workflow replacement; uses shared authentication and storage plus an external action. |
+| `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
 | `validate-blob-token.yml` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
 | `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch; workflow integration incomplete. |
 | `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; timestamp coercion parity and production workflow integration incomplete. |
@@ -218,6 +218,12 @@ The experimental `node:versions` command reports the local Node.js tools cache
 and setup-node manifest. Use `--manifest <fixture>` for offline runs or explicitly
 pass `--fetch-manifest` for a live public manifest request; its workflow remains
 on PowerShell.
+The experimental `organization:scan` CLI prepares organization matrices,
+records outputs from the external scanner and consolidates scan files.
+`--upload` explicitly enables blob writes; incomplete consolidations are saved
+locally but not uploaded. Unexpected files are ignored and invalid or duplicate
+organization/action data is rejected instead of silently publishing it. The
+external scanner and production workflow remain unchanged.
 The experimental `status:validate` command validates a local JSON fixture and
 streams array records. It samples warnings from the first 100 records and
 renders a grouped Markdown summary. PowerShell's automatic timestamp coercion
