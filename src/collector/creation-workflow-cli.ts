@@ -4,10 +4,12 @@ import { parseArgs } from 'node:util';
 import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
+import { blobUrl } from './blob-storage.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
 import { applyCombinedCreationState, initializeCombinedCreationState } from './creation-combined-state.js';
 import { prepareCombinedCreationWorkflow } from './creation-combined-workflow.js';
+import { readCombinedCreationSource } from './creation-combined-source.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -50,6 +52,33 @@ export async function runCreationWorkflowCli(
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'combined-run') {
+    if (!values.run || !values.organization || !values.injection || !values['queue-directory'] ||
+        !values['state-output'] || !values['state-blob'] || !values['confirm-blob-read'] ||
+        !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Combined run requires --run, --organization, --injection, --queue-directory, --state-output, --state-blob, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    const runDirectory = values.run, organization = values.organization;
+    const sasUrl = env.BLOB_SAS_TOKEN, stateBlob = values['state-blob'];
+    const source = await readCombinedCreationSource(runDirectory);
+    const url = new URL(blobUrl(sasUrl, stateBlob, 'status'));
+    if (`${url.origin}${url.pathname}` !== source.resource) throw new Error('Combined creation state does not match the source');
+    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+    const storage = storageFactory();
+    const result = await runBudgetedCreationWorkflow({
+      runDirectory, organization, queueDirectory: values['queue-directory'],
+      outputPath: values['state-output'], storage, sasUrl,
+      afterAttempt: async () => {
+        const applied = await applyCombinedCreationState({
+          runDirectory, organization, storage, sasUrl, fileName: stateBlob, maxAttempts: 3,
+        });
+        if (applied.kind === 'conflict') throw new Error('Combined creation state write conflicted');
+        return { incomplete: applied.incomplete };
+      },
+    }, dependencies);
+    report(`Combined creation run ${result.incomplete ? 'incomplete' : 'complete'}; state SHA-256 ${result.snapshot.sha256}`);
+    return result.incomplete ? 1 : 0;
+  }
   if (positionals[0] === 'prepare-combined') {
     const numberOfChunks = number(values.chunks, 1);
     if (!values.marketplace || !values.work || !values['state-blob'] || numberOfChunks === null ||

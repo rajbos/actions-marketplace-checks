@@ -217,6 +217,7 @@ export async function exportCreationBudgetFailures(options: {
 export async function runBudgetedCreationWorkflow(options: {
   runDirectory: string; organization: string; queueDirectory: string; outputPath: string;
   storage: ConditionalBlobStorage; sasUrl: string;
+  afterAttempt?: () => Promise<{ incomplete: boolean }>;
 }, dependencies: Dependencies): Promise<{ incomplete: boolean; snapshot: Awaited<ReturnType<typeof exportCreationBudgetState>> }> {
   const { run } = await budgetForRun(options);
   const runDirectory = await canonicalPath(options.runDirectory);
@@ -236,10 +237,11 @@ export async function runBudgetedCreationWorkflow(options: {
     throw new Error('Creation queue paths must be new and distinct from the state output');
   }
   let incomplete = false;
-  let failed = false;
-  let failure: unknown;
+  let attempted = false;
+  const errors: unknown[] = [];
   try {
     for (const chunk of run.chunks) {
+      attempted = true;
       const result = await runBudgetedCreationChunk({
         ...options, id: chunk.id, queuePath: queues[chunk.id]!,
       }, dependencies);
@@ -247,15 +249,19 @@ export async function runBudgetedCreationWorkflow(options: {
     }
   } catch (error) {
     incomplete = true;
-    failed = true;
-    failure = error;
+    errors.push(error);
   }
-  let snapshot: Awaited<ReturnType<typeof exportCreationBudgetState>>;
-  try { snapshot = await exportCreationBudgetState(options); }
-  catch (error) {
-    if (failed) throw new AggregateError([failure, error], 'Creation run and state export failed');
-    throw error;
+  let snapshot: Awaited<ReturnType<typeof exportCreationBudgetState>> | undefined;
+  try { snapshot = await exportCreationBudgetState(options); } catch (error) { errors.push(error); }
+  if (attempted && options.afterAttempt) {
+    try {
+      const consolidation = await options.afterAttempt();
+      incomplete = incomplete || consolidation.incomplete;
+    }
+    catch (error) { errors.push(error); }
   }
-  if (failed) throw failure;
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, 'Creation run, state export or consolidation failed');
+  if (!snapshot) throw new Error('Creation state export did not complete');
   return { incomplete: incomplete || !!snapshot.unresolved || !!snapshot.unattempted, snapshot };
 }

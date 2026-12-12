@@ -52,6 +52,7 @@ test('combined status and queue updates survive conflicts and replay without dup
     async create(upstream) { return upstream.repo === 'a'
       ? { kind: 'success' as const } : { kind: 'error' as const, message: 'ambiguous fixture' }; },
   });
+
   const call = (args: string[]) => runCreationWorkflowCli(args, env, runtime, now, storage);
   const confirmations = ['--confirm-blob-read', '--confirm-blob-write'];
   await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state-fixture.json', ...confirmations]);
@@ -84,4 +85,52 @@ test('combined status and queue updates survive conflicts and replay without dup
   assert.equal(records.get(resource)!.data, prior);
   await assert.rejects(call(['state-apply', '--run', run, '--organization', 'example',
     '--state-blob', 'different-fixture.json', ...confirmations]), /does not match the source/);
+});
+
+test('combined-run applies completed events even when a chunk and local export fail', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'creation-combined-run-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const status = join(root, 'status.json'), queue = join(root, 'queue.json'), marketplace = join(root, 'marketplace.json');
+  await writeFile(status, '[]');
+  await writeFile(queue, '[]');
+  await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/b"}]');
+  const records = new Map<string, { data: string; version: number }>();
+  const transport: BlobTransport = async (request) => {
+    const key = new URL(request.url).pathname, prior = records.get(key);
+    if (request.method === 'GET') return prior
+      ? { status: 200, etag: `"${prior.version}"`, body: Readable.from([prior.data]) } : { status: 404 };
+    let data = '';
+    for await (const chunk of request.body!) data += chunk.toString();
+    if (prior ? request.headers?.['If-Match'] !== `"${prior.version}"` : request.headers?.['If-None-Match'] !== '*') {
+      return { status: 412 };
+    }
+    records.set(key, { data, version: (prior?.version ?? 0) + 1 });
+    return { status: 201 };
+  };
+  const storage = () => new ConditionalBlobStorage(transport);
+  const env = { BLOB_SAS_TOKEN: 'https://storage.example.test/container?sig=fixture' };
+  const now = () => new Date('2026-03-01T12:00:00Z');
+  const output = join(root, 'snapshot.json');
+  const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
+    now, report: () => {}, stoppedReason: () => null,
+    async create(upstream) {
+      if (upstream.repo === 'a') return { kind: 'success' as const };
+      await writeFile(output, 'occupied');
+      return { kind: 'error' as const, message: 'ambiguous fixture' };
+    },
+  });
+  const call = (args: string[]) => runCreationWorkflowCli(args, env, runtime, now, storage);
+  const confirmations = ['--confirm-blob-read', '--confirm-blob-write'];
+  await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state.json', ...confirmations]);
+  await call(['prepare-combined', '--marketplace', marketplace, '--work', root, '--chunks', '2',
+    '--state-blob', 'state.json', '--confirm-blob-read']);
+  const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
+  await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
+    '--budget-blob', 'budget.json', '--queue', join(run, 'queue-seed.json'), ...confirmations]);
+  await assert.rejects(call(['combined-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
+    '--queue-directory', root, '--state-output', output, '--state-blob', 'state.json', ...confirmations]), /EEXIST/);
+  const state = JSON.parse(records.get('/container/status/state.json')!.data);
+  assert.deepEqual(state.status, [{ name: 'o_a', dependabot: null, owner: 'o' }]);
+  assert.deepEqual(state.failures, [{ owner: 'o', name: 'b', timesFailed: 0 }]);
+  assert.equal(state.appliedEvents.length, 2);
 });
