@@ -3,7 +3,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { splitMirroredActions } from './chunks.js';
 import {
-  consolidateLocalCollectorRun, hashFile, isTrivyFailure, readRunManifest, withCollectorRunLock, withStatusLock,
+  consolidateLocalCollectorRun, hashFile, isTrivyFailure, readRunManifest, withCollectorChunkLock, withStatusLock,
 } from './local-collector-run.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 import { runLocalCollector } from './local-collector.js';
@@ -122,7 +122,7 @@ export async function runLocalCollectorChunk(
   runDirectory: string, id: number, dependencies: () => Promise<Dependencies>, report: (message: string) => void,
 ): Promise<ChunkArtifact> {
   if (!Number.isSafeInteger(id) || id < 0) throw new Error('Invalid collector chunk ID');
-  return withCollectorRunLock(runDirectory, async (runDirectory) => {
+  return withCollectorChunkLock(runDirectory, id, async (runDirectory) => {
     const manifest = await readRunManifest(runDirectory);
     if (manifest.version !== 2 || !manifest.preparedHash ||
         !manifest.mirrorOrganization?.trim() || typeof manifest.limit !== 'number' ||

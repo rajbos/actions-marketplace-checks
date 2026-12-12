@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DependentLookup } from '../src/collector/dependents.js';
-import { runLocalCollectorWorkflow } from '../src/collector/local-collector-workflow.js';
+import { prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from '../src/collector/local-collector-workflow.js';
 import { consolidateLocalCollectorRun } from '../src/collector/local-collector-run.js';
 import { runWorkflowCli } from '../src/collector/collector-workflow-cli.js';
 import type { CollectorPipelineDependencies } from '../src/collector/collector-pipeline.js';
@@ -384,4 +384,39 @@ test('does not reuse old artifacts when a chunk retry fails before collection', 
     assert.equal(Object.hasOwn(manifest, 'statusHash'), false);
     await assert.rejects(readFile(result.chunks[0]!.statusPath, 'utf8'), /ENOENT/);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('allows distinct chunks concurrently but excludes consolidation and duplicate attempts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  let release = () => {};
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true},{"name":"o_b","mirrorFound":true}]');
+    await writeFile(marketplacePath, '[]');
+    const good = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    let started = () => {};
+    const began = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const slow = dependencies(async () => {
+      started();
+      await gate;
+      return { kind: 'error', status: 404, message: 'not found', url: 'fixture' };
+    });
+    const run = await prepareLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 2, mode: 'chunked', numberOfChunks: 2,
+    }, good, good);
+    const first = runLocalCollectorChunk(run.runDirectory, 0, async () => slow, () => {});
+    await began;
+    await assert.rejects(consolidateLocalCollectorRun(run.runDirectory, statusPath, () => {}), /EEXIST/);
+    await assert.rejects(runLocalCollectorChunk(run.runDirectory, 0, async () => good, () => {}), /EEXIST/);
+    const second = await runLocalCollectorChunk(run.runDirectory, 1, async () => good, () => {});
+    assert.equal(second.complete, true);
+    release();
+    assert.equal((await first).complete, true);
+    assert.deepEqual(await consolidateLocalCollectorRun(run.runDirectory, statusPath, () => {}), {
+      consolidated: 2, incomplete: false,
+    });
+  } finally { release(); await rm(directory, { recursive: true, force: true }); }
 });

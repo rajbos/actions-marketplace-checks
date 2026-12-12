@@ -106,9 +106,9 @@ injected conditional API client receives only this run's collected changes,
 and is skipped if artifacts are incomplete; the CLI does not enable API uploads.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
-The combined command runs chunks sequentially. Independent chunk invocations
-share a run lock with consolidation and fail immediately if it is held; they
-cannot run concurrently and callers must retry them. Locks are exclusive files
+The combined command runs chunks sequentially. Independent chunks can run
+concurrently, but duplicate chunks and consolidation while any chunk is active
+fail immediately; callers must retry lock contention. Locks are exclusive files
 on the same filesystem, not distributed locks: other writers
 must use the same lock, and a lock left by a terminated process requires manual
 inspection. The collection command can make real GitHub calls and run scanners;

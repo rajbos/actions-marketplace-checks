@@ -88,6 +88,27 @@ export async function withCollectorRunLock<T>(runDirectory: string, operation: (
   }
 }
 
+export async function withCollectorChunkLock<T>(
+  runDirectory: string, id: number, operation: (resolvedRun: string) => Promise<T>,
+): Promise<T> {
+  let chunkLock: Awaited<ReturnType<typeof open>> | undefined;
+  let chunkLockPath = '';
+  let resolvedRun = '';
+  try {
+    await withCollectorRunLock(runDirectory, async (run) => {
+      resolvedRun = run;
+      chunkLockPath = join(run, `.chunk-${id}.lock`);
+      chunkLock = await open(chunkLockPath, 'wx', 0o600);
+    });
+    return await operation(resolvedRun);
+  } finally {
+    if (chunkLock) {
+      try { await chunkLock.close(); }
+      finally { await rm(chunkLockPath); }
+    }
+  }
+}
+
 export async function consolidateLocalCollectorRun(
   runDirectory: string, statusPath: string, report: (message: string) => void,
   api?: { client: ConditionalActionClient; maxWrites: number },
@@ -95,7 +116,16 @@ export async function consolidateLocalCollectorRun(
   if (api && (!Number.isSafeInteger(api.maxWrites) || api.maxWrites < 0)) {
     throw new RangeError('Invalid conditional upload limit');
   }
-  return withCollectorRunLock(runDirectory, (resolvedRun) => consolidateUnlocked(resolvedRun, statusPath, report, api));
+  return withCollectorRunLock(runDirectory, async (resolvedRun) => {
+    const manifest = await readRunManifest(resolvedRun);
+    for (const chunk of manifest.chunks) {
+      const path = join(resolvedRun, `.chunk-${chunk.id}.lock`);
+      const lock = await open(path, 'wx', 0o600);
+      try { await lock.close(); }
+      finally { await rm(path); }
+    }
+    return consolidateUnlocked(resolvedRun, statusPath, report, api);
+  });
 }
 
 async function consolidateUnlocked(
