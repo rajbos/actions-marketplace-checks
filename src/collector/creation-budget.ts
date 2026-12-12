@@ -13,6 +13,7 @@ export interface CreationBudgetBinding {
   limit: number;
   resource: string;
   fileName: string;
+  failureBaselineHash: string;
 }
 
 interface Entry { name: string; token: string; state: 'pending' | 'created'; failed: boolean }
@@ -27,14 +28,15 @@ function isBinding(value: unknown): value is CreationBudgetBinding {
     typeof item.limit === 'number' && Number.isSafeInteger(item.limit) && item.limit >= 0 &&
     typeof item.resource === 'string' && /^https:\/\/[^?#]+$/i.test(item.resource) &&
     typeof item.fileName === 'string' && /^[a-zA-Z0-9._-]+$/.test(item.fileName) &&
-    item.fileName !== '.' && item.fileName !== '..';
+    item.fileName !== '.' && item.fileName !== '..' &&
+    typeof item.failureBaselineHash === 'string' && /^[a-f0-9]{64}$/.test(item.failureBaselineHash);
 }
 
 export function parseCreationBudgetBinding(value: unknown): CreationBudgetBinding {
   if (!isBinding(value)) throw new Error('Invalid creation budget binding');
   return {
     version: 1, runId: value.runId, runHash: value.runHash, organization: value.organization,
-    limit: value.limit, resource: value.resource, fileName: value.fileName,
+    limit: value.limit, resource: value.resource, fileName: value.fileName, failureBaselineHash: value.failureBaselineHash,
   };
 }
 
@@ -42,6 +44,7 @@ function parseLedger(value: unknown, binding: CreationBudgetBinding, allowed: Re
   if (!isBinding(value) || !value || typeof value !== 'object' || !('entries' in value) ||
       value.runId !== binding.runId || value.runHash !== binding.runHash || value.organization !== binding.organization ||
       value.limit !== binding.limit || value.resource !== binding.resource || value.fileName !== binding.fileName ||
+      value.failureBaselineHash !== binding.failureBaselineHash ||
       !Array.isArray(value.entries)) {
     throw new Error('Creation budget does not match the run');
   }
@@ -148,6 +151,12 @@ export class CreationBudget {
         return { id: entry.token, owner: entry.name.slice(0, separator), name: entry.name.slice(separator + 1) };
       }),
       write: false,
+    }));
+  }
+
+  async snapshot(): Promise<Array<{ name: string; state: 'pending' | 'created'; failed: boolean }>> {
+    return this.update((ledger) => ({
+      result: ledger.entries.map(({ name, state, failed }) => ({ name, state, failed })), write: false,
     }));
   }
 }

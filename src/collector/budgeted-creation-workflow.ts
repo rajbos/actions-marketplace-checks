@@ -1,11 +1,14 @@
-import { open, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, open, readFile, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { cleanupPlanHash } from './cleanup-all.js';
 import { CreationBudget, parseCreationBudgetBinding } from './creation-budget.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { hashFile, readRunManifest, withCollectorRunLock } from './local-collector-run.js';
 import { runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
-import { canonicalPath } from './local-file-lock.js';
+import { canonicalPath, withLocalFileLocks } from './local-file-lock.js';
+import { isFailedMirrorCreation } from './marketplace-mirror-creation.js';
+import { readCollectorStatus, readJsonArray } from './status-reader.js';
 import { writeJsonValue } from './status-file.js';
 
 type Dependencies = Parameters<typeof runLocalCreationWorkflowChunk>[3];
@@ -19,7 +22,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 export async function initializeCreationBudget(options: {
-  runDirectory: string; organization: string; limit: number;
+  runDirectory: string; organization: string; limit: number; failureQueuePath: string;
   storage: ConditionalBlobStorage; sasUrl: string; fileName: string;
 }): Promise<void> {
   await withCollectorRunLock(options.runDirectory, async (runDirectory) => {
@@ -28,6 +31,7 @@ export async function initializeCreationBudget(options: {
     parseCreationBudgetBinding({
       version: 1, runId: run.runId, runHash: '0'.repeat(64), organization: options.organization,
       limit: options.limit, fileName: options.fileName, resource: 'https://budget.invalid/placeholder',
+      failureBaselineHash: '0'.repeat(64),
     });
     for (const chunk of run.chunks) {
       if (await exists(join(runDirectory, `.chunk-${chunk.id}.lock`)) ||
@@ -40,8 +44,21 @@ export async function initializeCreationBudget(options: {
     try { await marker.writeFile('{"state":"initializing"}'); await marker.sync(); }
     finally { await marker.close(); }
     const runHash = await hashFile(join(runDirectory, 'run.json'));
+    const baselinePath = join(runDirectory, 'failure-baseline.json');
+    await withLocalFileLocks([options.failureQueuePath], async ([queue]) => {
+      if (!queue) throw new Error('Missing creation failure queue');
+      await copyFile(queue, baselinePath, constants.COPYFILE_EXCL);
+    });
+    const failures = await readJsonArray(baselinePath, isFailedMirrorCreation);
+    const keys = new Set<string>();
+    for (const failure of failures) {
+      const key = `${failure.owner}/${failure.name}`.toLowerCase();
+      if (keys.has(key)) throw new Error('Duplicate creation failure entry');
+      keys.add(key);
+    }
+    const failureBaselineHash = await hashFile(baselinePath);
     const binding = await CreationBudget.initialize(options.storage, options.sasUrl, options.fileName, {
-      version: 1, runId: run.runId, runHash, organization: options.organization, limit: options.limit,
+      version: 1, runId: run.runId, runHash, organization: options.organization, limit: options.limit, failureBaselineHash,
     });
     if (await hashFile(join(runDirectory, 'run.json')) !== runHash) throw new Error('Creation run changed during budget initialization');
     await writeJsonValue(path, binding);
@@ -52,7 +69,13 @@ export async function runBudgetedCreationChunk(options: {
   runDirectory: string; id: number; queuePath: string; organization: string;
   storage: ConditionalBlobStorage; sasUrl: string;
 }, dependencies: Dependencies): Promise<{ complete: boolean }> {
-  const { budget, binding } = await budgetForRun(options);
+  const { budget, binding, run } = await budgetForRun(options);
+  const assigned = new Set((run.chunks[options.id]?.names ?? []).map((name) => name.toLowerCase()));
+  const baselineFailures = await readJsonArray(join(options.runDirectory, 'failure-baseline.json'), isFailedMirrorCreation);
+  if (baselineFailures.some((entry) => entry.timesFailed === Number.MAX_SAFE_INTEGER &&
+      assigned.has(`${entry.owner}_${entry.name}`.toLowerCase()))) {
+    throw new Error('Creation failure count cannot be incremented');
+  }
   return runLocalCreationWorkflowChunk(options.runDirectory, options.id, options.queuePath, {
     ...dependencies,
     create: async (upstream) => {
@@ -74,7 +97,9 @@ async function budgetForRun(options: {
   if (run.kind !== 'mirror-creation') throw new Error('Invalid mirror creation run');
   const binding = parseCreationBudgetBinding(JSON.parse(await readFile(join(options.runDirectory, 'budget.json'), 'utf8')) as unknown);
   if (binding.runId !== run.runId || binding.organization !== options.organization ||
-      binding.runHash !== await hashFile(join(options.runDirectory, 'run.json'))) {
+      binding.runHash !== await hashFile(join(options.runDirectory, 'run.json')) ||
+      binding.failureBaselineHash !== await hashFile(join(options.runDirectory, 'failure-baseline.json')) ||
+      run.baselineHash !== await hashFile(join(options.runDirectory, 'baseline.json'))) {
     throw new Error('Creation budget binding does not match the run');
   }
   const allowed = new Set(run.chunks.flatMap((chunk) => chunk.names.map((name) => name.toLowerCase())));
@@ -82,6 +107,67 @@ async function budgetForRun(options: {
   return { budget, binding, run };
 }
 
+export async function exportCreationBudgetState(options: {
+  runDirectory: string; organization: string; outputPath: string; storage: ConditionalBlobStorage; sasUrl: string;
+}): Promise<{ created: number; failures: number; unresolved: number; unattempted: number; sha256: string }> {
+  const runDirectory = await canonicalPath(options.runDirectory);
+  const output = await canonicalPath(options.outputPath);
+  const rel = relative(runDirectory, output);
+  if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))) {
+    throw new Error('State export must be outside the creation run directory');
+  }
+  const { budget, binding, run } = await budgetForRun(options);
+  const [status, failures, entries] = await Promise.all([
+    readCollectorStatus(join(runDirectory, 'baseline.json')),
+    readJsonArray(join(runDirectory, 'failure-baseline.json'), isFailedMirrorCreation),
+    budget.snapshot(),
+  ]);
+  const known = new Set<string>();
+  for (const action of status) {
+    const key = action.name.toLowerCase();
+    if (known.has(key)) throw new Error('Duplicate baseline status action');
+    known.add(key);
+  }
+  const failed = new Map<string, typeof failures[number]>();
+  for (const failure of failures) {
+    const key = `${failure.owner}/${failure.name}`.toLowerCase();
+    if (failed.has(key)) throw new Error('Duplicate creation failure entry');
+    failed.set(key, failure);
+  }
+  let created = 0, failureCount = 0, unresolved = 0;
+  for (const entry of entries) {
+    const index = entry.name.indexOf('_');
+    if (index <= 0 || index === entry.name.length - 1) throw new Error('Invalid creation target');
+    const owner = entry.name.slice(0, index), name = entry.name.slice(index + 1);
+    if (entry.state === 'created') {
+      const key = entry.name.toLowerCase();
+      if (known.has(key)) throw new Error('Created mirror already appears in the baseline');
+      known.add(key);
+      status.push({ name: entry.name, dependabot: null, owner });
+      created++;
+    } else {
+      unresolved++;
+      if (entry.failed) {
+        const key = `${owner}/${name}`.toLowerCase(), previous = failed.get(key);
+        if (previous) {
+          if (previous.timesFailed === Number.MAX_SAFE_INTEGER) throw new Error('Creation failure count overflow');
+          previous.timesFailed++;
+        } else {
+          const item = { owner, name, timesFailed: 0 };
+          failures.push(item);
+          failed.set(key, item);
+        }
+        failureCount++;
+      }
+    }
+  }
+  const attempted = new Set(entries.map((entry) => entry.name.toLowerCase()));
+  const unattempted = run.chunks.flatMap((chunk) => chunk.names)
+    .filter((name) => !known.has(name.toLowerCase()) && !attempted.has(name.toLowerCase())).length;
+  const bytes = Buffer.from(`${JSON.stringify({ version: 1, runId: binding.runId, status, failures, unresolved, unattempted })}\n`);
+  await writeFile(output, bytes, { flag: 'wx', mode: 0o600 });
+  return { created, failures: failureCount, unresolved, unattempted, sha256: cleanupPlanHash(bytes) };
+}
 export async function exportCreationBudgetFailures(options: {
   runDirectory: string; organization: string; outputPath: string; storage: ConditionalBlobStorage; sasUrl: string;
 }): Promise<{ count: number; sha256: string }> {

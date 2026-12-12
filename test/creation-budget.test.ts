@@ -28,7 +28,8 @@ function memoryBlob() {
 
 test('conditional concurrent reservations cannot exceed the global limit', async () => {
   const blob = memoryBlob();
-  const options = { version: 1 as const, runId: '01234567-0123-0123-0123-012345678901', runHash: 'a'.repeat(64), organization: 'example', limit: 1 };
+  const options = { version: 1 as const, runId: '01234567-0123-0123-0123-012345678901', runHash: 'a'.repeat(64),
+    organization: 'example', limit: 1, failureBaselineHash: 'b'.repeat(64) };
   const binding = await CreationBudget.initialize(blob.storage(), sas, 'budget-fixture.json', options);
   const allowed = new Set(['o_a', 'o_b']);
   const first = new CreationBudget(blob.storage(), sas, binding.fileName, binding, allowed);
@@ -49,10 +50,11 @@ test('budgeted staged chunks reserve before creation and fail closed on ambiguou
   const root = await mkdtemp(join(tmpdir(), 'creation-budget-workflow-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const status = join(root, 'status-fixture.json'), marketplace = join(root, 'marketplace-fixture.json');
-  const names = join(root, 'names-fixture.json');
+  const names = join(root, 'names-fixture.json'), baselineQueue = join(root, 'queue-baseline.json');
   await writeFile(status, '[]');
   await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/b"}]');
   await writeFile(names, '["o_a","o_b"]');
+  await writeFile(baselineQueue, '[{"owner":"o","name":"a","timesFailed":2}]');
   let creates = 0;
   const now = () => new Date('2026-03-01T12:00:00Z');
   const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
@@ -65,7 +67,7 @@ test('budgeted staged chunks reserve before creation and fail closed on ambiguou
     '--names', names, '--work', root, '--chunks', '2'], env, runtime, now, blob.storage), 0);
   const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
   assert.equal(await runCreationWorkflowCli(['budget-init', '--run', run, '--organization', 'example', '--limit', '1',
-    '--budget-blob', 'budget-fixture.json', '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage), 0);
+    '--budget-blob', 'budget-fixture.json', '--queue', baselineQueue, '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage), 0);
   const common = ['--run', run, '--organization', 'example', '--injection', 'fixture',
     '--confirm-blob-read', '--confirm-blob-write'];
   assert.equal(await runCreationWorkflowCli(['budget-chunk', ...common, '--chunk', '0', '--queue', join(root, 'queue-0.json')],
@@ -81,6 +83,17 @@ test('budgeted staged chunks reserve before creation and fail closed on ambiguou
   const failureExport = JSON.parse(await readFile(output, 'utf8'));
   assert.deepEqual(failureExport.failures.map((entry: { owner: string; name: string }) => [entry.owner, entry.name]), [['o', 'a']]);
   assert.equal(failureExport.failures[0].id, JSON.parse(blob.contents()!).entries[0].token);
+  const statePath = join(root, 'state.json');
+  assert.equal(await runCreationWorkflowCli(['budget-state', '--run', run, '--organization', 'example',
+    '--state-output', statePath, '--confirm-blob-read'], env, runtime, now, blob.storage), 1);
+  const state = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.deepEqual(state.failures, [{ owner: 'o', name: 'a', timesFailed: 3 }]);
+  assert.equal(state.unresolved, 1);
+  assert.equal(state.unattempted, 1);
+  const secondState = join(root, 'state-again.json');
+  assert.equal(await runCreationWorkflowCli(['budget-state', '--run', run, '--organization', 'example',
+    '--state-output', secondState, '--confirm-blob-read'], env, runtime, now, blob.storage), 1);
+  assert.deepEqual(JSON.parse(await readFile(secondState, 'utf8')), state);
   await assert.rejects(runCreationWorkflowCli(['budget-failures', '--run', run, '--organization', 'example',
     '--failures-output', output, '--confirm-blob-read'], env, runtime, now, blob.storage), /EEXIST/);
   await assert.rejects(runCreationWorkflowCli(['budget-chunk', ...common, '--chunk', '0', '--queue', join(root, 'queue-0.json')],
@@ -88,16 +101,20 @@ test('budgeted staged chunks reserve before creation and fail closed on ambiguou
   await assert.rejects(runCreationWorkflowCli(['chunk', '--run', run, '--organization', 'example', '--injection', 'fixture',
     '--chunk', '1', '--queue', join(root, 'queue-1.json')], env, runtime, now, blob.storage), /budgeted/);
   assert.equal(JSON.parse(await readFile(join(run, 'chunk-0-manifest.json'), 'utf8')).complete, false);
+  await writeFile(join(run, 'failure-baseline.json'), '[]');
+  await assert.rejects(runCreationWorkflowCli(['budget-state', '--run', run, '--organization', 'example',
+    '--state-output', join(root, 'tampered.json'), '--confirm-blob-read'], env, runtime, now, blob.storage), /binding/);
 });
 
 test('successful budgeted chunks persist both the reservation and status artifact', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'creation-budget-success-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const status = join(root, 'status-fixture.json'), marketplace = join(root, 'marketplace-fixture.json');
-  const names = join(root, 'names-fixture.json');
+  const names = join(root, 'names-fixture.json'), baselineQueue = join(root, 'queue-baseline.json');
   await writeFile(status, '[]');
   await writeFile(marketplace, '[{"repoUrl":"o/a"}]');
   await writeFile(names, '["o_a"]');
+  await writeFile(baselineQueue, '[]');
   const now = () => new Date('2026-03-01T12:00:00Z');
   const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
     now, report: () => {}, stoppedReason: () => null,
@@ -108,11 +125,15 @@ test('successful budgeted chunks persist both the reservation and status artifac
     '--names', names, '--work', root, '--chunks', '1'], env, runtime, now, blob.storage);
   const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
   await runCreationWorkflowCli(['budget-init', '--run', run, '--organization', 'example', '--limit', '1',
-    '--budget-blob', 'budget-fixture.json', '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage);
+    '--budget-blob', 'budget-fixture.json', '--queue', baselineQueue, '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage);
   assert.equal(await runCreationWorkflowCli(['budget-chunk', '--run', run, '--chunk', '0',
     '--queue', join(root, 'queue.json'), '--organization', 'example', '--injection', 'fixture',
     '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage), 0);
   assert.equal(JSON.parse(blob.contents()!).entries[0].state, 'created');
+  const statePath = join(root, 'state.json');
+  assert.equal(await runCreationWorkflowCli(['budget-state', '--run', run, '--organization', 'example',
+    '--state-output', statePath, '--confirm-blob-read'], env, runtime, now, blob.storage), 0);
+  assert.deepEqual(JSON.parse(await readFile(statePath, 'utf8')).status, [{ name: 'o_a', dependabot: null, owner: 'o' }]);
   assert.equal(JSON.parse(await readFile(join(run, 'chunk-0-partial.json'), 'utf8'))[0].name, 'o_a');
   assert.equal(await runCreationWorkflowCli(['consolidate', '--run', run, '--status', status], env, runtime, now, blob.storage), 0);
   assert.equal(JSON.parse(await readFile(status, 'utf8'))[0].name, 'o_a');

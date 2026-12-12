@@ -264,7 +264,9 @@ It does not replace automatic work selection or provide distributed queue
 locking. Running a chunk with real credentials creates mirrors.
 The experimental `budget-init` and `budget-chunk` creation stages bind a run
 to a conditional blob ledger and reserve a global slot before each attempt.
-They require explicit blob-read and blob-write confirmations. Both successful
+The cap applies to workers sharing that one run and ledger, not separate runs.
+Initialization snapshots an explicit local failure-queue baseline. The stages
+require explicit blob-read and blob-write confirmations. Both successful
 creations and unresolved attempts consume slots; an error or interrupted
 process leaves its reservation pending for operator investigation rather than
 assuming no mirror was created. Budgeted chunks cannot be rerun automatically
@@ -272,9 +274,12 @@ and cannot use the unbudgeted chunk entrypoint. This conservative budget can
 underutilize the legacy success limit. Returned creation failures are recorded
 idempotently in the same conditional ledger, and `budget-failures` exports a
 point-in-time event snapshot with stable IDs. It is not a legacy failure queue
-and may omit in-flight attempts; queue consolidation and atomic status/queue
-publication remain unresolved. Local run locks do not coordinate different
-hosts. No production workflow uses these stages.
+and may omit in-flight attempts. `budget-state` materializes status and queue
+together from one ledger read and the captured baselines, reporting unresolved
+and unattempted targets. It is a point-in-time artifact, not a merge with
+external writers. Atomic publication to the existing separate status and queue
+blobs remains unresolved. Local run locks do not coordinate different hosts.
+No production workflow uses these stages.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation. Missing requested mirrors and failed artifact writes leave the

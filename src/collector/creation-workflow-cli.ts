@@ -5,7 +5,7 @@ import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
-import { exportCreationBudgetFailures, initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
+import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -41,10 +41,23 @@ export async function runCreationWorkflowCli(
       'budget-blob': { type: 'string' }, 'confirm-blob-read': { type: 'boolean', default: false },
       'confirm-blob-write': { type: 'boolean', default: false },
       'failures-output': { type: 'string' },
+      'state-output': { type: 'string' },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'budget-state') {
+    if (!values.run || !values.organization || !values['state-output'] ||
+        !values['confirm-blob-read'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('State export requires --run, --organization, --state-output, --confirm-blob-read and BLOB_SAS_TOKEN');
+    }
+    const result = await exportCreationBudgetState({
+      runDirectory: values.run, organization: values.organization, outputPath: values['state-output'],
+      storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
+    });
+    report(`Exported creation state: ${result.created} created, ${result.failures} failures, ${result.unresolved} unresolved, ${result.unattempted} unattempted; SHA-256 ${result.sha256}`);
+    return result.unresolved || result.unattempted ? 1 : 0;
+  }
   if (positionals[0] === 'budget-failures') {
     if (!values.run || !values.organization || !values['failures-output'] ||
         !values['confirm-blob-read'] || !env.BLOB_SAS_TOKEN) {
@@ -59,12 +72,12 @@ export async function runCreationWorkflowCli(
   }
   if (positionals[0] === 'budget-init') {
     const limit = number(values.limit, 0);
-    if (!values.run || !values.organization || !values['budget-blob'] || limit === null ||
+    if (!values.run || !values.organization || !values['budget-blob'] || !values.queue || limit === null ||
         !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
-      throw new Error('Budget initialization requires --run, --organization, --limit, --budget-blob, blob confirmations and BLOB_SAS_TOKEN');
+      throw new Error('Budget initialization requires --run, --organization, --limit, --budget-blob, --queue, blob confirmations and BLOB_SAS_TOKEN');
     }
     await initializeCreationBudget({
-      runDirectory: values.run, organization: values.organization, limit,
+      runDirectory: values.run, organization: values.organization, limit, failureQueuePath: values.queue,
       fileName: values['budget-blob'], storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
     });
     report('Creation budget initialized');
