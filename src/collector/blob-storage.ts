@@ -23,8 +23,12 @@ export type BlobTransport = (request: BlobRequest) => Promise<BlobResponse>;
 
 export function blobUrl(sasUrl: string, fileName: string, folder: string | null): string {
   if (!/^[a-zA-Z0-9._-]+$/.test(fileName) || fileName === '.' || fileName === '..') throw new Error('Invalid blob file name');
-  const url = new URL(sasUrl);
-  if (url.protocol !== 'https:' || !url.search || url.hash) throw new Error('Invalid blob storage SAS URL');
+  let url: URL;
+  try { url = new URL(sasUrl); }
+  catch { throw new Error('Invalid blob storage SAS URL'); }
+  if (url.protocol !== 'https:' || !url.search || url.hash || url.username || url.password) {
+    throw new Error('Invalid blob storage SAS URL');
+  }
   url.pathname = `${url.pathname.replace(/\/$/, '')}/${folder ? `${folder}/` : ''}${fileName}`;
   return url.toString();
 }

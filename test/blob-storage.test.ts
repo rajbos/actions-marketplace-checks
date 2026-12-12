@@ -4,9 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { BlobStorage, type BlobRequest } from '../src/collector/blob-storage.js';
+import { BlobStorage, blobUrl, type BlobRequest } from '../src/collector/blob-storage.js';
 
 const sas = 'https://storage.example.test/container/data?sig=secret';
+
+test('invalid SAS URLs fail without exposing their contents', () => {
+  for (const invalid of ['bad-url?sig=secret', 'https://user:secret@storage.example.test/data?sig=secret']) {
+    assert.throws(() => blobUrl(invalid, 'status.json', 'status'), (error: unknown) =>
+      error instanceof Error && error.message === 'Invalid blob storage SAS URL');
+  }
+});
 
 test('downloads status and marketplace input at their distinct blob paths', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'collector-test-'));
