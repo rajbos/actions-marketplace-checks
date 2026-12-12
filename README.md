@@ -151,6 +151,17 @@ with the identity check, so a concurrent rename/recreation can still race it.
 Do not run either live mode or switch the production workflow without explicit
 authorization and coordination; tests use fixture inputs and mocked clients.
 
+For local recovery, `cleanup:reconcile` accepts the plan, journal, a
+pre-deletion status baseline and the current status file, with SHA-256 values
+for the first three, `--apply` and `--all-writers-stopped`. It removes only
+confirmed journal entries that still exactly match the baseline, preserves
+other changes, and exits nonzero for an incomplete journal. Conflicts prevent
+all status writes. Hashes detect changed bytes, not forged journals or proof
+that a baseline predates deletion; the caller must establish that provenance
+and coordinate writers. Its local file locks are not distributed. A
+fixture-tested conditional blob reconciliation helper exists, but is not yet
+integrated into an executable workflow or production cleanup.
+
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
 and run identifiers before merging; incomplete chunks remain visible. An
