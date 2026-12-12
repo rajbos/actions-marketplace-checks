@@ -36,6 +36,37 @@ function contains(values: readonly string[], value: unknown): boolean {
   return typeof value === 'string' && values.some((item) => item.toLowerCase() === value.toLowerCase());
 }
 
+function powershellJsonDate(value: unknown): string | null {
+  // ConvertFrom-Json materializes ISO timestamps as DateTime before the legacy format check.
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(?:Z|([+-])(\d{2}):(\d{2}))?$/i.exec(value);
+  if (!match) return null;
+  const yearValue = Number(match[1]);
+  const monthValue = Number(match[2]);
+  const dayValue = Number(match[3]);
+  const hourValue = Number(match[4]);
+  const minuteValue = Number(match[5]);
+  const secondValue = Number(match[6]);
+  const leap = yearValue % 4 === 0 && (yearValue % 100 !== 0 || yearValue % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (!yearValue || monthValue < 1 || monthValue > 12 || dayValue < 1 || dayValue > days[monthValue - 1]! ||
+      hourValue > 24 || minuteValue > 59 || secondValue > 59 ||
+      (hourValue === 24 && (minuteValue !== 0 || secondValue !== 0 || Number(match[7] ?? 0) !== 0)) ||
+      Number(match[9] ?? 0) > 14 || Number(match[10] ?? 0) > 59 ||
+      (Number(match[9] ?? 0) === 14 && Number(match[10] ?? 0) !== 0)) return null;
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return null;
+  const utc = /Z$/i.test(value);
+  const pad = (number: number) => String(number).padStart(2, '0');
+  const year = utc ? parsed.getUTCFullYear() : parsed.getFullYear();
+  const month = (utc ? parsed.getUTCMonth() : parsed.getMonth()) + 1;
+  const day = utc ? parsed.getUTCDate() : parsed.getDate();
+  const hour = utc ? parsed.getUTCHours() : parsed.getHours();
+  const minute = utc ? parsed.getUTCMinutes() : parsed.getMinutes();
+  const second = utc ? parsed.getUTCSeconds() : parsed.getSeconds();
+  return `${pad(month)}/${pad(day)}/${String(year).padStart(4, '0')} ${pad(hour)}:${pad(minute)}:${pad(second)}`;
+}
+
 export function validateStatusAction(value: unknown, index: number): SchemaFinding[] {
   const action = object(value);
   if (!action) throw new Error(`Object ${index} is not a JSON object`);
@@ -65,7 +96,10 @@ export function validateStatusAction(value: unknown, index: number): SchemaFindi
   if (present(repoInfo)) {
     if (object(repoInfo)) {
       const updated = property(repoInfo, 'updated_at');
-      if (present(updated) && !/^\d{4}-\d{2}-\d{2}/.test(text(updated))) warn(`repoInfo.updated_at has unexpected format: ${text(updated)}`);
+      const convertedDate = powershellJsonDate(updated);
+      if (convertedDate !== null || present(updated) && !/^\d{4}-\d{2}-\d{2}/.test(text(updated))) {
+        warn(`repoInfo.updated_at has unexpected format: ${convertedDate ?? text(updated)}`);
+      }
     } else warn(`repoInfo should be object, found: ${typeName(repoInfo)}`);
   }
   const immutable = get('immutableReleases');

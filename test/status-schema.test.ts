@@ -19,6 +19,11 @@ test('schema decisions match PowerShell on representative status fixtures', () =
       releasesConsidered: 11, immutableCount: 1, notImmutableCount: 0, unknownCount: 0, knownCount: 2, summary: '' },
       immutableReleaseSummary: 'invalid' },
     { owner: 'o', name: 'o_repo', immutableReleaseObservations: 'bad', actionType: 8, ossfScore: 'oops' },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-13T04:05:06Z' } },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-13T04:05:06+02:00' } },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-31T04:05:06Z' } },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-13T04:05:06.123456789Z' } },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '0001-01-01T04:05:06Z' } },
   ];
   const script = `
 $items = [Console]::In.ReadToEnd() | ConvertFrom-Json
