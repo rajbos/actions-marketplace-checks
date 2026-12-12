@@ -32,6 +32,7 @@ export async function withStatusLock<T>(statusPath: string, operation: (resolved
 
 export interface RunManifest {
   version: 1 | 2;
+  kind?: 'mirror-update';
   runId: string;
   baselineHash: string;
   marketplaceHash: string;
@@ -54,6 +55,7 @@ function isRunManifest(value: unknown): value is RunManifest {
           !blob.etag.trim() || blob.etag.trim() === '*' || /[\r\n]/.test(blob.etag)))) return false;
   }
   if ((run.version !== 1 && run.version !== 2) ||
+      (run.kind !== undefined && run.kind !== 'mirror-update') ||
       (run.version === 2 && (typeof run.preparedHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.preparedHash))) ||
       typeof run.runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(run.runId) ||
       typeof run.baselineHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.baselineHash) ||
@@ -197,6 +199,21 @@ async function consolidateUnlocked(
         await copyFile(join(runDirectory, `chunk-${chunk.id}-failures.json`), failuresPath);
         if (await hashFile(partialPath) !== artifact.statusHash) throw new Error('Partial status hash mismatch');
         if (await hashFile(failuresPath) !== artifact.failuresHash) throw new Error('Failure artifact hash mismatch');
+        if (manifest.kind === 'mirror-update') {
+          if (typeof artifact.summaryHash !== 'string' || !/^[a-f0-9]{64}$/.test(artifact.summaryHash)) {
+            throw new Error('Invalid mirror summary provenance');
+          }
+          const summaryPath = join(verifyDirectory, `chunk-${chunk.id}-summary.json`);
+          await copyFile(join(runDirectory, `chunk-${chunk.id}-summary.json`), summaryPath);
+          if (await hashFile(summaryPath) !== artifact.summaryHash) throw new Error('Mirror summary hash mismatch');
+          const summary: unknown = JSON.parse(await readFile(summaryPath, 'utf8'));
+          if (!summary || typeof summary !== 'object' || Array.isArray(summary) ||
+              (summary as Record<string, unknown>).chunkId !== chunk.id ||
+              typeof (summary as Record<string, unknown>).incomplete !== 'boolean' ||
+              (artifact.complete && (summary as Record<string, unknown>).incomplete !== false)) {
+            throw new Error('Invalid mirror chunk summary');
+          }
+        }
         const partial = await readCollectorStatus(partialPath);
         const chunkFailures = await readJsonArray(failuresPath, isTrivyFailure);
         const expected = new Set(chunk.names.map((name) => name.toLowerCase()));

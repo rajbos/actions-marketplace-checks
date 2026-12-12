@@ -78,7 +78,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 |---|---|
 | `repoInfo.yml` / `repoInfo.ps1` | Local direct collector workflow; parity and remote integration incomplete. |
 | `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector and recoverable consolidation; GitHub artifacts, remote coordination and API publication not integrated. |
-| `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local sync, creation and chunk runners; shared queue locking and workflow integration incomplete. |
+| `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged mirror update with same-filesystem status/queue locks; production workflow integration and distributed coordination incomplete. |
 | `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner; shared queue locking and workflow integration incomplete. |
 | `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner; shared status coordination and workflow integration incomplete. |
 | `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner; shared status coordination and workflow integration incomplete. |
@@ -133,6 +133,12 @@ the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle unless the local coordinated
 runner is used.
+The experimental `mirror:workflow` command exposes `prepare`, `chunk`, and
+`consolidate` stages. It checks chunk and summary provenance, keeps verified
+partial status after failures, and returns incomplete for failed chunks.
+Chunks sharing a retry queue serialize on the same-filesystem queue lock and
+fail immediately on contention. These stages can push or create mirrors with
+real credentials; they are not enabled in the production workflow.
 An isolated conditional blob adapter and status consolidator can re-read and
 merge after stale ETags, or create only if absent. The experimental staged
 collector verifies artifact provenance and records the baseline from the same

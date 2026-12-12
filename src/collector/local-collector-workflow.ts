@@ -147,7 +147,7 @@ export async function runLocalCollectorChunk(
   if (!Number.isSafeInteger(id) || id < 0) throw new Error('Invalid collector chunk ID');
   return withCollectorChunkLock(runDirectory, id, async (runDirectory) => {
     const manifest = await readRunManifest(runDirectory);
-    if (manifest.version !== 2 || !manifest.preparedHash ||
+    if (manifest.version !== 2 || manifest.kind !== undefined || !manifest.preparedHash ||
         !manifest.mirrorOrganization?.trim() || typeof manifest.limit !== 'number' ||
         !Number.isSafeInteger(manifest.limit) || manifest.limit < 0 ||
         !['direct', 'chunked'].includes(manifest.mode ?? '')) {
