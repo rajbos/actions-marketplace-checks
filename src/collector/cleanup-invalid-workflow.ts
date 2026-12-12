@@ -90,6 +90,7 @@ export async function prepareInvalidCleanup(options: {
 export async function executeInvalidCleanup(options: {
   runDirectory: string; statusPath: string; owner: string; planHash: string; env: NodeJS.ProcessEnv;
   execute: boolean; allWritersStopped: boolean;
+  afterReconcile?: (artifacts: { planBytes: Buffer; journalBytes: Buffer; baselinePath: string }) => Promise<void>;
 }, factory?: ClientFactory): Promise<number> {
   if (!options.execute || !options.allWritersStopped) throw new Error('Cleanup execution and writer stoppage must be explicitly confirmed');
   return withCollectorRunLock(options.runDirectory, async (run) => {
@@ -146,6 +147,8 @@ export async function executeInvalidCleanup(options: {
         const result = reconcileConfirmedCleanup(baseline, await readCollectorStatus(status), outcome.confirmed);
         if (result.conflicts.length) throw new Error(`Cleanup status changed since preparation: ${result.conflicts.join(', ')}`);
         if (result.removed.length) await writeStatusFile(status, result.actions);
+        if (await hashFile(baselinePath) !== manifest.baselineHash) throw new Error('Cleanup baseline changed during execution');
+        if (options.afterReconcile) await options.afterReconcile({ planBytes, journalBytes: journal, baselinePath });
         if (outcome.incomplete) exitCode = 1;
       } catch (error) {
         if (failure !== undefined && error !== failure) throw new AggregateError([failure, error], 'Cleanup and status reconciliation failed');

@@ -158,9 +158,7 @@ confirmed journal entries that still exactly match the baseline, preserves
 other changes, and exits nonzero for an incomplete journal. Conflicts prevent
 all status writes. Hashes detect changed bytes, not forged journals or proof
 that a baseline predates deletion; the caller must establish that provenance
-and coordinate writers. Its local file locks are not distributed. A
-fixture-tested conditional blob reconciliation helper exists, but is not yet
-integrated into an executable workflow or production cleanup.
+and coordinate writers. Its local file locks are not distributed.
 
 The experimental `cleanup:invalid` workflow snapshots a local status baseline,
 selects only explicit missing/unavailable upstreams, validates mirror IDs,
@@ -174,7 +172,13 @@ its limit caps planned targets rather than continuing after failed deletions.
 An inaccessible target remains untouched and makes the run incomplete. Status
 hashes do not prove provenance, local locks do not coordinate other hosts, and
 deletion still has the name-based identity race described above. No automatic
-blob write or production workflow integration is enabled.
+production workflow integration is enabled. Its separate `prepare-blob` and
+`execute-blob` operations require explicit blob-read confirmation; execution
+also requires `--upload` and `--legacy-writers-stopped`. They snapshot and
+conditionally reconcile the blob, including confirmed results after a partial
+failure. A conflicting target change aborts the write; operator recovery may
+still be necessary after a deletion. Writer-stoppage flags are assertions, not
+distributed locks, and an unconditional legacy writer can overwrite results.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
