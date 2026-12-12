@@ -86,7 +86,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
 | `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner and experimental conditional blob stages; production workflow integration incomplete. |
 | `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
-| `environment-state.yml` / `environment-state.ps1` | Local streaming environment report; optional rate-limit display, edge-case parity and workflow integration incomplete. |
+| `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
 | `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
@@ -197,7 +197,8 @@ the scorecard workflow. Other unconditional writers can still overwrite results;
 no production workflow uses these stages.
 The experimental `environment:report` command produces the environment
 summary from local status and marketplace fixtures without live API requests.
-It omits the PowerShell script's optional rate-limit and console-only sample
+Pass `--rate-limit` to explicitly request a console-only rate-limit display using
+the configured GitHub App credentials. It omits the legacy console-only sample
 output; edge-case reporting parity remains under review.
 The experimental `status:validate` command validates a local JSON fixture and
 streams array records. It samples warnings from the first 100 records and
