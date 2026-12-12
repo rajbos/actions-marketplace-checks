@@ -91,7 +91,8 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
 | `scan-organizations.yml` | No TypeScript workflow replacement; uses shared authentication and storage plus an external action. |
-| `validate-blob-token.yml`, `validate-node-versions.yml` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
+| `validate-blob-token.yml` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
+| `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch; workflow integration incomplete. |
 | `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; timestamp coercion parity and production workflow integration incomplete. |
 | `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
 | Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Individual TypeScript components exist; remaining PowerShell callers and cross-process behavior are not migrated. |
@@ -200,6 +201,10 @@ summary from local status and marketplace fixtures without live API requests.
 Pass `--rate-limit` to explicitly request a console-only rate-limit display using
 the configured GitHub App credentials. It omits the legacy console-only sample
 output; edge-case reporting parity remains under review.
+The experimental `node:versions` command reports the local Node.js tools cache
+and setup-node manifest. Use `--manifest <fixture>` for offline runs or explicitly
+pass `--fetch-manifest` for a live public manifest request; its workflow remains
+on PowerShell.
 The experimental `status:validate` command validates a local JSON fixture and
 streams array records. It samples warnings from the first 100 records and
 renders a grouped Markdown summary. PowerShell's automatic timestamp coercion
