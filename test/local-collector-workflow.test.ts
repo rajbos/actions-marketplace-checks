@@ -481,15 +481,34 @@ test('executes blob preparation and consolidation through the CLI with fixture t
     });
     const deps = dependencies(async () => { throw new Error('Unexpected collector request'); });
     const runtime = async () => ({ dependencies: deps, close: async () => {} });
-    const env = { COLLECTOR_BLOB_SAS_URL: 'https://storage.example.test/container?sig=fixture' };
+    const env = {
+      COLLECTOR_BLOB_SAS_URL: 'https://storage.example.test/container?sig=fixture',
+      COLLECTOR_CONDITIONAL_API_ORIGIN: 'https://api.example.test',
+      COLLECTOR_CONDITIONAL_API_KEY: 'fixture-key',
+    };
     assert.equal(await runWorkflowCli([
       'prepare-blob', '--blob-file', 'fixture.json', '--marketplace', marketplacePath, '--work', directory,
       '--organization', 'mirrors', '--limit', '1', '--mode', 'chunked', '--chunks', '1',
     ], env, runtime, storage), 0);
     const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('collector-run-'))!);
+    let apiWrites = 0;
+    const apiFactory = () => ({
+      async read() { return { kind: 'not-found' as const }; },
+      async write(payload: { name: string }, precondition: unknown) {
+        assert.equal(payload.name, 'o_a');
+        assert.deepEqual(precondition, { ifNoneMatch: '*' });
+        apiWrites++;
+        return 'written' as const;
+      },
+    });
+    await assert.rejects(runWorkflowCli([
+      'consolidate-blob', '--run', run, '--blob-file', 'fixture.json', '--attempts', '2', '--api-max-writes', '1',
+    ], env, runtime, storage, apiFactory), /legacy-writers-stopped/);
     assert.equal(await runWorkflowCli([
       'consolidate-blob', '--run', run, '--blob-file', 'fixture.json', '--attempts', '2',
-    ], env, runtime, storage), 0);
+      '--api-max-writes', '1', '--legacy-writers-stopped',
+    ], env, runtime, storage, apiFactory), 0);
     assert.equal(JSON.parse(data)[0].name, 'o_a');
+    assert.equal(apiWrites, 1);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

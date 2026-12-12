@@ -103,7 +103,10 @@ The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
 and run identifiers before merging; incomplete chunks remain visible. An
 injected conditional API client receives only this run's collected changes,
-and is skipped if artifacts are incomplete; the CLI does not enable API uploads.
+and is skipped if artifacts are incomplete. Conditional API uploads are
+opt-in with `--api-max-writes` and `--legacy-writers-stopped`, plus
+`COLLECTOR_CONDITIONAL_API_ORIGIN` and `COLLECTOR_CONDITIONAL_API_KEY`.
+The flag is an operator assertion, not a mechanism that stops legacy writers.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
 The combined command runs chunks sequentially. Independent chunks can run

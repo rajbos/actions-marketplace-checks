@@ -7,6 +7,7 @@ import { consolidateBlobCollectorRun, consolidateLocalCollectorRun } from './loc
 import { prepareBlobCollectorWorkflow, prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from './local-collector-workflow.js';
 import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
+import { createConditionalApiClient } from './conditional-api-client.js';
 import { createInstalledTrivyScanner } from './trivy-factory.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 
@@ -27,6 +28,7 @@ async function createRuntime(
 export async function runWorkflowCli(
   args: string[], env: NodeJS.ProcessEnv, runtimeFactory: RuntimeFactory = createRuntime,
   blobStorage: ConditionalBlobStorage = new ConditionalBlobStorage(createBlobTransport()),
+  apiFactory = createConditionalApiClient,
 ): Promise<number> {
   const { values, positionals } = parseArgs({
     args, strict: true, allowPositionals: true, options: {
@@ -34,13 +36,26 @@ export async function runWorkflowCli(
       organization: { type: 'string' }, limit: { type: 'string' }, mode: { type: 'string' },
       chunks: { type: 'string' }, chunk: { type: 'string' }, run: { type: 'string' },
       'blob-file': { type: 'string' }, attempts: { type: 'string' },
+      'api-max-writes': { type: 'string' }, 'legacy-writers-stopped': { type: 'boolean', default: false },
     },
   });
   const report = (message: string) => console.log(message);
   if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, consolidate or consolidate-blob');
+  let api: { client: ReturnType<typeof createConditionalApiClient>; maxWrites: number } | undefined;
+  if (values['api-max-writes'] !== undefined || values['legacy-writers-stopped']) {
+    const maxWrites = values['api-max-writes'];
+    const origin = env.COLLECTOR_CONDITIONAL_API_ORIGIN;
+    const key = env.COLLECTOR_CONDITIONAL_API_KEY;
+    if (!['collect', 'consolidate', 'consolidate-blob'].includes(positionals[0]!) ||
+        !values['legacy-writers-stopped'] || !maxWrites || !/^\d+$/.test(maxWrites) ||
+        !Number.isSafeInteger(Number(maxWrites)) || !origin || !key) {
+      throw new Error('Conditional API requires --api-max-writes, --legacy-writers-stopped, API origin and function key');
+    }
+    api = { client: apiFactory(origin, key), maxWrites: Number(maxWrites) };
+  }
   if (positionals[0] === 'consolidate') {
     if (!values.run || !values.status) throw new Error('Consolidate requires --run and --status');
-    const result = await consolidateLocalCollectorRun(values.run, values.status, report);
+    const result = await consolidateLocalCollectorRun(values.run, values.status, report, api);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
   }
@@ -51,7 +66,7 @@ export async function runWorkflowCli(
     }
     const result = await consolidateBlobCollectorRun(values.run, blobStorage, {
       sasUrl: env.COLLECTOR_BLOB_SAS_URL, fileName: values['blob-file'], maxAttempts: Number(values.attempts),
-    }, report);
+    }, report, api);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
   }
@@ -100,7 +115,7 @@ export async function runWorkflowCli(
       report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
       return 0;
     }
-    const result = await runLocalCollectorWorkflow(options, async () => deps, deps);
+    const result = await runLocalCollectorWorkflow(options, async () => deps, deps, api);
     report(`Collector run ${result.runId} artifacts: ${result.runDirectory}`);
     return result.incomplete ? 1 : 0;
   } finally {
