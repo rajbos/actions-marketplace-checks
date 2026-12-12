@@ -13,6 +13,7 @@ import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './st
 import { writeJsonValue, writeStatusFile } from './status-file.js';
 import type { ConditionalActionClient } from './conditional-api-upsert.js';
 import type { ConditionalBatchResult } from './conditional-api-batch.js';
+import type { ConditionalBlobStorage } from './conditional-blob-storage.js';
 
 type Dependencies = Omit<CollectorPipelineDependencies, 'save' | 'scanMetrics'>;
 
@@ -85,6 +86,28 @@ export async function prepareLocalCollectorWorkflow(
     chunks: chunks.map((chunk, id) => ({ id, names: chunk })),
   });
   return { runId, runDirectory, chunks: chunks.length };
+}
+
+export async function prepareBlobCollectorWorkflow(
+  options: Omit<CollectorWorkflowOptions, 'statusPath'> & { sasUrl: string; fileName: string },
+  storage: ConditionalBlobStorage,
+  dependencies: Dependencies,
+  context: Pick<Dependencies, 'now' | 'report'>,
+): Promise<{ runId: string; runDirectory: string; chunks: number }> {
+  const directory = await mkdtemp(join(options.workDirectory, 'collector-blob-input-'));
+  const statusPath = join(directory, 'baseline.json');
+  try {
+    const blobVersion = await storage.download(options.sasUrl, options.fileName, statusPath);
+    if (blobVersion.kind === 'not-found') await writeStatusFile(statusPath, []);
+    const downloadedHash = await hashFile(statusPath);
+    const prepared = await prepareLocalCollectorWorkflow({ ...options, statusPath }, dependencies, context);
+    const manifest = await readRunManifest(prepared.runDirectory);
+    if (manifest.baselineHash !== downloadedHash) throw new Error('Blob baseline changed during preparation');
+    await writeJsonValue(join(prepared.runDirectory, 'run.json'), { ...manifest, blobVersion });
+    return prepared;
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 export async function runLocalCollectorWorkflow(

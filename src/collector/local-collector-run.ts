@@ -8,6 +8,8 @@ import { readCollectorStatus, readJsonArray } from './status-reader.js';
 import { writeJsonArray } from './status-file.js';
 import { upsertCollectedStatus, type ConditionalBatchResult } from './conditional-api-batch.js';
 import type { ConditionalActionClient } from './conditional-api-upsert.js';
+import { ConditionalBlobStorage, type BlobVersion } from './conditional-blob-storage.js';
+import { consolidateStatusToBlob } from './conditional-status-consolidation.js';
 
 export function isTrivyFailure(value: unknown): value is TrivyFailure {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -44,12 +46,20 @@ export interface RunManifest {
   mode?: 'direct' | 'chunked';
   limit?: number;
   mirrorOrganization?: string;
+  blobVersion?: BlobVersion;
   chunks: Array<{ id: number; names: string[] }>;
 }
 
 function isRunManifest(value: unknown): value is RunManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const run = value as Record<string, unknown>;
+  if (run.blobVersion !== undefined) {
+    if (!run.blobVersion || typeof run.blobVersion !== 'object' || Array.isArray(run.blobVersion)) return false;
+    const blob = run.blobVersion as Record<string, unknown>;
+    if (typeof blob.resource !== 'string' || !/^https?:\/\/[^?#]+$/i.test(blob.resource) ||
+        (blob.kind !== 'not-found' && (blob.kind !== 'found' || typeof blob.etag !== 'string' ||
+          !blob.etag.trim() || blob.etag.trim() === '*' || /[\r\n]/.test(blob.etag)))) return false;
+  }
   if ((run.version !== 1 && run.version !== 2) ||
       (run.version === 2 && (typeof run.preparedHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.preparedHash))) ||
       typeof run.runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(run.runId) ||
@@ -116,6 +126,27 @@ export async function consolidateLocalCollectorRun(
   if (api && (!Number.isSafeInteger(api.maxWrites) || api.maxWrites < 0)) {
     throw new RangeError('Invalid conditional upload limit');
   }
+  return withConsolidationLock(runDirectory, (resolvedRun) => consolidateUnlocked(
+    resolvedRun, { kind: 'file', statusPath }, report, api,
+  ));
+}
+
+export async function consolidateBlobCollectorRun(
+  runDirectory: string, storage: ConditionalBlobStorage,
+  options: { sasUrl: string; fileName: string; maxAttempts: number },
+  report: (message: string) => void,
+): Promise<{ consolidated: number; incomplete: boolean; blob: { kind: 'written' | 'conflict'; attempts: number } }> {
+  if (!Number.isSafeInteger(options.maxAttempts) || options.maxAttempts < 1) {
+    throw new RangeError('Invalid status consolidation attempt limit');
+  }
+  const result = await withConsolidationLock(runDirectory, (resolvedRun) => consolidateUnlocked(
+    resolvedRun, { kind: 'blob', storage, ...options }, report,
+  ));
+  if (!result.blob) throw new Error('Blob consolidation did not return a result');
+  return { consolidated: result.consolidated, incomplete: result.incomplete, blob: result.blob };
+}
+
+async function withConsolidationLock<T>(runDirectory: string, operation: (resolvedRun: string) => Promise<T>): Promise<T> {
   return withCollectorRunLock(runDirectory, async (resolvedRun) => {
     const manifest = await readRunManifest(resolvedRun);
     for (const chunk of manifest.chunks) {
@@ -124,14 +155,18 @@ export async function consolidateLocalCollectorRun(
       try { await lock.close(); }
       finally { await rm(path); }
     }
-    return consolidateUnlocked(resolvedRun, statusPath, report, api);
+    return operation(resolvedRun);
   });
 }
 
 async function consolidateUnlocked(
-  runDirectory: string, statusPath: string, report: (message: string) => void,
+  runDirectory: string,
+  destination: { kind: 'file'; statusPath: string } |
+    { kind: 'blob'; storage: ConditionalBlobStorage; sasUrl: string; fileName: string; maxAttempts: number },
+  report: (message: string) => void,
   api?: { client: ConditionalActionClient; maxWrites: number },
-): Promise<{ consolidated: number; incomplete: boolean; api?: ConditionalBatchResult }> {
+): Promise<{ consolidated: number; incomplete: boolean; api?: ConditionalBatchResult;
+  blob?: { kind: 'written' | 'conflict'; attempts: number } }> {
   const manifest = await readRunManifest(runDirectory);
   const verifyDirectory = await mkdtemp(join(runDirectory, 'verify-'));
   try {
@@ -187,9 +222,19 @@ async function consolidateUnlocked(
     const proposalPath = join(verifyDirectory, 'proposal.json');
     if (manifest.version === 2) {
       await consolidateStatus(preparedPath, preparedPath, partials, proposalPath);
-      await withStatusLock(statusPath, (resolved) => consolidateStatus(baselinePath, resolved, [proposalPath], resolved));
+    }
+    if (destination.kind === 'blob') {
+      if (!manifest.blobVersion || manifest.version !== 2) throw new Error('Collector run has no verified blob baseline');
+      const blob = await consolidateStatusToBlob(destination.storage, {
+        sasUrl: destination.sasUrl, fileName: destination.fileName, maxAttempts: destination.maxAttempts,
+        baselinePath, baselineVersion: manifest.blobVersion, partialPaths: [proposalPath],
+      });
+      return { consolidated: partials.length, incomplete: incomplete || blob.kind === 'conflict', blob };
+    }
+    if (manifest.version === 2) {
+      await withStatusLock(destination.statusPath, (resolved) => consolidateStatus(baselinePath, resolved, [proposalPath], resolved));
     } else if (partials.length) {
-      await withStatusLock(statusPath, (resolved) => consolidateStatus(baselinePath, resolved, partials, resolved));
+      await withStatusLock(destination.statusPath, (resolved) => consolidateStatus(baselinePath, resolved, partials, resolved));
     }
     if (api && !incomplete && (manifest.version === 2 || partials.length)) {
       if (manifest.version === 1) {

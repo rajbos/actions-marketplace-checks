@@ -113,6 +113,12 @@ on the same filesystem, not distributed locks: other writers
 must use the same lock, and a lock left by a terminated process requires manual
 inspection. The collection command can make real GitHub calls and run scanners;
 use only fixture inputs and mocked dependencies until cutover is approved.
+The experimental `prepare-blob` and `consolidate-blob` commands use
+`COLLECTOR_BLOB_SAS_URL` and `--blob-file`; the latter also requires
+`--attempts`. The former records the ETag and a credential-free resource
+identity with the run's baseline. Consolidation verifies run artifacts and
+re-reads and merges on conditional-write conflicts. These commands access real
+storage when given real credentials and are not enabled in production workflows.
 
 The experimental mirror update logic clears a cached SHA when a mirror is
 reported missing and retains the actual creation or retry error; the current
@@ -127,10 +133,10 @@ the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
 an external lock across its read/modify/write cycle.
 An isolated conditional blob adapter and status consolidator can re-read and
-merge after stale ETags, or create only if absent. Callers must validate artifact
-provenance and provide the baseline from the same blob read. Neither is wired
-into workflows, and they cannot prevent a later unconditional writer from
-overwriting the result.
+merge after stale ETags, or create only if absent. The experimental staged
+collector verifies artifact provenance and records the baseline from the same
+blob read. No production workflow uses it, and it cannot prevent a later
+unconditional writer from overwriting the result.
 Experimental marketplace chunk selection and mirror creation orchestration
 reject ambiguous or duplicate action keys instead of using the last matching
 entry. The local creation runner requires externally held status and failure

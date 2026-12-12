@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import { DependentLookup } from '../src/collector/dependents.js';
-import { prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from '../src/collector/local-collector-workflow.js';
-import { consolidateLocalCollectorRun } from '../src/collector/local-collector-run.js';
+import { prepareBlobCollectorWorkflow, prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from '../src/collector/local-collector-workflow.js';
+import { consolidateBlobCollectorRun, consolidateLocalCollectorRun } from '../src/collector/local-collector-run.js';
+import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storage.js';
 import { runWorkflowCli } from '../src/collector/collector-workflow-cli.js';
 import type { CollectorPipelineDependencies } from '../src/collector/collector-pipeline.js';
 
@@ -419,4 +421,75 @@ test('allows distinct chunks concurrently but excludes consolidation and duplica
       consolidated: 2, incomplete: false,
     });
   } finally { release(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('binds blob collection to its baseline and retries a concurrent update', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(marketplacePath, '[{"repoUrl":"o/b","owner":"o"}]');
+    let data = '[{"name":"o_a","mirrorFound":true,"description":"baseline"}]';
+    let etag = '"1"';
+    let writes = 0;
+    const storage = new ConditionalBlobStorage(async (request) => {
+      if (request.method === 'GET') return { status: 200, etag, body: Readable.from([data]) };
+      writes++;
+      if (writes === 1) {
+        data = '[{"name":"o_a","mirrorFound":true,"description":"concurrent"}]';
+        etag = '"2"';
+        return { status: 412 };
+      }
+      assert.equal(request.headers?.['If-Match'], '"2"');
+      let payload = '';
+      for await (const chunk of request.body!) payload += chunk.toString();
+      data = payload;
+      return { status: 201 };
+    });
+    const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    const blob = { sasUrl: 'https://storage.example.test/container?sig=fixture', fileName: 'fixture.json' };
+    const run = await prepareBlobCollectorWorkflow({
+      ...blob, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 1, mode: 'chunked', numberOfChunks: 1,
+    }, storage, deps, deps);
+    const manifestText = await readFile(join(run.runDirectory, 'run.json'), 'utf8');
+    assert.equal(manifestText.includes('sig=fixture'), false);
+    assert.equal((await runLocalCollectorChunk(run.runDirectory, 0, async () => deps, () => {})).complete, true);
+    assert.deepEqual(await consolidateBlobCollectorRun(run.runDirectory, storage, { ...blob, maxAttempts: 3 }, () => {}), {
+      consolidated: 1, incomplete: false, blob: { kind: 'written', attempts: 2 },
+    });
+    assert.deepEqual(JSON.parse(data), [
+      { name: 'o_a', mirrorFound: false, description: 'concurrent' },
+      { name: 'o_b', owner: 'o', dependabot: null, verified: null },
+    ]);
+    await assert.rejects(consolidateBlobCollectorRun(run.runDirectory, storage, {
+      ...blob, fileName: 'other.json', maxAttempts: 3,
+    }, () => {}), /different blob/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('executes blob preparation and consolidation through the CLI with fixture transport', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(marketplacePath, '[{"repoUrl":"o/a","owner":"o"}]');
+    let data = '';
+    const storage = new ConditionalBlobStorage(async (request) => {
+      if (request.method === 'GET') return { status: 404 };
+      assert.equal(request.headers?.['If-None-Match'], '*');
+      for await (const chunk of request.body!) data += chunk.toString();
+      return { status: 201 };
+    });
+    const deps = dependencies(async () => { throw new Error('Unexpected collector request'); });
+    const runtime = async () => ({ dependencies: deps, close: async () => {} });
+    const env = { COLLECTOR_BLOB_SAS_URL: 'https://storage.example.test/container?sig=fixture' };
+    assert.equal(await runWorkflowCli([
+      'prepare-blob', '--blob-file', 'fixture.json', '--marketplace', marketplacePath, '--work', directory,
+      '--organization', 'mirrors', '--limit', '1', '--mode', 'chunked', '--chunks', '1',
+    ], env, runtime, storage), 0);
+    const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('collector-run-'))!);
+    assert.equal(await runWorkflowCli([
+      'consolidate-blob', '--run', run, '--blob-file', 'fixture.json', '--attempts', '2',
+    ], env, runtime, storage), 0);
+    assert.equal(JSON.parse(data)[0].name, 'o_a');
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

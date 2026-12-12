@@ -3,8 +3,10 @@ import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
 import { DependentLookup } from './dependents.js';
 import { createDependentTransport } from './dependent-transport.js';
-import { consolidateLocalCollectorRun } from './local-collector-run.js';
-import { prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from './local-collector-workflow.js';
+import { consolidateBlobCollectorRun, consolidateLocalCollectorRun } from './local-collector-run.js';
+import { prepareBlobCollectorWorkflow, prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from './local-collector-workflow.js';
+import { createBlobTransport } from './blob-transport.js';
+import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { createInstalledTrivyScanner } from './trivy-factory.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 
@@ -24,19 +26,32 @@ async function createRuntime(
 
 export async function runWorkflowCli(
   args: string[], env: NodeJS.ProcessEnv, runtimeFactory: RuntimeFactory = createRuntime,
+  blobStorage: ConditionalBlobStorage = new ConditionalBlobStorage(createBlobTransport()),
 ): Promise<number> {
   const { values, positionals } = parseArgs({
     args, strict: true, allowPositionals: true, options: {
       status: { type: 'string' }, marketplace: { type: 'string' }, work: { type: 'string' },
       organization: { type: 'string' }, limit: { type: 'string' }, mode: { type: 'string' },
       chunks: { type: 'string' }, chunk: { type: 'string' }, run: { type: 'string' },
+      'blob-file': { type: 'string' }, attempts: { type: 'string' },
     },
   });
   const report = (message: string) => console.log(message);
-  if (positionals.length !== 1) throw new Error('Expected collect, prepare, chunk or consolidate');
+  if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, consolidate or consolidate-blob');
   if (positionals[0] === 'consolidate') {
     if (!values.run || !values.status) throw new Error('Consolidate requires --run and --status');
     const result = await consolidateLocalCollectorRun(values.run, values.status, report);
+    report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
+    return result.incomplete ? 1 : 0;
+  }
+  if (positionals[0] === 'consolidate-blob') {
+    if (!values.run || !values['blob-file'] || !env.COLLECTOR_BLOB_SAS_URL ||
+        !values.attempts || !/^[1-9]\d*$/.test(values.attempts) || !Number.isSafeInteger(Number(values.attempts))) {
+      throw new Error('Consolidate-blob requires --run, --blob-file, --attempts and COLLECTOR_BLOB_SAS_URL');
+    }
+    const result = await consolidateBlobCollectorRun(values.run, blobStorage, {
+      sasUrl: env.COLLECTOR_BLOB_SAS_URL, fileName: values['blob-file'], maxAttempts: Number(values.attempts),
+    }, report);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
   }
@@ -53,7 +68,8 @@ export async function runWorkflowCli(
       await runtime.close();
     }
   }
-  if (!['collect', 'prepare'].includes(positionals[0]!) || !values.status ||
+  if (!['collect', 'prepare', 'prepare-blob'].includes(positionals[0]!) ||
+      (positionals[0] === 'prepare-blob' ? !values['blob-file'] || !env.COLLECTOR_BLOB_SAS_URL : !values.status) ||
       !values.marketplace || !values.work || !values.organization ||
       !values.limit || !/^\d+$/.test(values.limit) || !Number.isSafeInteger(Number(values.limit)) ||
       !values.mode || !['direct', 'chunked'].includes(values.mode) ||
@@ -65,10 +81,20 @@ export async function runWorkflowCli(
   try {
     const deps = runtime.dependencies;
     const options = {
-      statusPath: values.status, marketplacePath: values.marketplace, workDirectory: values.work,
+      statusPath: values.status ?? '', marketplacePath: values.marketplace, workDirectory: values.work,
       mirrorOrganization: values.organization, limit: Number(values.limit),
       mode: values.mode === 'direct' ? 'direct' as const : 'chunked' as const, numberOfChunks: Number(values.chunks),
     };
+    if (positionals[0] === 'prepare-blob') {
+      const sasUrl = env.COLLECTOR_BLOB_SAS_URL;
+      const fileName = values['blob-file'];
+      if (!sasUrl || !fileName) throw new Error('Prepare-blob requires --blob-file and COLLECTOR_BLOB_SAS_URL');
+      const prepared = await prepareBlobCollectorWorkflow({
+        ...options, sasUrl, fileName,
+      }, blobStorage, deps, deps);
+      report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
+      return 0;
+    }
     if (positionals[0] === 'prepare') {
       const prepared = await prepareLocalCollectorWorkflow(options, deps, deps);
       report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
