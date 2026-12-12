@@ -131,7 +131,8 @@ lease against the observed mirror branch and are not retried. Creation pushes
 are not retried. Creation relies on API rate-limit responses rather than
 the PowerShell script's unconditional post-create delay. The experimental
 file-backed retry queue rejects malformed input rather than overwriting it and requires
-an external lock across its read/modify/write cycle.
+an external lock across its read/modify/write cycle unless the local coordinated
+runner is used.
 An isolated conditional blob adapter and status consolidator can re-read and
 merge after stale ETags, or create only if absent. The experimental staged
 collector verifies artifact provenance and records the baseline from the same
@@ -139,8 +140,9 @@ blob read. No production workflow uses it, and it cannot prevent a later
 unconditional writer from overwriting the result.
 Experimental marketplace chunk selection and mirror creation orchestration
 reject ambiguous or duplicate action keys instead of using the last matching
-entry. The local creation runner requires externally held status and failure
-locks, and its two state files are not updated transactionally. These components
+entry. The local creation runner requires externally held status and failure locks;
+its coordinated wrapper acquires same-filesystem locks, but its two state files
+are not updated transactionally. These components
 are not wired into the production mirror-creation workflow.
 The experimental creation chunk runner writes only newly created records to
 its partial status file and marks its summary incomplete before processing and
@@ -152,8 +154,9 @@ consolidation. Missing requested mirrors and failed artifact writes leave the
 summary incomplete; it also requires external locking for shared status and queue files.
 The opt-in mirror update and retry CLIs can create repositories and push
 changes. Their `--exclusive-lock-held` flag is an assertion by the caller, not
-a lock; do not use them against production inputs before migration and
-integration are verified.
+a lock; `--local-locks` acquires local status and queue locks instead. Neither
+provides distributed coordination; do not use them against production inputs
+before migration and integration are verified.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.

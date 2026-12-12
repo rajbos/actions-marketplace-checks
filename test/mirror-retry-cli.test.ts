@@ -9,4 +9,6 @@ test('requires explicit retry inputs and a caller-held lock before authenticatio
     queuePath: 'queue.fixture', organization: 'mirrors', injectionPath: 'codeql.fixture', limit: 10,
   });
   assert.throws(() => parseMirrorRetryArgs([...common.slice(0, -1), '-1', '--exclusive-lock-held']));
+  assert.equal(parseMirrorRetryArgs([...common, '--local-locks']).localLocks, true);
+  assert.throws(() => parseMirrorRetryArgs([...common, '--local-locks', '--exclusive-lock-held']), /exactly one/);
 });

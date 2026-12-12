@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runLocalMarketplaceMirrorCreation } from '../src/collector/local-marketplace-mirror-creation.js';
+import { runCoordinatedMarketplaceMirrorCreation } from '../src/collector/local-coordinated-mirrors.js';
+import { withLocalFileLocks } from '../src/collector/local-file-lock.js';
 
 const now = new Date('2026-03-01T12:00:00Z');
 const deps = () => ({
@@ -58,5 +60,23 @@ test('requires distinct paths and an external-lock assertion before processing',
     await assert.rejects(runLocalMarketplaceMirrorCreation(options, deps()), /lock/);
     await assert.rejects(runLocalMarketplaceMirrorCreation({ ...options, exclusiveLockHeld: true }, deps()), /distinct/);
     assert.equal(await readFile(file, 'utf8'), '[]');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('acquires shared status and failure locks for marketplace creation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'marketplace-create-'));
+  try {
+    const actionsPath = join(dir, 'actions-fixture.json');
+    const statusPath = join(dir, 'status-fixture.json');
+    const failuresPath = join(dir, 'failures-fixture.json');
+    await writeFile(actionsPath, '[{"repoUrl":"o/a"}]');
+    await writeFile(statusPath, '[]');
+    const options = { actionsPath, statusPath, failuresPath, limit: 1 };
+    await withLocalFileLocks([failuresPath], async () => {
+      await assert.rejects(runCoordinatedMarketplaceMirrorCreation(options, deps()), /EEXIST/);
+    });
+    const result = await runCoordinatedMarketplaceMirrorCreation(options, deps());
+    assert.equal(result.created, 1);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].name, 'o_a');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

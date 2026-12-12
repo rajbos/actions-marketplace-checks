@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runLocalMirrorUpdate } from '../src/collector/local-mirror-update.js';
+import { runCoordinatedMirrorRetries, runCoordinatedMirrorUpdate } from '../src/collector/local-coordinated-mirrors.js';
+import { withStatusLock } from '../src/collector/local-collector-run.js';
 import type { MirrorUpdateDependencies } from '../src/collector/mirror-update.js';
 
 const now = () => new Date('2026-03-01T12:00:00Z');
@@ -106,4 +108,31 @@ test('persists creation failures to explicit status and retry queue', async () =
     assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].lastSyncError, 'denied');
     assert.equal(JSON.parse(await readFile(queuePath, 'utf8'))[0].name, 'o_a');
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('coordinates mirror updates with collector status and mirror retry queue writers', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mirror-update-local-'));
+  let release = () => {};
+  let running: Promise<unknown> | undefined;
+  try {
+    const statusPath = join(directory, 'status.json');
+    const queuePath = join(directory, 'queue.json');
+    await writeFile(statusPath, '[{"name":"o_a"}]');
+    let started = () => {};
+    const began = new Promise<void>((resolve) => { started = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const deps: Omit<MirrorUpdateDependencies, 'enqueueRetry' | 'progress'> = {
+      now, report: () => {},
+      async sync() { started(); await gate; return { kind: 'error', errorType: 'mirror_not_found', message: 'missing' }; },
+      async create() { return { kind: 'error', message: 'denied' }; },
+    };
+    running = runCoordinatedMirrorUpdate({ mode: 'direct', statusPath, queuePath, limit: 1 }, deps);
+    await began;
+    await assert.rejects(withStatusLock(statusPath, async () => {}), /EEXIST/);
+    await assert.rejects(runCoordinatedMirrorRetries(queuePath, 1, deps), /EEXIST/);
+    release();
+    await running;
+    assert.equal(JSON.parse(await readFile(queuePath, 'utf8'))[0].name, 'o_a');
+    await withStatusLock(statusPath, async () => {});
+  } finally { release(); await running?.catch(() => {}); await rm(directory, { recursive: true, force: true }); }
 });

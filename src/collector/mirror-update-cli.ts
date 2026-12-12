@@ -5,10 +5,11 @@ import { parseArgs } from 'node:util';
 import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { runLocalMirrorUpdate } from './local-mirror-update.js';
+import { runCoordinatedMirrorUpdate } from './local-coordinated-mirrors.js';
 import { createMirrorSync } from './mirror-sync-factory.js';
 
 type Options = {
-  statusPath: string; queuePath: string; organization: string; injectionPath: string;
+  statusPath: string; queuePath: string; organization: string; injectionPath: string; localLocks?: boolean;
 } & (
   | { mode: 'direct'; limit: number }
   | { mode: 'chunk'; names: string[]; partialPath: string; summaryPath: string; chunkId: number }
@@ -26,13 +27,15 @@ export async function parseMirrorUpdateArgs(args: string[]): Promise<Options> {
       injection: { type: 'string' }, limit: { type: 'string' }, names: { type: 'string' },
       partial: { type: 'string' }, summary: { type: 'string' }, 'chunk-id': { type: 'string' },
       'exclusive-lock-held': { type: 'boolean', default: false },
+      'local-locks': { type: 'boolean', default: false },
     },
   });
   if (!values.status?.trim() || !values.queue?.trim() || !values.organization?.trim() ||
-      !values.injection?.trim() || !values['exclusive-lock-held']) {
-    throw new Error('Required: --status, --queue, --organization, --injection and --exclusive-lock-held');
+      !values.injection?.trim() || values['exclusive-lock-held'] === values['local-locks']) {
+    throw new Error('Required: --status, --queue, --organization, --injection and exactly one of --exclusive-lock-held or --local-locks');
   }
-  const base = { statusPath: values.status, queuePath: values.queue, organization: values.organization, injectionPath: values.injection };
+  const base = { statusPath: values.status, queuePath: values.queue, organization: values.organization, injectionPath: values.injection,
+    ...(values['local-locks'] ? { localLocks: true } : {}) };
   if (values.names) {
     const chunkId = nonnegative(values['chunk-id']);
     if (values.limit !== undefined || !values.partial?.trim() || !values.summary?.trim() || chunkId === null) {
@@ -60,7 +63,8 @@ export async function runMirrorUpdateCli(args: string[], env: NodeJS.ProcessEnv)
   const client = await createEnvironmentClient(env, now(), now, report);
   const sync = createMirrorSync(client, options.organization, wait, report);
   const create = createCompleteMirrorCreator(client, options.organization, options.injectionPath, wait, report);
-  const result = await runLocalMirrorUpdate(options, { sync, create, now, report, stoppedReason: () => client.stoppedReason });
+  const runner = options.localLocks ? runCoordinatedMirrorUpdate : runLocalMirrorUpdate;
+  const result = await runner(options, { sync, create, now, report, stoppedReason: () => client.stoppedReason });
   report(`Mirror update processed ${result.processed}, synced ${result.synced}, failed ${result.failed}`);
   return result.stopped || result.failed || result.upstreamNotFound || result.conflicts ? 1 : 0;
 }

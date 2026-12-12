@@ -1,19 +1,10 @@
-import { realpath } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { canonicalPath } from './local-file-lock.js';
+export { canonicalPath } from './local-file-lock.js';
 import {
   createMarketplaceMirrors, isFailedMirrorCreation, type FailedMirrorCreation,
 } from './marketplace-mirror-creation.js';
 import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './status-reader.js';
 import { writeJsonArray, writeStatusFile } from './status-file.js';
-
-export async function canonicalPath(path: string): Promise<string> {
-  const absolute = resolve(path);
-  try { return await realpath(absolute); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return join(await realpath(dirname(absolute)), basename(absolute));
-  }
-}
 
 export async function runLocalMarketplaceMirrorCreation(
   options: { actionsPath: string; statusPath: string; failuresPath: string; limit: number; exclusiveLockHeld: boolean },

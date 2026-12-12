@@ -14,6 +14,8 @@ test('requires explicit paths, limit and acknowledgement of external locks befor
     injectionPath: 'codeql.fixture', limit: 0,
   });
   await assert.rejects(parseMirrorUpdateArgs([...common, '--limit', '-1', '--exclusive-lock-held']));
+  assert.equal((await parseMirrorUpdateArgs([...common, '--limit', '1', '--local-locks'])).localLocks, true);
+  await assert.rejects(parseMirrorUpdateArgs([...common, '--limit', '1', '--local-locks', '--exclusive-lock-held']), /exactly one/);
 });
 
 test('validates chunk input and rejects duplicate names', async () => {

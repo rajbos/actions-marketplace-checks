@@ -10,6 +10,7 @@ import { upsertCollectedStatus, type ConditionalBatchResult } from './conditiona
 import type { ConditionalActionClient } from './conditional-api-upsert.js';
 import { ConditionalBlobStorage, type BlobVersion } from './conditional-blob-storage.js';
 import { consolidateStatusToBlob } from './conditional-status-consolidation.js';
+import { withLocalFileLocks } from './local-file-lock.js';
 
 export function isTrivyFailure(value: unknown): value is TrivyFailure {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -26,15 +27,7 @@ export async function hashFile(path: string): Promise<string> {
 
 export async function withStatusLock<T>(statusPath: string, operation: (resolvedStatusPath: string) => Promise<T>): Promise<T> {
   const resolvedStatusPath = await realpath(statusPath);
-  const lockPath = `${resolvedStatusPath}.collector.lock`;
-  const lock = await open(lockPath, 'wx', 0o600);
-  try {
-    await lock.writeFile(randomUUID(), 'utf8');
-    return await operation(resolvedStatusPath);
-  } finally {
-    try { await lock.close(); }
-    finally { await rm(lockPath); }
-  }
+  return withLocalFileLocks([resolvedStatusPath], () => operation(resolvedStatusPath));
 }
 
 export interface RunManifest {
