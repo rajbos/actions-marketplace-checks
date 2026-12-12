@@ -84,7 +84,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner; shared status coordination and workflow integration incomplete. |
 | `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner; shared status coordination and workflow integration incomplete. |
 | `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
-| `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner with same-filesystem status locking; production workflow and blob integration incomplete. |
+| `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner and experimental conditional blob stages; production workflow integration incomplete. |
 | `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
 | `environment-state.yml` / `environment-state.ps1` | No TypeScript workflow replacement. |
 | `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
@@ -190,7 +190,10 @@ The experimental `dependabot:run` command can enable alerts on real mirrors and
 uses the local status lock. It retains the PowerShell alert check's first-100
 limit and its `TimeSpan.Hours` freshness behavior (valid prior statuses are
 skipped indefinitely); GraphQL and API errors fail instead of recording zeros.
-It has no production blob integration.
+`dependabot:workflow` adds conditional blob `prepare`, `execute`, and
+`consolidate` stages with the same artifact and partial-failure safeguards as
+the scorecard workflow. Other unconditional writers can still overwrite results;
+no production workflow uses these stages.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.

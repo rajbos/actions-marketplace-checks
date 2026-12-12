@@ -38,6 +38,9 @@ test('scorecard stages re-read and merge a concurrent update after a write confl
   const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('scorecard-run-'))!);
   const manifest = await readFile(join(run, 'run.json'), 'utf8');
   assert.ok(!manifest.includes('sig=fixture'));
+  const legacyManifest = JSON.parse(manifest);
+  delete legacyManifest.kind;
+  await writeFile(join(run, 'run.json'), JSON.stringify(legacyManifest));
   assert.equal(await runScorecardWorkflowCli(['scan', '--run', run, '--limit', '1'], env, storage, lookup, now), 0);
   assert.equal(await runScorecardWorkflowCli(['consolidate', '--run', run, '--blob-file', 'fixture.json', '--attempts', '2'], env, storage, lookup, now), 0);
   assert.deepEqual(JSON.parse(contents), [{ name: 'o_a', extra: 'concurrent', ossf: true, ossfScore: 8, ossfDateLastUpdate: '2026-02-27' }]);
