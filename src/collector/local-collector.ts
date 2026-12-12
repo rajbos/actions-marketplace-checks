@@ -15,6 +15,7 @@ export interface LocalCollectorOptions {
   baselineStatusPath?: string;
   requestedNames?: readonly string[];
   bootstrapMissingStatus?: boolean;
+  marketplacePrepared?: boolean;
   mirrorOrganization: string;
   limit: number;
 }
@@ -32,7 +33,7 @@ export async function runLocalCollector(
   if (options.partialStatusPath && !options.requestedNames?.length) {
     throw new Error('Chunk status output requires selected action names');
   }
-  const marketplace = await readMarketplaceActions(options.marketplacePath);
+  const marketplace = options.marketplacePrepared ? null : await readMarketplaceActions(options.marketplacePath);
   let status;
   try {
     status = await readCollectorStatus(options.statusPath);
@@ -41,7 +42,7 @@ export async function runLocalCollector(
     status = await bootstrapMirrorStatus(options.mirrorOrganization, dependencies.client);
   }
   if (options.baselineStatusPath) await writeStatusFile(options.baselineStatusPath, status);
-  status = await mergeMarketplaceStatus(status, marketplace, dependencies.client, dependencies.report);
+  if (marketplace) status = await mergeMarketplaceStatus(status, marketplace, dependencies.client, dependencies.report);
   const metrics: TrivyMetrics = { failures: [], skipped: 0 };
   let pipelineError: unknown;
   try {

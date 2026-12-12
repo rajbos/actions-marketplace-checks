@@ -5,9 +5,10 @@ import { splitMirroredActions } from './chunks.js';
 import { consolidateLocalCollectorRun, hashFile, isTrivyFailure, withStatusLock } from './local-collector-run.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 import { runLocalCollector } from './local-collector.js';
+import { mergeMarketplaceStatus } from './marketplace-status.js';
 import { prioritizedRepos } from './prioritization.js';
-import { readCollectorStatus, readJsonArray } from './status-reader.js';
-import { writeJsonValue } from './status-file.js';
+import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './status-reader.js';
+import { writeJsonValue, writeStatusFile } from './status-file.js';
 import type { ConditionalActionClient } from './conditional-api-upsert.js';
 import type { ConditionalBatchResult } from './conditional-api-batch.js';
 
@@ -66,13 +67,19 @@ export async function runLocalCollectorWorkflow(
   }
   const now = context.now();
   if (!Number.isFinite(now.getTime())) throw new Error('Invalid collection time');
-  const candidates = options.mode === 'chunked' ? baseline.filter((action) => action.mirrorFound === true) : baseline;
+  const firstDependencies = await dependencies(0);
+  const marketplace = await readMarketplaceActions(marketplacePath);
+  const prepared = await mergeMarketplaceStatus(structuredClone(baseline), marketplace, firstDependencies.client, context.report);
+  const preparedPath = join(runDirectory, 'prepared.json');
+  await writeStatusFile(preparedPath, prepared);
+  const preparedHash = await hashFile(preparedPath);
+  const candidates = options.mode === 'chunked' ? prepared.filter((action) => action.mirrorFound === true) : prepared;
   const selected = prioritizedRepos(candidates, options.limit, now);
   const chunks = options.mode === 'chunked'
     ? splitMirroredActions(selected, options.numberOfChunks)
     : selected.length ? [selected.map((action) => action.name)] : [];
   await writeJsonValue(join(runDirectory, 'run.json'), {
-    version: 1, runId, baselineHash, marketplaceHash, mode: options.mode,
+    version: 2, runId, baselineHash, marketplaceHash, preparedHash, mode: options.mode,
     limit: options.limit, mirrorOrganization: options.mirrorOrganization,
     chunks: chunks.map((chunk, id) => ({ id, names: chunk })),
   });
@@ -87,16 +94,17 @@ export async function runLocalCollectorWorkflow(
       const manifestPath = join(runDirectory, `chunk-${id}-manifest.json`);
       const artifact = { id, names: chunkNames, statusPath, failuresPath, manifestPath, complete: false };
       artifacts.push(artifact);
-      await writeJsonValue(manifestPath, { version: 1, runId, id, baselineHash, marketplaceHash, complete: false });
+      await writeJsonValue(manifestPath, { version: 2, runId, id, baselineHash, marketplaceHash, preparedHash, complete: false });
       try {
-        if (await hashFile(baselinePath) !== baselineHash || await hashFile(marketplacePath) !== marketplaceHash) {
+        if (await hashFile(baselinePath) !== baselineHash || await hashFile(marketplacePath) !== marketplaceHash ||
+            await hashFile(preparedPath) !== preparedHash) {
           throw new Error('Collector run inputs changed');
         }
-        await copyFile(baselinePath, statePath);
-        const deps = await dependencies(id);
+        await copyFile(preparedPath, statePath);
+        const deps = id === 0 ? firstDependencies : await dependencies(id);
         const result = await runLocalCollector({
           statusPath: statePath, marketplacePath, failureArtifactPath: failuresPath, partialStatusPath: statusPath,
-          requestedNames: chunkNames, mirrorOrganization: options.mirrorOrganization,
+          requestedNames: chunkNames, mirrorOrganization: options.mirrorOrganization, marketplacePrepared: true,
           limit: options.mode === 'direct' ? options.limit : chunkNames.length,
         }, deps);
         artifact.complete = result.selected === chunkNames.length && result.initial.stopped === 'complete' &&
@@ -117,7 +125,7 @@ export async function runLocalCollectorWorkflow(
           await readJsonArray(failuresPath, isTrivyFailure);
           const failuresHash = await hashFile(failuresPath);
           await writeJsonValue(manifestPath, {
-            version: 1, runId, id, baselineHash, marketplaceHash, statusHash, failuresHash, complete: artifact.complete,
+            version: 2, runId, id, baselineHash, marketplaceHash, preparedHash, statusHash, failuresHash, complete: artifact.complete,
           });
         } catch (error) {
           incomplete = true;

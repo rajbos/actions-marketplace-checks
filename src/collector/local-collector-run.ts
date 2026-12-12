@@ -36,17 +36,20 @@ export async function withStatusLock<T>(statusPath: string, operation: (resolved
 }
 
 interface RunManifest {
-  version: 1;
+  version: 1 | 2;
   runId: string;
   baselineHash: string;
   marketplaceHash: string;
+  preparedHash?: string;
   chunks: Array<{ id: number; names: string[] }>;
 }
 
 function isRunManifest(value: unknown): value is RunManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const run = value as Record<string, unknown>;
-  if (run.version !== 1 || typeof run.runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(run.runId) ||
+  if ((run.version !== 1 && run.version !== 2) ||
+      (run.version === 2 && (typeof run.preparedHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.preparedHash))) ||
+      typeof run.runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(run.runId) ||
       typeof run.baselineHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.baselineHash) ||
       typeof run.marketplaceHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.marketplaceHash) ||
       !Array.isArray(run.chunks)) return false;
@@ -96,6 +99,13 @@ async function consolidateUnlocked(
         await hashFile(join(runDirectory, 'marketplace.json')) !== manifest.marketplaceHash) {
       throw new Error('Collector run inputs do not match the manifest');
     }
+    const preparedPath = join(verifyDirectory, 'prepared.json');
+    if (manifest.version === 2) {
+      await copyFile(join(runDirectory, 'prepared.json'), preparedPath);
+      if (await hashFile(preparedPath) !== manifest.preparedHash) {
+        throw new Error('Collector prepared status does not match the manifest');
+      }
+    }
     const partials: string[] = [];
     const failures: TrivyFailure[] = [];
     let incomplete = false;
@@ -105,8 +115,9 @@ async function consolidateUnlocked(
         const data: unknown = JSON.parse(await readFile(join(runDirectory, `chunk-${chunk.id}-manifest.json`), 'utf8'));
         if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid manifest');
         const artifact = data as Record<string, unknown>;
-        if (artifact.version !== 1 || artifact.runId !== manifest.runId || artifact.id !== chunk.id ||
+        if (artifact.version !== manifest.version || artifact.runId !== manifest.runId || artifact.id !== chunk.id ||
             artifact.baselineHash !== manifest.baselineHash || artifact.marketplaceHash !== manifest.marketplaceHash ||
+            (manifest.version === 2 && artifact.preparedHash !== manifest.preparedHash) ||
             typeof artifact.statusHash !== 'string' || !/^[a-f0-9]{64}$/.test(artifact.statusHash) ||
             typeof artifact.failuresHash !== 'string' || !/^[a-f0-9]{64}$/.test(artifact.failuresHash) ||
             typeof artifact.complete !== 'boolean') throw new Error('Invalid provenance');
@@ -131,12 +142,17 @@ async function consolidateUnlocked(
       }
       await writeJsonArray(join(runDirectory, 'failures.json'), failures, isTrivyFailure);
     }
-    if (partials.length) {
+    const proposalPath = join(verifyDirectory, 'proposal.json');
+    if (manifest.version === 2) {
+      await consolidateStatus(preparedPath, preparedPath, partials, proposalPath);
+      await withStatusLock(statusPath, (resolved) => consolidateStatus(baselinePath, resolved, [proposalPath], resolved));
+    } else if (partials.length) {
       await withStatusLock(statusPath, (resolved) => consolidateStatus(baselinePath, resolved, partials, resolved));
     }
-    if (api && !incomplete && partials.length) {
-      const proposalPath = join(verifyDirectory, 'proposal.json');
-      await consolidateStatus(baselinePath, baselinePath, partials, proposalPath);
+    if (api && !incomplete && (manifest.version === 2 || partials.length)) {
+      if (manifest.version === 1) {
+        await consolidateStatus(baselinePath, baselinePath, partials, proposalPath);
+      }
       const [before, proposed] = await Promise.all([readCollectorStatus(baselinePath), readCollectorStatus(proposalPath)]);
       const result = await upsertCollectedStatus(before, proposed, api.client, api.maxWrites);
       return { consolidated: partials.length, incomplete: result.conflicts > 0 || result.limited, api: result };

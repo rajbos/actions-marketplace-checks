@@ -104,9 +104,9 @@ recovery consolidation command. It snapshots inputs and checks per-chunk hashes
 and run identifiers before merging; incomplete chunks remain visible. An
 injected conditional API client receives only this run's collected changes,
 and is skipped if artifacts are incomplete; the CLI does not enable API uploads.
-Selection is currently limited to the baseline: new marketplace entries and
-changes to unselected entries are not consolidated. Chunks execute sequentially
-in one process, not as independent jobs. Locks are exclusive files on the same
+Marketplace preparation is captured and hashed before selection; consolidation
+includes its additions and unselected changes as well as chunk updates.
+Chunks execute sequentially in one process, not as independent jobs. Locks are exclusive files on the same
 filesystem, not distributed locks: other writers
 must use the same lock, and a lock left by a terminated process requires manual
 inspection. The collection command can make real GitHub calls and run scanners;
