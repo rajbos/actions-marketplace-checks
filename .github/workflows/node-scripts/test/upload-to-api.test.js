@@ -11,8 +11,28 @@ const {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  canUploadWithoutDependentLoss,
   buildActionData
 } = require('../src/upload-to-api');
+
+test('dependent observations trigger uploads without a repository update, but unknown values do not', () => {
+  const existing = { owner: 'o', name: 'n', repoInfo: { updated_at: '2025-01-01T00:00:00Z' } };
+  const observed = { ...existing, dependents: { dependents: '0', dependentsLastUpdated: '2025-01-02T00:00:00Z' } };
+  assert.strictEqual(needsUpdate(existing, observed), true);
+  assert.deepStrictEqual(buildActionData(observed).dependents, observed.dependents);
+  assert.strictEqual(needsUpdate(observed, observed), false);
+  assert.strictEqual(needsUpdate(observed, { ...existing, dependents: { dependents: '', dependentsLastUpdated: '2025-01-03T00:00:00Z' } }), false);
+  assert.strictEqual(needsUpdate(observed, existing), false);
+  const refreshed = { ...observed, dependents: { ...observed.dependents, dependentsLastUpdated: '2025-01-03T00:00:00Z' } };
+  assert.strictEqual(needsUpdate(observed, refreshed), true);
+  assert.deepStrictEqual(buildActionData(existing, observed).dependents, observed.dependents);
+  assert.deepStrictEqual(buildActionData({ ...existing, dependents: { dependents: '' } }, observed).dependents, observed.dependents);
+  assert.strictEqual('dependents' in buildActionData({ ...existing, dependents: { dependents: '' } }), false);
+  assert.deepStrictEqual(buildActionData(refreshed, observed).dependents, refreshed.dependents);
+  assert.strictEqual(canUploadWithoutDependentLoss(existing, false), false);
+  assert.strictEqual(canUploadWithoutDependentLoss(existing, true), true);
+  assert.strictEqual(canUploadWithoutDependentLoss(observed, false), true);
+});
 
 test('parseSemverLike parses basic v-prefixed tags', () => {
   const parsed = parseSemverLike('v3.2.1');
@@ -129,6 +149,15 @@ test('immutableReleaseObservationsChanged is false when both histories are empty
   const existing = { repoInfo: { updated_at: '2024-01-01T00:00:00Z' } };
   const candidate = { repoInfo: { updated_at: '2024-01-01T00:00:00Z' } };
   assert.strictEqual(immutableReleaseObservationsChanged(existing, candidate), false);
+});
+
+test('example implementation evidence is uploaded even when repoInfo is unchanged', () => {
+  const existing = { repoInfo: { updated_at: '2024-01-01T00:00:00Z' }, actionType: { actionType: 'Node' } };
+  const inspection = { version: 1, status: 'match', sourceCommit: 'abc' };
+  const candidate = { ...existing, actionType: { ...existing.actionType, exampleImplementation: inspection } };
+  assert.strictEqual(needsUpdate(existing, candidate), true);
+  assert.deepStrictEqual(buildActionData(candidate).actionType.exampleImplementation, inspection);
+  assert.strictEqual(needsUpdate(candidate, JSON.parse(JSON.stringify(candidate))), false);
 });
 
 test('immutableReleaseObservationsChanged is true when the candidate has appended a new observation', () => {
