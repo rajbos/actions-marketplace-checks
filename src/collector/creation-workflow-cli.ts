@@ -6,10 +6,11 @@ import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
 import { blobUrl } from './blob-storage.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
-import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
+import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, readCreationBudgetSnapshot, resolveCreationBudgetReservation, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
 import { applyCombinedCreationState, initializeCombinedCreationState, validateCombinedCreationTarget } from './creation-combined-state.js';
 import { prepareCombinedCreationWorkflow } from './creation-combined-workflow.js';
 import { readCombinedCreationSource } from './creation-combined-source.js';
+import { SharedStateLock } from './shared-state-lock.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -48,15 +49,87 @@ export async function runCreationWorkflowCli(
       'state-output': { type: 'string' },
       'queue-directory': { type: 'string' },
       'state-blob': { type: 'string' }, 'max-attempts': { type: 'string' },
+      'legacy-writers-stopped': { type: 'boolean', default: false },
+      name: { type: 'string' }, 'reservation-token': { type: 'string' }, resolution: { type: 'string' },
+      'lock-owner': { type: 'string' }, 'all-writers-stopped': { type: 'boolean', default: false },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'combined-resolve') {
+    const sasUrl = env.BLOB_SAS_TOKEN;
+    if (!values.run || !values.organization || !values.name || !values['reservation-token'] ||
+        !['created', 'failed'].includes(values.resolution ?? '') || !values['lock-owner'] ||
+        !values['state-blob'] || !values['all-writers-stopped'] || !values['confirm-blob-read'] ||
+        !values['confirm-blob-write'] || !sasUrl) {
+      throw new Error('Combined recovery requires --run, --organization, --name, --reservation-token, --resolution created|failed, --lock-owner, --state-blob, --all-writers-stopped and blob confirmations');
+    }
+    const storage = storageFactory(), fileName = values['state-blob'];
+    const source = await readCombinedCreationSource(values.run);
+    const lock = new SharedStateLock(storage, sasUrl, fileName);
+    if (source.resource !== lock.resource) throw new Error('Combined recovery state does not match the source');
+    await lock.assertOwner(values['lock-owner']);
+    await resolveCreationBudgetReservation({
+      runDirectory: values.run, organization: values.organization, storage, sasUrl,
+      name: values.name, token: values['reservation-token'], resolution: values.resolution as 'created' | 'failed',
+    });
+    const applied = await applyCombinedCreationState({
+      runDirectory: values.run, organization: values.organization, storage, sasUrl, fileName, maxAttempts: 3,
+    });
+    if (applied.kind === 'conflict') throw new Error('Combined recovery state write conflicted; lock retained');
+    const snapshot = await readCreationBudgetSnapshot({ runDirectory: values.run, organization: values.organization, storage, sasUrl });
+    if (!snapshot.entries.some((entry) => entry.state === 'pending' && !entry.failed)) await lock.release(values['lock-owner']);
+    report('Combined creation reservation reconciled');
+    return applied.incomplete ? 1 : 0;
+  }
+  if (positionals[0] === 'combined-chunk') {
+    const id = number(values.chunk, 0);
+    const sasUrl = env.BLOB_SAS_TOKEN;
+    if (!values.run || id === null || !values.queue || !values.organization || !values.injection ||
+        !values['state-blob'] || !values['confirm-blob-read'] || !values['confirm-blob-write'] ||
+        !values['legacy-writers-stopped'] || !sasUrl) {
+      throw new Error('Combined chunk requires --run, --chunk, --queue, --organization, --injection, --state-blob, --legacy-writers-stopped and blob confirmations');
+    }
+    const storage = storageFactory(), fileName = values['state-blob'];
+    const source = await readCombinedCreationSource(values.run);
+    const url = new URL(blobUrl(sasUrl, fileName, 'status'));
+    if (`${url.origin}${url.pathname}` !== source.resource) throw new Error('Combined creation state does not match the source');
+    const lock = new SharedStateLock(storage, sasUrl, fileName), owner = await lock.acquire();
+    let started = false, published = false, complete = false;
+    const errors: unknown[] = [];
+    try {
+      await validateCombinedCreationTarget({ runDirectory: values.run, storage, sasUrl, fileName });
+      const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+      started = true;
+      try {
+        const result = await runBudgetedCreationChunk({
+          runDirectory: values.run, id, queuePath: values.queue, organization: values.organization, storage, sasUrl,
+        }, dependencies);
+        complete = result.complete;
+      } catch (error) { errors.push(error); }
+      const applied = await applyCombinedCreationState({
+        runDirectory: values.run, organization: values.organization, storage, sasUrl, fileName, maxAttempts: 3,
+      });
+      if (applied.kind === 'conflict') throw new Error('Combined chunk state write conflicted');
+      const snapshot = await readCreationBudgetSnapshot({
+        runDirectory: values.run, organization: values.organization, storage, sasUrl,
+      });
+      published = !snapshot.entries.some((entry) => entry.state === 'pending' && !entry.failed);
+    } catch (error) { errors.push(error); }
+    finally {
+      if (!started || published) {
+        try { await lock.release(owner); } catch (error) { errors.push(error); }
+      } else errors.push(new Error(`Combined chunk lock retained for recovery (owner ${owner}); inspect ${values.run}`));
+    }
+    if (errors.length) throw new AggregateError(errors, 'Combined creation chunk failed');
+    report(`Combined creation chunk ${id}${complete ? ' complete' : ' incomplete'}`);
+    return complete ? 0 : 1;
+  }
   if (positionals[0] === 'combined-run') {
     if (!values.run || !values.organization || !values.injection || !values['queue-directory'] ||
         !values['state-output'] || !values['state-blob'] || !values['confirm-blob-read'] ||
-        !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
-      throw new Error('Combined run requires --run, --organization, --injection, --queue-directory, --state-output, --state-blob, blob confirmations and BLOB_SAS_TOKEN');
+        !values['confirm-blob-write'] || !values['legacy-writers-stopped'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Combined run requires --run, --organization, --injection, --queue-directory, --state-output, --state-blob, --legacy-writers-stopped, blob confirmations and BLOB_SAS_TOKEN');
     }
     const runDirectory = values.run, organization = values.organization;
     const sasUrl = env.BLOB_SAS_TOKEN, stateBlob = values['state-blob'];
@@ -64,21 +137,33 @@ export async function runCreationWorkflowCli(
     const url = new URL(blobUrl(sasUrl, stateBlob, 'status'));
     if (`${url.origin}${url.pathname}` !== source.resource) throw new Error('Combined creation state does not match the source');
     const storage = storageFactory();
-    await validateCombinedCreationTarget({ runDirectory, storage, sasUrl, fileName: stateBlob });
-    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
-    const result = await runBudgetedCreationWorkflow({
-      runDirectory, organization, queueDirectory: values['queue-directory'],
-      outputPath: values['state-output'], storage, sasUrl,
-      afterAttempt: async () => {
-        const applied = await applyCombinedCreationState({
-          runDirectory, organization, storage, sasUrl, fileName: stateBlob, maxAttempts: 3,
-        });
-        if (applied.kind === 'conflict') throw new Error('Combined creation state write conflicted');
-        return { incomplete: applied.incomplete };
-      },
-    }, dependencies);
-    report(`Combined creation run ${result.incomplete ? 'incomplete' : 'complete'}; state SHA-256 ${result.snapshot.sha256}`);
-    return result.incomplete ? 1 : 0;
+    const lock = new SharedStateLock(storage, sasUrl, stateBlob);
+    const owner = await lock.acquire();
+    let started = false, appliedState = false;
+    try {
+      await validateCombinedCreationTarget({ runDirectory, storage, sasUrl, fileName: stateBlob });
+      const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+      started = true;
+      const result = await runBudgetedCreationWorkflow({
+        runDirectory, organization, queueDirectory: values['queue-directory'],
+        outputPath: values['state-output'], storage, sasUrl,
+        afterAttempt: async () => {
+          const applied = await applyCombinedCreationState({
+            runDirectory, organization, storage, sasUrl, fileName: stateBlob, maxAttempts: 3,
+          });
+          if (applied.kind === 'conflict') throw new Error('Combined creation state write conflicted');
+          const snapshot = await readCreationBudgetSnapshot({ runDirectory, organization, storage, sasUrl });
+          appliedState = !snapshot.entries.some((entry) => entry.state === 'pending' && !entry.failed);
+          return { incomplete: applied.incomplete };
+        },
+      }, dependencies);
+      if (!result.snapshot.unresolved && !result.snapshot.unattempted) appliedState = true;
+      report(`Combined creation run ${result.incomplete ? 'incomplete' : 'complete'}; state SHA-256 ${result.snapshot.sha256}`);
+      return result.incomplete ? 1 : 0;
+    } finally {
+      if (!started || appliedState) await lock.release(owner);
+      else report(`Combined creation lock retained for recovery (owner ${owner}); inspect ${runDirectory}`);
+    }
   }
   if (positionals[0] === 'prepare-combined') {
     const numberOfChunks = number(values.chunks, 1);
@@ -111,12 +196,17 @@ export async function runCreationWorkflowCli(
         !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
       throw new Error('State apply requires --run, --organization, --state-blob, blob confirmations and BLOB_SAS_TOKEN');
     }
-    const result = await applyCombinedCreationState({
-      runDirectory: values.run, organization: values.organization, storage: storageFactory(),
-      sasUrl: env.BLOB_SAS_TOKEN, fileName: values['state-blob'], maxAttempts: attempts,
-    });
-    report(`Combined creation state ${result.kind}; applied ${result.applied} events${result.incomplete ? ' (incomplete)' : ''}`);
-    return result.kind === 'conflict' || result.incomplete ? 1 : 0;
+    const storage = storageFactory();
+    const lock = new SharedStateLock(storage, env.BLOB_SAS_TOKEN, values['state-blob']);
+    const owner = await lock.acquire();
+    try {
+      const result = await applyCombinedCreationState({
+        runDirectory: values.run, organization: values.organization, storage,
+        sasUrl: env.BLOB_SAS_TOKEN, fileName: values['state-blob'], maxAttempts: attempts,
+      });
+      report(`Combined creation state ${result.kind}; applied ${result.applied} events${result.incomplete ? ' (incomplete)' : ''}`);
+      return result.kind === 'conflict' || result.incomplete ? 1 : 0;
+    } finally { await lock.release(owner); }
   }
   if (positionals[0] === 'budget-run') {
     if (!values.run || !values.organization || !values.injection || !values['queue-directory'] ||

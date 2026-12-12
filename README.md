@@ -4,29 +4,18 @@ Goal: Run checks on actions in the marketplace: I have a private datasource of a
 
 ## Collector TypeScript migration
 
-The TypeScript collector in `src/collector/` is **under construction** and is not
-wired into production workflows. It currently contains typed action contracts,
-dependent-page observations, action-definition and example-implementation
-inspection, App authentication and rate-limit primitives, GraphQL and REST
-metadata, release history and refresh logic, mirror metadata and commit
-comparison, container scanning, streaming JSON and blob transfers, and
-experimental local collection and consolidation entrypoints. The existing
-PowerShell implementation remains authoritative:
-the TypeScript collector is not yet a verified replacement.
+The connected TypeScript application lives in `src/collector/`, with a common
+workflow launcher in `src/workflow/`. It includes direct and staged collection,
+artifact import/export and always-run consolidation, mirror creation/update/retry,
+reports, maintenance, conditional API publication, and shared state coordination.
+The root pnpm workspace provides one dependency installation and lockfile.
 
-The experimental description-backfill runner selects known action definition
-files and checkpoints its explicit status file. Its CLI requires an assertion
-that an external lock is held; this does not acquire a lock. It is not wired
-into a workflow and must not be used on production inputs before integration
-and parity are verified.
-The experimental AI-description runner and loopback-only Ollama adapter are
-also disconnected from workflows and require the same external-lock assertion.
-Unlike the PowerShell path, failed source fetches or model generation do not
-mark a record checked or erase an existing description; they remain eligible
-for retry.
-
-The experimental local version refresh also requires exclusive access to its
-status file for the entire read/refresh/write operation; it does not acquire a lock.
+**Local review first:** existing scheduled production workflows still use
+PowerShell. The manual `typescript-migration.yml` workflow exercises offline
+fixtures only and always attempts to upload its output artifacts. It does not
+read production datasets, mutate mirrors, publish API data, or deploy anything.
+The retained Pester/workflow validators and external semantic-version checker
+bridge are not replacements for TypeScript application code.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
@@ -34,73 +23,104 @@ Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 ```powershell
 pnpm install --frozen-lockfile
 pnpm test
+pnpm workflow smoke workflow-fixture-output
 ```
 
-The collector cannot safely replace PowerShell until the remaining connected
-paths are migrated and checked together:
+The smoke output directory must not already exist. The smoke path runs with
+injected API/scanner/mirror dependencies and small fixtures, producing reviewable
+collector, report, retry, and creation artifacts without credentials. `pnpm test`
+builds first; run `pnpm build` before invoking the launcher independently.
 
-- `repoInfo.ps1` and `repoInfo-chunk.ps1`: verify the integrated collector
-  against all existing behavior, including API retries, time budgets, summary
-  and artifact contracts, Trivy installation, and failure propagation.
-- The transport and collector integration for `dependents.ps1`, including
-  sharing the lookup stop state across the process; its API upload behavior
-  also spans `api-upsert.ps1` and `node-scripts/upload-to-api.js`.
-- The collector's shared `library.ps1` functions and
-  `get-github-app-token.ps1` / `github-app-token-manager.ps1`: GitHub App
-  token rotation, REST and GraphQL rate-limit handling, conditional requests,
-  blob reads/writes, retry handling, priority scoring, and partial status merge.
-- The direct and chunked callers in `repoInfo.yml` and `analyze.yml`, including
-  artifact handling, always-run consolidation, concurrent status updates, and
-  API upload. The experimental conflict-aware consolidation requires a shared
-  baseline and an external lock across its read/merge/write cycle; it is not
-  wired into these workflows. Shared library consumers such as `releaseInfo-refresh.ps1`,
-  `update-mirrors*.ps1`, `functions*.ps1`, the description workflows, and
-  their workflow callers must retain compatible behavior during migration.
+`pnpm workflow <command> ...` routes to the typed application entrypoint.
+[The caller inventory](src/workflow/INVENTORY.md) lists command arguments,
+shared-state routing, retained infrastructure, and deliberate differences.
+Non-smoke commands can perform privileged operations; use explicit fixture
+paths for local testing, not repository production datasets.
 
-The local entrypoint can make GitHub requests and enable secret scanning; it is
-not invoked by `pnpm test`. Do not run it against production inputs until the
-remaining migration and integration checks are complete.
-
-Offline tests cover only the migrated components; selected dependent-page,
-immutable-release, priority, rate-limit, action-definition, mirror comparison,
-and release-refresh decisions are also compared directly with the PowerShell
-functions. They do not establish
-end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
-Do not switch production callers until the connected paths and data contracts
-have been ported and verified together.
+Offline coverage includes connected entrypoints and selected PowerShell-source
+parity comparisons for dependent pages, immutable releases, priority, rate limits,
+action definitions, mirror comparisons, refresh decisions, report dates, schema
+timestamps, and environment reporting. Live GitHub/Azure authentication, deployed
+conditional API routes and intermediary headers, scanner binaries, and the
+external semver module require separate integration validation. This PR does
+not authorize that validation or production cutover.
 
 ### PowerShell caller inventory
 
-All workflow callers below still execute PowerShell; **local** means an
-experimental TypeScript path exists, not that it is enabled or fully equivalent.
+Existing workflow callers retain PowerShell during local review. Their
+TypeScript application paths are exposed through the common launcher; live
+validation and production trigger migration remain separate rollout gates.
 
 | Workflow / shared consumer | TypeScript status |
 |---|---|
-| `repoInfo.yml` / `repoInfo.ps1` | Local direct collector workflow; parity and remote integration incomplete. |
-| `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector, artifact import and recoverable consolidation; GitHub workflow integration and remote coordination incomplete. |
-| `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged mirror update with same-filesystem status/queue locks; production workflow integration and distributed coordination incomplete. |
-| `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner with same-filesystem queue locking; distributed coordination and workflow integration incomplete. |
-| `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner and experimental conditional blob stages; production integration incomplete. |
-| `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner and experimental conditional blob stages; production integration incomplete. |
-| `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner and experimental conditional blob stages; production integration incomplete. |
-| `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
-| `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner and experimental conditional blob stages; production workflow integration incomplete. |
-| `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
-| `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
-| `report.yml` / `report.ps1` | Experimental local report and alert-artifact workflow; exact formatting, edge-case parity and GitHub workflow integration incomplete. |
-| `semver-check.yml` / `semver-check.ps1` | Experimental local selection, checker-module adapter and summary; production workflow integration and live checker parity incomplete. |
-| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | Experimental local prepare/execute and status reconciliation; production workflow integration and live behavior unverified. |
-| `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Experimental opt-in plan-and-execute CLI; production workflow integration and live behavior unverified. |
+| `repoInfo.yml` / `repoInfo.ps1` | Direct collector; shared-state publication and conditional API client. |
+| `analyze.yml` / `repoInfo-chunk.ps1` | Staged collector, artifact import/export and recoverable consolidation. |
+| `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged updates or cross-run shared-state updates/creation. |
+| `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner or cross-run shared-state retry queue. |
+| `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Refresh runner, staged conditional blob publication or shared state. |
+| `description-backfill.yml` / `description-backfill.ps1` | Backfill runner, staged conditional blob publication or shared state. |
+| `ai-description-generation.yml` / `ai-description-generation.ps1` | Model runner, staged conditional blob publication or shared state. |
+| `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Conditional standalone API caller with explicit captured baseline; legacy unconditional writes are not enabled. |
+| `dependabot-updates.yml` / `dependabot-updates.ps1` | Dependabot runner, staged conditional blob publication or shared state. |
+| `ossf-scan.yml` / `ossf-scan.ps1` | Scorecard runner, staged conditional blob publication or shared state. |
+| `environment-state.yml` / `environment-state.ps1` | Streaming environment report and opt-in rate-limit display. |
+| `report.yml` / `report.ps1` | Report and alert artifacts with report/date parity fixtures. |
+| `semver-check.yml` / `semver-check.ps1` | Typed selection, summary and external checker-module bridge. |
+| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | Staged cleanup and confirmed-deletion reconciliation. |
+| `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Explicit plan, journal and execute/recovery path. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
-| `validate-blob-token.yml` | Local opt-in blob-access validator; production workflow integration incomplete. |
-| `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch; workflow integration incomplete. |
-| `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; timestamp coercion parity and production workflow integration incomplete. |
+| `validate-blob-token.yml` | Explicit opt-in blob-access validator. |
+| `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch. |
+| `validate-status-schema.yml` / `validate-status-schema.ps1` | Streaming validator with timestamp parity fixtures. |
 | `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
-| Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Individual TypeScript components exist; remaining PowerShell callers and cross-process behavior are not migrated. |
-| `functions-chunk.ps1`, `cleanup-stale-container-scans.ps1` | No direct workflow invocation found; local creation and scan-cleanup components exist, but these shared-script paths are not replaced. |
+| Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Typed helpers integrated into collector, storage and mirror runners. |
+| `functions-chunk.ps1`, `cleanup-stale-container-scans.ps1` | Staged creation and collector stale-scan cleanup; no direct workflow invocation. |
 
 `validate-npm-install.yml` and `typescript-collector-tests.yml` do not invoke a
 PowerShell entrypoint. This inventory does not imply live integration parity.
+
+### Shared state and cross-run coordination
+
+`pnpm mirrors:shared init` initializes a **new**, opt-in combined blob from
+explicit `--status`, `--failures`, and `--queue` snapshots. It stores status,
+creation failures, mirror retries, and creation-event receipts atomically.
+It requires `--state-blob`, `--work`, `BLOB_SAS_TOKEN`, `--confirm-blob-read`,
+and `--confirm-blob-write`. It never overwrites an existing combined blob or
+implicitly supplies a missing retry snapshot.
+
+`pnpm mirrors:shared update|retry|create` reads and publishes that same contract,
+with `--organization`, `--injection`, `--limit`, `--legacy-writers-stopped`,
+and `--marketplace` for creation. The common launcher can route other status
+consumers through shared state as documented in the inventory. Existing
+separate production blobs are not silently republished or treated as atomic.
+Migration initialization requires an authoritative snapshot captured while
+all old writers are stopped; hashes alone cannot establish that provenance.
+
+Participating processes acquire one conditional-blob mutex per combined
+resource, including independent creation chunks and consolidation. Contention
+fails explicitly rather than waiting or proceeding unlocked. The lock does
+not expire: an automatic timeout cannot fence a still-running GitHub mutation.
+An interrupted or unpublished operation retains the owner and durable
+reconciliation artifacts under `--work`. After stopping all writers,
+`pnpm mirrors:shared recover-state --run <artifacts> --all-writers-stopped`
+conditionally publishes the saved proposal, recognizes an already-published
+proposal, and releases its owner; changed external state fails closed.
+`recover-lock --owner <id> --all-writers-stopped` releases an explicitly
+inspected owner only after manual reconciliation. Both recovery commands also
+require the state blob, SAS environment, and blob confirmations. These
+stoppage flags are operator assertions, not a way to stop other processes.
+Thrown mirror operations retain their lock even when captured state was
+published: before recovery, inspect the real external outcome and supply
+`--outcomes-reconciled` explicitly. This does not perform that inspection.
+
+Conditional API publication uses separate authoritative-read and conditional
+write routes, not the legacy cached listing or unconditional endpoint.
+`pnpm api:upsert` requires the exact captured `--baseline`, proposed `--status`,
+`--output`, `--limit`, `--confirm-api-write`, and `--legacy-writers-stopped`,
+with `COLLECTOR_CONDITIONAL_API_ORIGIN` and `COLLECTOR_CONDITIONAL_API_KEY`.
+It preserves concurrent unrelated data and reports conflicts/limits nonzero.
+The backend routes must be deployed and header/auth behavior verified before
+enabling any real publication.
 
 The experimental `pnpm blob:validate --confirm-read` checks the three existing
 blob paths using `BLOB_SAS_TOKEN`, streams downloads to temporary files, and
@@ -295,7 +315,20 @@ executing budgeted local chunks, then attempts both a local state
 export and conditional application of observed events after an attempt, even
 when a chunk or export fails. Errors remain visible; incomplete or in-flight
 work may require a later `state-apply` and operator recovery. The preflight
-cannot prevent another writer from changing the state during execution.
+cannot stop nonparticipating writers. `combined-run` and `combined-chunk`
+require `--legacy-writers-stopped` and use the same cross-run mutex as shared
+mirror/status consumers; `state-apply` also acquires that mutex. Independent
+chunks publish their events before release and must be scheduled serially for
+one state resource (contention fails rather than retrying creation).
+Unknown, unrecorded creation outcomes retain the owner. After stopping all
+writers and inspecting the actual mirror, `combined-resolve` takes the run,
+organization, target `--name`, `--reservation-token`, explicit
+`--resolution created|failed`, `--lock-owner`, `--all-writers-stopped`, state
+blob and confirmations.
+It reconciles only that reservation, applies idempotent events, and releases
+the owner only when no unknown reservations remain. `budget-state` includes
+reservation tokens for this operator recovery; it never releases budget slots
+or silently reruns creation.
 These stages do not update the existing legacy blobs, and no existing
 production consumer reads the combined contract. Initial state must be supplied
 from an authoritative, coordinated snapshot; initialization does not establish

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { runCreationWorkflowCli } from '../src/collector/creation-workflow-cli.js';
 import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storage.js';
 import type { BlobTransport } from '../src/collector/blob-storage.js';
+import { SharedStateLock } from '../src/collector/shared-state-lock.js';
 
 test('combined status and queue updates survive conflicts and replay without duplicating events', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'creation-combined-'));
@@ -130,7 +131,7 @@ test('combined-run applies completed events even when a chunk and local export f
   await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
     '--budget-blob', 'budget.json', '--queue', join(run, 'queue-seed.json'), ...confirmations]);
   const runArgs = ['combined-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
-    '--queue-directory', root, '--state-output', output, '--state-blob', 'state.json', ...confirmations];
+    '--queue-directory', root, '--state-output', output, '--state-blob', 'state.json', '--legacy-writers-stopped', ...confirmations];
   const resource = '/container/status/state.json';
   const original = records.get(resource)!;
   records.delete(resource);
@@ -144,4 +145,61 @@ test('combined-run applies completed events even when a chunk and local export f
   assert.deepEqual(state.status, [{ name: 'o_a', dependabot: null, owner: 'o' }]);
   assert.deepEqual(state.failures, [{ owner: 'o', name: 'b', timesFailed: 0 }]);
   assert.equal(state.appliedEvents.length, 2);
+});
+
+test('independent combined chunks recover an unknown attempt before releasing shared state', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'creation-combined-chunks-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const records = new Map<string, { data: string; version: number }>();
+  const storage = () => new ConditionalBlobStorage(async (request) => {
+    const key = new URL(request.url).pathname;
+    if (request.method === 'GET') {
+      const prior = records.get(key);
+      return prior ? { status: 200, etag: `"${prior.version}"`, body: Readable.from([prior.data]) } : { status: 404 };
+    }
+    let data = '';
+    for await (const chunk of request.body!) data += chunk.toString();
+    const prior = records.get(key);
+    if (prior ? request.headers?.['If-Match'] !== `"${prior.version}"` : request.headers?.['If-None-Match'] !== '*') return { status: 412 };
+    records.set(key, { data, version: (prior?.version ?? 0) + 1 });
+    return { status: 201 };
+  });
+  const env = { BLOB_SAS_TOKEN: 'https://storage.example.test/container?sig=fixture' };
+  let interrupted = false;
+  const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
+    now: () => new Date(), report: () => {}, stoppedReason: () => null,
+    async create() {
+      if (!interrupted) { interrupted = true; throw new Error('fixture lost creation result'); }
+      return { kind: 'success' };
+    },
+  });
+  const status = join(root, 'status.json'), queue = join(root, 'queue.json'), marketplace = join(root, 'marketplace.json');
+  await writeFile(status, '[]'); await writeFile(queue, '[]');
+  await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/b"}]');
+  const confirmations = ['--confirm-blob-read', '--confirm-blob-write'];
+  const call = (args: string[]) => runCreationWorkflowCli(args, env, runtime, () => new Date(), storage);
+  await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state.json', ...confirmations]);
+  await call(['prepare-combined', '--marketplace', marketplace, '--work', root, '--chunks', '2',
+    '--state-blob', 'state.json', '--confirm-blob-read']);
+  const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
+  await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
+    '--budget-blob', 'budget.json', '--queue', join(run, 'queue-seed.json'), ...confirmations]);
+  const chunkArgs = (id: number) => ['combined-chunk', '--run', run, '--chunk', String(id), '--queue', join(root, `queue-${id}.json`),
+    '--organization', 'example', '--injection', 'fixture', '--state-blob', 'state.json', '--legacy-writers-stopped', ...confirmations];
+  await assert.rejects(call(chunkArgs(0)), (error: unknown) => {
+    assert.ok(error instanceof AggregateError);
+    assert.ok(error.errors.some((item: Error) => /lock retained/.test(item.message)));
+    return true;
+  });
+  await assert.rejects(call(chunkArgs(1)), /acquisition failed/);
+  const entry = JSON.parse(records.get('/container/status/budget.json')!.data).entries[0];
+  const lock = new SharedStateLock(storage(), env.BLOB_SAS_TOKEN, 'state.json');
+  const owner = JSON.parse(records.get(`/container/status/${lock.fileName}`)!.data).owner;
+  assert.equal(await call(['combined-resolve', '--run', run, '--organization', 'example', '--name', entry.name,
+    '--reservation-token', entry.token, '--resolution', 'created', '--lock-owner', owner, '--state-blob', 'state.json',
+    '--all-writers-stopped', ...confirmations]), 1);
+  assert.equal(await call(chunkArgs(1)), 0);
+  assert.equal(JSON.parse(records.get('/container/status/state.json')!.data).status.length, 2);
+  assert.equal(JSON.parse(records.get('/container/status/state.json')!.data).appliedEvents.length, 2);
+  assert.equal(await call(['state-apply', '--run', run, '--organization', 'example', '--state-blob', 'state.json', ...confirmations]), 0);
 });

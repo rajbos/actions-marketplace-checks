@@ -137,6 +137,22 @@ export async function readCreationBudgetSnapshot(options: {
   };
 }
 
+export async function resolveCreationBudgetReservation(options: {
+  runDirectory: string; organization: string; storage: ConditionalBlobStorage; sasUrl: string;
+  name: string; token: string; resolution: 'created' | 'failed';
+}): Promise<void> {
+  const { budget } = await budgetForRun(options);
+  const entry = (await budget.snapshot()).find((item) => item.name.toLowerCase() === options.name.toLowerCase());
+  if (!entry || entry.token !== options.token) throw new Error('Creation recovery reservation does not match');
+  if ((options.resolution === 'created' && entry.state === 'created') ||
+      (options.resolution === 'failed' && entry.state === 'pending' && entry.failed)) return;
+  if (entry.state !== 'pending' || entry.failed) {
+    throw new Error('Creation reservation was already resolved differently');
+  }
+  if (options.resolution === 'created') await budget.complete(options.name, options.token);
+  else await budget.recordFailure(options.name, options.token);
+}
+
 export async function exportCreationBudgetState(options: {
   runDirectory: string; organization: string; outputPath: string; storage: ConditionalBlobStorage; sasUrl: string;
 }): Promise<{ created: number; failures: number; unresolved: number; unattempted: number; sha256: string }> {
@@ -194,7 +210,7 @@ export async function exportCreationBudgetState(options: {
   const attempted = new Set(entries.map((entry) => entry.name.toLowerCase()));
   const unattempted = run.chunks.flatMap((chunk) => chunk.names)
     .filter((name) => !known.has(name.toLowerCase()) && !attempted.has(name.toLowerCase())).length;
-  const bytes = Buffer.from(`${JSON.stringify({ version: 1, runId: binding.runId, status, failures, unresolved, unattempted })}\n`);
+  const bytes = Buffer.from(`${JSON.stringify({ version: 1, runId: binding.runId, status, failures, unresolved, unattempted, reservations: entries })}\n`);
   await writeFile(output, bytes, { flag: 'wx', mode: 0o600 });
   return { created, failures: failureCount, unresolved, unattempted, sha256: cleanupPlanHash(bytes) };
 }

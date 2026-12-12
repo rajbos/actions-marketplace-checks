@@ -9,6 +9,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "workflow": "node dist/src/workflow/launcher.js",
+    "api:upsert": "node dist/src/collector/api-upsert-cli.js",
     "backfill:workflow": "node dist/src/collector/backfill-workflow-cli.js",
     "blob:validate": "node dist/src/collector/blob-validation-cli.js",
     "collector:workflow": "node dist/src/collector/collector-workflow-cli.js",
@@ -20,6 +22,7 @@
     "dependabot:workflow": "node dist/src/collector/dependabot-workflow-cli.js",
     "environment:report": "node dist/src/collector/environment-report-cli.js",
     "mirror:workflow": "node dist/src/collector/mirror-workflow-cli.js",
+    "mirrors:shared": "node dist/src/collector/shared-mirror-cli.js",
     "node:versions": "node dist/src/collector/node-versions-cli.js",
     "organization:scan": "node dist/src/collector/organization-scan-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
