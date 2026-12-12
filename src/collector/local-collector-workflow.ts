@@ -75,7 +75,7 @@ export async function prepareLocalCollectorWorkflow(
   const preparedPath = join(runDirectory, 'prepared.json');
   await writeStatusFile(preparedPath, prepared);
   const preparedHash = await hashFile(preparedPath);
-  const candidates = options.mode === 'chunked' ? prepared.filter((action) => action.mirrorFound === true) : prepared;
+  const candidates = options.mode === 'chunked' ? baseline.filter((action) => action.mirrorFound === true) : prepared;
   const selected = prioritizedRepos(candidates, options.limit, now);
   const chunks = options.mode === 'chunked'
     ? splitMirroredActions(selected, options.numberOfChunks)

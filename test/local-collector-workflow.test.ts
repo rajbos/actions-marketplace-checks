@@ -297,9 +297,31 @@ test('publishes marketplace additions even when no chunks are selected', async (
         },
       },
     });
+
     assert.equal(result.incomplete, false);
     assert.equal(result.chunks.length, 0);
     assert.deepEqual(writes, ['o_a']);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].name, 'o_a');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('selects newly prepared marketplace entries only for direct collection', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(statusPath, '[]');
+    await writeFile(marketplacePath, '[{"repoUrl":"o/a","owner":"o"}]');
+    const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    const options = {
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 1, mode: 'direct' as const, numberOfChunks: 1,
+    };
+    const direct = await runLocalCollectorWorkflow(options, async () => deps, deps);
+    assert.deepEqual(direct.chunks.map((chunk) => chunk.names), [['o_a']]);
+    await writeFile(statusPath, '[]');
+    const chunked = await runLocalCollectorWorkflow({ ...options, mode: 'chunked' }, async () => deps, deps);
+    assert.equal(chunked.chunks.length, 0);
     assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].name, 'o_a');
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

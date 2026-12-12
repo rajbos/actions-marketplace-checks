@@ -109,6 +109,8 @@ opt-in with `--api-max-writes` and `--legacy-writers-stopped`, plus
 The flag is an operator assertion, not a mechanism that stops legacy writers.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
+Chunked selection uses the pre-preparation baseline, while direct selection
+uses the prepared status, matching their respective PowerShell callers.
 The combined command runs chunks sequentially. Independent chunks can run
 concurrently, but duplicate chunks and consolidation while any chunk is active
 fail immediately; callers must retry lock contention. Locks are exclusive files
