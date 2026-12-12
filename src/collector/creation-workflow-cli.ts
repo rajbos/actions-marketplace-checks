@@ -7,6 +7,7 @@ import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
 import { applyCombinedCreationState, initializeCombinedCreationState } from './creation-combined-state.js';
+import { prepareCombinedCreationWorkflow } from './creation-combined-workflow.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -49,6 +50,19 @@ export async function runCreationWorkflowCli(
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'prepare-combined') {
+    const numberOfChunks = number(values.chunks, 1);
+    if (!values.marketplace || !values.work || !values['state-blob'] || numberOfChunks === null ||
+        !values['confirm-blob-read'] || !env.BLOB_SAS_TOKEN || values.status || values.names || values.queue) {
+      throw new Error('Combined preparation requires --marketplace, --work, --chunks, --state-blob, --confirm-blob-read and BLOB_SAS_TOKEN');
+    }
+    const run = await prepareCombinedCreationWorkflow({
+      marketplacePath: values.marketplace, workDirectory: values.work, numberOfChunks,
+      storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN, fileName: values['state-blob'],
+    });
+    report(`Creation run ${run.runId} artifacts: ${run.runDirectory}; ${run.chunks} chunks`);
+    return 0;
+  }
   if (positionals[0] === 'state-init') {
     if (!values.status || !values.queue || !values['state-blob'] || !values['confirm-blob-read'] ||
         !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {

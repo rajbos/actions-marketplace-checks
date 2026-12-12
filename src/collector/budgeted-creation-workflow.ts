@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { cleanupPlanHash } from './cleanup-all.js';
 import { CreationBudget, parseCreationBudgetBinding } from './creation-budget.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
+import { readCombinedCreationSource } from './creation-combined-source.js';
 import { hashFile, readRunManifest, withCollectorRunLock } from './local-collector-run.js';
 import { runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
 import { canonicalPath, withLocalFileLocks } from './local-file-lock.js';
@@ -58,6 +59,10 @@ export async function initializeCreationBudget(options: {
       keys.add(key);
     }
     const failureBaselineHash = await hashFile(baselinePath);
+    if (await exists(join(runDirectory, 'combined-source.json'))) {
+      const source = await readCombinedCreationSource(runDirectory);
+      if (source.seedHash !== failureBaselineHash) throw new Error('Failure queue does not match the combined source');
+    }
     const binding = await CreationBudget.initialize(options.storage, options.sasUrl, options.fileName, {
       version: 1, runId: run.runId, runHash, organization: options.organization, limit: options.limit, failureBaselineHash,
     });
@@ -103,6 +108,10 @@ async function budgetForRun(options: {
       run.baselineHash !== await hashFile(join(options.runDirectory, 'baseline.json'))) {
     throw new Error('Creation budget binding does not match the run');
   }
+  if (await exists(join(options.runDirectory, 'combined-source.json'))) {
+    const source = await readCombinedCreationSource(options.runDirectory);
+    if (source.seedHash !== binding.failureBaselineHash) throw new Error('Creation failure baseline does not match the combined source');
+  }
   const allowed = new Set(run.chunks.flatMap((chunk) => chunk.names.map((name) => name.toLowerCase())));
   const budget = new CreationBudget(options.storage, options.sasUrl, binding.fileName, binding, allowed);
   return { budget, binding, run };
@@ -114,6 +123,7 @@ export async function readCreationBudgetSnapshot(options: {
   runId: string; baseline: CollectorAction[]; failures: FailedMirrorCreation[];
   entries: Awaited<ReturnType<CreationBudget['snapshot']>>;
   assigned: string[];
+  failureBaselineHash: string;
 }> {
   const { budget, binding, run } = await budgetForRun(options);
   const [baseline, failures, entries] = await Promise.all([
@@ -121,7 +131,10 @@ export async function readCreationBudgetSnapshot(options: {
     readJsonArray(join(options.runDirectory, 'failure-baseline.json'), isFailedMirrorCreation),
     budget.snapshot(),
   ]);
-  return { runId: binding.runId, baseline, failures, entries, assigned: run.chunks.flatMap((chunk) => chunk.names) };
+  return {
+    runId: binding.runId, baseline, failures, entries, assigned: run.chunks.flatMap((chunk) => chunk.names),
+    failureBaselineHash: binding.failureBaselineHash,
+  };
 }
 
 export async function exportCreationBudgetState(options: {

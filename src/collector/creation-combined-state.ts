@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readCreationBudgetSnapshot } from './budgeted-creation-workflow.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
+import { readCombinedCreationSource } from './creation-combined-source.js';
 import { mergeConcurrentStatus } from './concurrent-status-merge.js';
 import type { CollectorAction } from './contracts.js';
 import { isFailedMirrorCreation, type FailedMirrorCreation } from './marketplace-mirror-creation.js';
@@ -39,7 +40,7 @@ function validateStatus(status: readonly CollectorAction[]): void {
   }
 }
 
-function parseState(value: unknown): CombinedState {
+export function parseCombinedCreationState(value: unknown): CombinedState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid combined creation state');
   const state = value as Record<string, unknown>;
   if (state.version !== 1 || !Array.isArray(state.status) || !Array.isArray(state.failures) ||
@@ -78,7 +79,9 @@ export async function applyCombinedCreationState(options: {
   fileName: string; maxAttempts: number;
 }): Promise<{ kind: 'written' | 'unchanged' | 'conflict'; applied: number; incomplete: boolean }> {
   if (!Number.isSafeInteger(options.maxAttempts) || options.maxAttempts < 1) throw new Error('Invalid state retry limit');
+  const source = await readCombinedCreationSource(options.runDirectory);
   const snapshot = await readCreationBudgetSnapshot(options);
+  if (source.seedHash !== snapshot.failureBaselineHash) throw new Error('Creation failure baseline does not match the combined source');
   const baselineFailures = failureIndex(snapshot.failures);
   const baselineNames = new Set(snapshot.baseline.map((item) => item.name.toLowerCase()));
   const attempted = new Set(snapshot.entries.map((entry) => entry.name.toLowerCase()));
@@ -89,8 +92,10 @@ export async function applyCombinedCreationState(options: {
     const path = join(directory, 'state.json');
     for (let attempt = 0; attempt < options.maxAttempts; attempt++) {
       const version = await options.storage.download(options.sasUrl, options.fileName, path);
-      if (version.kind !== 'found') throw new Error('Combined creation state is missing');
-      const state = parseState(JSON.parse(await readFile(path, 'utf8')) as unknown);
+      if (version.kind !== 'found' || version.resource !== source.resource) {
+        throw new Error('Combined creation state is missing or does not match the source');
+      }
+      const state = parseCombinedCreationState(JSON.parse(await readFile(path, 'utf8')) as unknown);
       const applied = new Set(state.appliedEvents);
       const failures = failureIndex(state.failures);
       let updates = 0;

@@ -54,11 +54,12 @@ test('combined status and queue updates survive conflicts and replay without dup
   });
   const call = (args: string[]) => runCreationWorkflowCli(args, env, runtime, now, storage);
   const confirmations = ['--confirm-blob-read', '--confirm-blob-write'];
-  await call(['prepare-auto', '--status', status, '--marketplace', marketplace, '--work', root, '--chunks', '2']);
+  await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state-fixture.json', ...confirmations]);
+  await call(['prepare-combined', '--marketplace', marketplace, '--work', root, '--chunks', '2',
+    '--state-blob', 'state-fixture.json', '--confirm-blob-read']);
   const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
   await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
-    '--budget-blob', 'budget-fixture.json', '--queue', queue, ...confirmations]);
-  await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state-fixture.json', ...confirmations]);
+    '--budget-blob', 'budget-fixture.json', '--queue', join(run, 'queue-seed.json'), ...confirmations]);
   assert.equal(await call(['budget-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
     '--queue-directory', root, '--state-output', join(root, 'snapshot.json'), ...confirmations]), 1);
   const apply = ['state-apply', '--run', run, '--organization', 'example', '--state-blob', 'state-fixture.json', ...confirmations];
@@ -73,11 +74,14 @@ test('combined status and queue updates survive conflicts and replay without dup
   assert.equal(state.appliedEvents.length, 2);
   assert.equal(await call(apply), 1);
   assert.equal(JSON.parse(records.get('/container/status/state-fixture.json')!.data).failures[0].timesFailed, 4);
-  const missingQueue = join(root, 'missing-queue.json');
-  await writeFile(missingQueue, '[]');
-  await call(['state-init', '--status', status, '--queue', missingQueue, '--state-blob', 'conflict-fixture.json', ...confirmations]);
-  const prior = records.get('/container/status/conflict-fixture.json')!.data;
+  const resource = '/container/status/state-fixture.json';
+  const conflicting = JSON.parse(records.get(resource)!.data);
+  conflicting.failures = [];
+  conflicting.appliedEvents = [];
+  const prior = JSON.stringify(conflicting);
+  records.set(resource, { data: prior, version: 50 });
+  await assert.rejects(call(apply), /failure queue conflict/);
+  assert.equal(records.get(resource)!.data, prior);
   await assert.rejects(call(['state-apply', '--run', run, '--organization', 'example',
-    '--state-blob', 'conflict-fixture.json', ...confirmations]), /failure queue conflict/);
-  assert.equal(records.get('/container/status/conflict-fixture.json')!.data, prior);
+    '--state-blob', 'different-fixture.json', ...confirmations]), /does not match the source/);
 });

@@ -288,6 +288,8 @@ The experimental `state-init` and `state-apply` stages use a **new** combined
 blob contract containing status, failure queue, and applied-event receipts.
 Conditional writes atomically merge creation events into that one blob and
 deduplicate retries; a conflicting status or queue update aborts the write.
+`prepare-combined` captures both baselines from one read of that blob and
+binds later event application to the same resource and queue snapshot.
 These stages do not update the existing legacy blobs, and no existing
 production consumer reads the combined contract. Initial state must be supplied
 from an authoritative, coordinated snapshot; initialization does not establish
