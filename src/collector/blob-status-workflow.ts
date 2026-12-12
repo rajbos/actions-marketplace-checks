@@ -16,7 +16,7 @@ interface Manifest {
   complete?: boolean;
 }
 
-export type BlobStatusKind = 'scorecard' | 'dependabot';
+export type BlobStatusKind = 'scorecard' | 'dependabot' | 'version-refresh' | 'description-backfill' | 'ai-description';
 
 async function manifestAt(directory: string, kind: BlobStatusKind): Promise<Manifest> {
   const parsed: unknown = JSON.parse(await readFile(join(directory, 'run.json'), 'utf8'));

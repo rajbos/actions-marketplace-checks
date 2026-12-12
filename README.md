@@ -80,9 +80,9 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector and recoverable consolidation; GitHub artifacts, remote coordination and API publication not integrated. |
 | `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged mirror update with same-filesystem status/queue locks; production workflow integration and distributed coordination incomplete. |
 | `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner; shared queue locking and workflow integration incomplete. |
-| `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner; shared status coordination and workflow integration incomplete. |
-| `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner; shared status coordination and workflow integration incomplete. |
-| `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner; shared status coordination and workflow integration incomplete. |
+| `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner and experimental conditional blob stages; production integration incomplete. |
+| `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner and experimental conditional blob stages; production integration incomplete. |
+| `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner and experimental conditional blob stages; production integration incomplete. |
 | `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
 | `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner and experimental conditional blob stages; production workflow integration incomplete. |
 | `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
@@ -194,6 +194,11 @@ skipped indefinitely); GraphQL and API errors fail instead of recording zeros.
 `consolidate` stages with the same artifact and partial-failure safeguards as
 the scorecard workflow. Other unconditional writers can still overwrite results;
 no production workflow uses these stages.
+`backfill:workflow` uses the same staged conditional-blob mechanism for
+`version-refresh`, `description-backfill`, and `ai-description`; execution
+acquires a local lock on the isolated proposal file. Their existing runtime,
+authentication and model requirements still apply, and these stages are not
+wired into production workflows.
 The experimental GitHub client honors a valid `Retry-After` on rate-limit
 responses, bounded by the 20-minute and remaining-job limits; this is stricter
 than the current PowerShell backoff in those cases.
