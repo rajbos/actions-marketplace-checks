@@ -79,7 +79,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `repoInfo.yml` / `repoInfo.ps1` | Local direct collector workflow; parity and remote integration incomplete. |
 | `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector and recoverable consolidation; GitHub artifacts, remote coordination and API publication not integrated. |
 | `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local staged mirror update with same-filesystem status/queue locks; production workflow integration and distributed coordination incomplete. |
-| `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner; shared queue locking and workflow integration incomplete. |
+| `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner with same-filesystem queue locking; distributed coordination and workflow integration incomplete. |
 | `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner and experimental conditional blob stages; production integration incomplete. |
 | `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner and experimental conditional blob stages; production integration incomplete. |
 | `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner and experimental conditional blob stages; production integration incomplete. |
