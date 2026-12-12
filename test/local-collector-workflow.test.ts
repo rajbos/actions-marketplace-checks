@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { DependentLookup } from '../src/collector/dependents.js';
+import { runLocalCollectorWorkflow } from '../src/collector/local-collector-workflow.js';
+import { consolidateLocalCollectorRun } from '../src/collector/local-collector-run.js';
+import { runWorkflowCli } from '../src/collector/collector-workflow-cli.js';
+import type { CollectorPipelineDependencies } from '../src/collector/collector-pipeline.js';
+
+const now = () => new Date('2026-03-01T12:00:00Z');
+
+function dependencies(request: CollectorPipelineDependencies['client']['request']): Omit<CollectorPipelineDependencies, 'save' | 'scanMetrics'> {
+  return {
+    client: { stoppedReason: null, request },
+    dependents: new DependentLookup(async () => { throw new Error('Unexpected dependents request'); }, () => {}),
+    scanner: { unavailable: false, async scan() { throw new Error('Unexpected scan'); } },
+    now, report: () => {},
+  };
+}
+
+test('runs chunked collection and merges independent concurrent status changes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    const initial = [{ name: 'o_a', mirrorFound: true }, { name: 'o_b', mirrorFound: true }];
+    await writeFile(statusPath, JSON.stringify(initial));
+    await writeFile(marketplacePath, '[]');
+    let updated = false;
+    const deps = dependencies(async () => {
+      if (!updated) {
+        updated = true;
+        await writeFile(statusPath, JSON.stringify([{ ...initial[0], external: 'preserved' }, initial[1]]));
+      }
+      return { kind: 'error', status: 404, message: 'not found', url: 'fixture' };
+    });
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 2, mode: 'chunked', numberOfChunks: 2,
+    }, async () => deps, deps);
+    assert.equal(result.incomplete, false);
+    assert.equal(result.chunks.length, 2);
+    const status = JSON.parse(await readFile(statusPath, 'utf8'));
+    assert.deepEqual(status, [{ name: 'o_a', mirrorFound: false, external: 'preserved' }, { name: 'o_b', mirrorFound: false }]);
+    const manifest = JSON.parse(await readFile(result.chunks[0]!.manifestPath, 'utf8'));
+    assert.equal(manifest.runId, result.runId);
+    assert.equal(manifest.complete, true);
+    assert.match(manifest.statusHash, /^[a-f0-9]{64}$/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('always consolidates saved partial work when a later chunk fails', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true},{"name":"o_b","mirrorFound":true}]');
+    await writeFile(marketplacePath, '[]');
+    const good = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    const bad = dependencies(async () => { throw new Error('fixture failure'); });
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 2, mode: 'chunked', numberOfChunks: 2,
+    }, async (id) => id === 0 ? good : bad, good, {
+      maxWrites: 1,
+      client: {
+        async read() { throw new Error('Unexpected API read'); },
+        async write() { throw new Error('Unexpected API write'); },
+      },
+    });
+    assert.equal(result.incomplete, true);
+    assert.deepEqual(result.chunks.map((item) => item.complete), [true, false]);
+    const status = JSON.parse(await readFile(statusPath, 'utf8'));
+    assert.equal(status[0].mirrorFound, false);
+    assert.equal(status[1].mirrorFound, true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('fails without overwriting conflicting current data and rejects duplicate names', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true}]');
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => {
+      await writeFile(statusPath, '[{"name":"o_a","mirrorFound":"other"}]');
+      return { kind: 'error', status: 404, message: 'not found', url: 'fixture' };
+    });
+    const options = { statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors', limit: 1, mode: 'direct' as const, numberOfChunks: 1 };
+    await assert.rejects(runLocalCollectorWorkflow(options, async () => deps, deps), /consolidation encountered/);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].mirrorFound, 'other');
+    await writeFile(statusPath, '[{"name":"o_a"},{"name":"O_A"}]');
+    await assert.rejects(runLocalCollectorWorkflow(options, async () => deps, deps), /duplicate/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('recovers completed chunks while rejecting stale or modified artifacts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    const initial = '[{"name":"o_a","mirrorFound":true},{"name":"o_b","mirrorFound":true}]';
+    await writeFile(statusPath, initial);
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 2, mode: 'chunked', numberOfChunks: 2,
+    }, async () => deps, deps);
+    await writeFile(statusPath, initial);
+    await writeFile(result.chunks[0]!.statusPath, '[{"name":"o_a","mirrorFound":"tampered"}]');
+    const recovery = await consolidateLocalCollectorRun(result.runDirectory, statusPath, () => {});
+    assert.deepEqual(recovery, { consolidated: 1, incomplete: true });
+    assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), [
+      { name: 'o_a', mirrorFound: true }, { name: 'o_b', mirrorFound: false },
+    ]);
+    await writeFile(join(result.runDirectory, 'baseline.json'), '[]');
+    await assert.rejects(consolidateLocalCollectorRun(result.runDirectory, statusPath, () => {}), /inputs do not match/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('executes the direct CLI with fixture services and supports standalone consolidation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    const initial = '[{"name":"o_a","mirrorFound":true}]';
+    await writeFile(statusPath, initial);
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    let closed = false;
+    const code = await runWorkflowCli([
+      'collect', '--status', statusPath, '--marketplace', marketplacePath, '--work', directory,
+      '--organization', 'mirrors', '--limit', '1', '--mode', 'direct', '--chunks', '1',
+    ], {}, async () => ({ dependencies: deps, close: async () => { closed = true; } }));
+    assert.equal(code, 0);
+    assert.equal(closed, true);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].mirrorFound, false);
+    const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('collector-run-'))!);
+    await writeFile(statusPath, initial);
+    assert.equal(await runWorkflowCli(['consolidate', '--status', statusPath, '--run', run], {}), 0);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].mirrorFound, false);
+    await writeFile(`${statusPath}.collector.lock`, 'another process');
+    await assert.rejects(runWorkflowCli(['consolidate', '--status', statusPath, '--run', run], {}), /EEXIST/);
+    assert.equal(await readFile(`${statusPath}.collector.lock`, 'utf8'), 'another process');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('rejects altered failure artifacts and a manifest from another run', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    const initial = '[{"name":"o_a","mirrorFound":true}]';
+    await writeFile(statusPath, initial);
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 1, mode: 'direct', numberOfChunks: 1,
+    }, async () => deps, deps);
+    await writeFile(statusPath, initial);
+    await writeFile(result.chunks[0]!.failuresPath, '[{"ownerRepo":"x","dockerSource":"x","error":"x","timestamp":"x"}]');
+    assert.deepEqual(await consolidateLocalCollectorRun(result.runDirectory, statusPath, () => {}), { consolidated: 0, incomplete: true });
+    assert.equal(await readFile(statusPath, 'utf8'), initial);
+    const manifest = JSON.parse(await readFile(result.chunks[0]!.manifestPath, 'utf8'));
+    manifest.runId = 'different-run';
+    await writeFile(result.chunks[0]!.manifestPath, JSON.stringify(manifest));
+    assert.deepEqual(await consolidateLocalCollectorRun(result.runDirectory, statusPath, () => {}), { consolidated: 0, incomplete: true });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('uploads only collected changes, not concurrent changes merged into local status', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    const baseline = {
+      name: 'o_a', owner: 'o', mirrorFound: true, upstreamFound: false, repoSize: 1,
+      mirrorLastUpdated: '2025-01-01T00:00:00Z', description: 'baseline',
+    };
+    await writeFile(statusPath, JSON.stringify([baseline]));
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => {
+      await writeFile(statusPath, JSON.stringify([{ ...baseline, description: 'concurrent-status' }]));
+      return { kind: 'success', etag: null, data: { updated_at: '2026-03-01T12:00:00Z', size: 1 } };
+    });
+    let written = false;
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 1, mode: 'direct', numberOfChunks: 1,
+    }, async () => deps, deps, {
+      maxWrites: 1,
+      client: {
+        async read() {
+          return { kind: 'found', etag: '"2"', payload: {
+            owner: 'o', name: 'o_a', repoSize: 1, mirrorLastUpdated: baseline.mirrorLastUpdated, description: 'concurrent-api',
+          } };
+        },
+        async write(payload, precondition) {
+          written = true;
+          assert.equal(payload.description, 'concurrent-api');
+          assert.equal(payload.mirrorLastUpdated, '2026-03-01T12:00:00Z');
+          assert.deepEqual(precondition, { ifMatch: '"2"' });
+          return 'written';
+        },
+      },
+    });
+    assert.equal(result.incomplete, false);
+    assert.equal(result.api?.written, 1);
+    assert.equal(written, true);
+    assert.equal(JSON.parse(await readFile(statusPath, 'utf8'))[0].description, 'concurrent-status');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('writes an empty failure artifact when no actions are selected', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-workflow-'));
+  try {
+    const statusPath = join(directory, 'status-fixture.json');
+    const marketplacePath = join(directory, 'marketplace-fixture.json');
+    await writeFile(statusPath, '[]');
+    await writeFile(marketplacePath, '[]');
+    const deps = dependencies(async () => { throw new Error('Unexpected request'); });
+    const result = await runLocalCollectorWorkflow({
+      statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+      limit: 1, mode: 'direct', numberOfChunks: 1,
+    }, async () => deps, deps);
+    assert.equal(result.incomplete, false);
+    assert.deepEqual(JSON.parse(await readFile(join(result.runDirectory, 'failures.json'), 'utf8')), []);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

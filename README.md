@@ -69,6 +69,49 @@ end-to-end parity or validate live GitHub, storage, API uploads, or scanners.
 Do not switch production callers until the connected paths and data contracts
 have been ported and verified together.
 
+### PowerShell caller inventory
+
+All workflow callers below still execute PowerShell; **local** means an
+experimental TypeScript path exists, not that it is enabled or fully equivalent.
+
+| Workflow / shared consumer | TypeScript status |
+|---|---|
+| `repoInfo.yml` / `repoInfo.ps1` | Local direct collector workflow; parity and remote integration incomplete. |
+| `analyze.yml` / `repoInfo-chunk.ps1` | Local chunked collector and recoverable consolidation; GitHub artifacts, remote coordination and API publication not integrated. |
+| `update-mirrors.yml` / `update-mirrors*.ps1`, `functions.ps1` | Local sync, creation and chunk runners; shared queue locking and workflow integration incomplete. |
+| `retry-mirrors.yml` / `update-mirrors-retry.ps1`, `functions.ps1` | Local retry runner; shared queue locking and workflow integration incomplete. |
+| `releaseInfo-refresh.yml` / `releaseInfo-refresh.ps1` | Local refresh runner; shared status coordination and workflow integration incomplete. |
+| `description-backfill.yml` / `description-backfill.ps1` | Local backfill runner; shared status coordination and workflow integration incomplete. |
+| `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner; shared status coordination and workflow integration incomplete. |
+| `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
+| `dependabot-updates.yml` / `dependabot-updates.ps1` | No TypeScript workflow replacement. |
+| `ossf-scan.yml` / `ossf-scan.ps1` | No TypeScript workflow replacement. |
+| `environment-state.yml` / `environment-state.ps1` | No TypeScript workflow replacement. |
+| `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
+| `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
+| `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
+| `scan-organizations.yml` | No TypeScript workflow replacement; uses shared authentication and storage plus an external action. |
+| `validate-blob-token.yml`, `validate-node-versions.yml`, `validate-status-schema.yml` / `validate-status-schema.ps1` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
+| `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
+| Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Individual TypeScript components exist; remaining PowerShell callers and cross-process behavior are not migrated. |
+| `functions-chunk.ps1`, `cleanup-stale-container-scans.ps1` | No direct workflow invocation found; local creation and scan-cleanup components exist, but these shared-script paths are not replaced. |
+
+`validate-npm-install.yml` and `typescript-collector-tests.yml` do not invoke a
+PowerShell entrypoint. This inventory does not imply live integration parity.
+
+The local collector workflow CLI supports direct and chunked runs and a separate
+recovery consolidation command. It snapshots inputs and checks per-chunk hashes
+and run identifiers before merging; incomplete chunks remain visible. An
+injected conditional API client receives only this run's collected changes,
+and is skipped if artifacts are incomplete; the CLI does not enable API uploads.
+Selection is currently limited to the baseline: new marketplace entries and
+changes to unselected entries are not consolidated. Chunks execute sequentially
+in one process, not as independent jobs. Locks are exclusive files on the same
+filesystem, not distributed locks: other writers
+must use the same lock, and a lock left by a terminated process requires manual
+inspection. The collection command can make real GitHub calls and run scanners;
+use only fixture inputs and mocked dependencies until cutover is approved.
+
 The experimental mirror update logic clears a cached SHA when a mirror is
 reported missing and retains the actual creation or retry error; the current
 PowerShell path can retain the stale SHA and overwrite those error details.
@@ -126,14 +169,14 @@ merge. A projected status baseline uploads only changes since that snapshot;
 it does not backfill older differences with the API.
 The experimental collector's optional `--baseline` path captures the status
 before marketplace merging and collection. Use it only with output from the
-same completed run. The experimental conditional batch helper compares that
-baseline with collected status and uploads only changes, but does not verify
-run provenance or acquire locks; no workflow invokes it.
+same completed run. The local workflow verifies its own run artifacts before
+passing their projected changes to an injected conditional batch client.
+The standalone batch helper does not verify run provenance or acquire locks.
 Conflicting changes, removed fields, null replacements of known values, and
 unrecognized array changes are refused. Tag and release list replacements are
 allowed only for unique entries containing exactly their known fields; concurrent
-list changes still conflict. Immutable history remains append-only. No workflow
-uses this path. Legacy-key writers must be stopped before conditional uploads:
+list changes still conflict. Immutable history remains append-only. No production
+workflow uses this path. Legacy-key writers must be stopped before conditional uploads:
 absence across legacy and canonical keys cannot be checked atomically.
 The experimental client requires an uncached response and a matching
 create/replace acknowledgement; a malformed success response is an error,

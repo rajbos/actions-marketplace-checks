@@ -1,0 +1,148 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { copyFile, mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { consolidateStatus } from './consolidate-status.js';
+import type { TrivyFailure } from './collect-container-scan.js';
+import { readCollectorStatus, readJsonArray } from './status-reader.js';
+import { writeJsonArray } from './status-file.js';
+import { upsertCollectedStatus, type ConditionalBatchResult } from './conditional-api-batch.js';
+import type { ConditionalActionClient } from './conditional-api-upsert.js';
+
+export function isTrivyFailure(value: unknown): value is TrivyFailure {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const failure = value as Record<string, unknown>;
+  return typeof failure.ownerRepo === 'string' && typeof failure.dockerSource === 'string' &&
+    typeof failure.error === 'string' && typeof failure.timestamp === 'string';
+}
+
+export async function hashFile(path: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export async function withStatusLock<T>(statusPath: string, operation: (resolvedStatusPath: string) => Promise<T>): Promise<T> {
+  const resolvedStatusPath = await realpath(statusPath);
+  const lockPath = `${resolvedStatusPath}.collector.lock`;
+  const lock = await open(lockPath, 'wx', 0o600);
+  try {
+    await lock.writeFile(randomUUID(), 'utf8');
+    return await operation(resolvedStatusPath);
+  } finally {
+    try { await lock.close(); }
+    finally { await rm(lockPath); }
+  }
+}
+
+interface RunManifest {
+  version: 1;
+  runId: string;
+  baselineHash: string;
+  marketplaceHash: string;
+  chunks: Array<{ id: number; names: string[] }>;
+}
+
+function isRunManifest(value: unknown): value is RunManifest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const run = value as Record<string, unknown>;
+  if (run.version !== 1 || typeof run.runId !== 'string' || !/^[a-f0-9-]{36}$/i.test(run.runId) ||
+      typeof run.baselineHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.baselineHash) ||
+      typeof run.marketplaceHash !== 'string' || !/^[a-f0-9]{64}$/.test(run.marketplaceHash) ||
+      !Array.isArray(run.chunks)) return false;
+  const names = new Set<string>();
+  return run.chunks.every((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const chunk = item as Record<string, unknown>;
+    if (chunk.id !== index || !Array.isArray(chunk.names) || !chunk.names.length) return false;
+    return chunk.names.every((name: unknown) => {
+      if (typeof name !== 'string' || !name.trim() || names.has(name.toLowerCase())) return false;
+      names.add(name.toLowerCase());
+      return true;
+    });
+  });
+}
+
+export async function consolidateLocalCollectorRun(
+  runDirectory: string, statusPath: string, report: (message: string) => void,
+  api?: { client: ConditionalActionClient; maxWrites: number },
+): Promise<{ consolidated: number; incomplete: boolean; api?: ConditionalBatchResult }> {
+  if (api && (!Number.isSafeInteger(api.maxWrites) || api.maxWrites < 0)) {
+    throw new RangeError('Invalid conditional upload limit');
+  }
+  const resolvedRun = await realpath(runDirectory);
+  const lockPath = join(resolvedRun, '.consolidate.lock');
+  const lock = await open(lockPath, 'wx', 0o600);
+  try {
+    await lock.writeFile(randomUUID(), 'utf8');
+    return await consolidateUnlocked(resolvedRun, statusPath, report, api);
+  } finally {
+    try { await lock.close(); }
+    finally { await rm(lockPath); }
+  }
+}
+
+async function consolidateUnlocked(
+  runDirectory: string, statusPath: string, report: (message: string) => void,
+  api?: { client: ConditionalActionClient; maxWrites: number },
+): Promise<{ consolidated: number; incomplete: boolean; api?: ConditionalBatchResult }> {
+  const manifest: unknown = JSON.parse(await readFile(join(runDirectory, 'run.json'), 'utf8'));
+  if (!isRunManifest(manifest)) throw new Error('Invalid collector run manifest');
+  const verifyDirectory = await mkdtemp(join(runDirectory, 'verify-'));
+  try {
+    const baselinePath = join(verifyDirectory, 'baseline.json');
+    await copyFile(join(runDirectory, 'baseline.json'), baselinePath);
+    if (await hashFile(baselinePath) !== manifest.baselineHash ||
+        await hashFile(join(runDirectory, 'marketplace.json')) !== manifest.marketplaceHash) {
+      throw new Error('Collector run inputs do not match the manifest');
+    }
+    const partials: string[] = [];
+    const failures: TrivyFailure[] = [];
+    let incomplete = false;
+    await writeJsonArray(join(runDirectory, 'failures.json'), failures, isTrivyFailure);
+    for (const chunk of manifest.chunks) {
+      try {
+        const data: unknown = JSON.parse(await readFile(join(runDirectory, `chunk-${chunk.id}-manifest.json`), 'utf8'));
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid manifest');
+        const artifact = data as Record<string, unknown>;
+        if (artifact.version !== 1 || artifact.runId !== manifest.runId || artifact.id !== chunk.id ||
+            artifact.baselineHash !== manifest.baselineHash || artifact.marketplaceHash !== manifest.marketplaceHash ||
+            typeof artifact.statusHash !== 'string' || !/^[a-f0-9]{64}$/.test(artifact.statusHash) ||
+            typeof artifact.failuresHash !== 'string' || !/^[a-f0-9]{64}$/.test(artifact.failuresHash) ||
+            typeof artifact.complete !== 'boolean') throw new Error('Invalid provenance');
+        const partialPath = join(verifyDirectory, `chunk-${chunk.id}.json`);
+        const failuresPath = join(verifyDirectory, `chunk-${chunk.id}-failures.json`);
+        await copyFile(join(runDirectory, `chunk-${chunk.id}-partial.json`), partialPath);
+        await copyFile(join(runDirectory, `chunk-${chunk.id}-failures.json`), failuresPath);
+        if (await hashFile(partialPath) !== artifact.statusHash) throw new Error('Partial status hash mismatch');
+        if (await hashFile(failuresPath) !== artifact.failuresHash) throw new Error('Failure artifact hash mismatch');
+        const partial = await readCollectorStatus(partialPath);
+        const chunkFailures = await readJsonArray(failuresPath, isTrivyFailure);
+        const expected = new Set(chunk.names.map((name) => name.toLowerCase()));
+        if (partial.length !== expected.size || partial.some((item) => !expected.delete(item.name.toLowerCase())) || expected.size) {
+          throw new Error('Partial status names do not match the assignment');
+        }
+        failures.push(...chunkFailures);
+        partials.push(partialPath);
+        if (!artifact.complete) incomplete = true;
+      } catch (error) {
+        incomplete = true;
+        report(`Collector chunk ${chunk.id} cannot be consolidated: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
+      await writeJsonArray(join(runDirectory, 'failures.json'), failures, isTrivyFailure);
+    }
+    if (partials.length) {
+      await withStatusLock(statusPath, (resolved) => consolidateStatus(baselinePath, resolved, partials, resolved));
+    }
+    if (api && !incomplete && partials.length) {
+      const proposalPath = join(verifyDirectory, 'proposal.json');
+      await consolidateStatus(baselinePath, baselinePath, partials, proposalPath);
+      const [before, proposed] = await Promise.all([readCollectorStatus(baselinePath), readCollectorStatus(proposalPath)]);
+      const result = await upsertCollectedStatus(before, proposed, api.client, api.maxWrites);
+      return { consolidated: partials.length, incomplete: result.conflicts > 0 || result.limited, api: result };
+    }
+    return { consolidated: partials.length, incomplete };
+  } finally {
+    await rm(verifyDirectory, { recursive: true, force: true });
+  }
+}

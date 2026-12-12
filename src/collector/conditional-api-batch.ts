@@ -37,6 +37,10 @@ export async function upsertCollectedStatus(
   const summary: ConditionalBatchResult = { results: [], unchanged: 0, written: 0, conflicts: 0, limited: false };
   for (const action of statusAfter) {
     const before = baseline.get(action.name.toLowerCase());
+    if (before && isDeepStrictEqual(before, action)) {
+      summary.unchanged++;
+      continue;
+    }
     const update = before
       ? projectStatusApiUpdate(before, action)
       : { baseline: null, proposed: projectApiAction(action) };
