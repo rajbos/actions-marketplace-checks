@@ -1,4 +1,4 @@
-import { open, readFile, stat } from 'node:fs/promises';
+import { appendFile, open, readFile, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { scanJsonArray } from './status-reader.js';
@@ -22,9 +22,11 @@ async function firstJsonCharacter(path: string): Promise<string> {
   } finally { await file.close(); }
 }
 
-export async function validateStatusFile(path: string): Promise<{
+export interface StatusValidationResult {
   totalObjects: number; totalWarnings: number; totalErrors: number; warnings: string[]; errors: string[];
-}> {
+}
+
+export async function validateStatusFile(path: string): Promise<StatusValidationResult> {
   if (!path.trim()) throw new Error('Status path is required');
   if ((await stat(path)).size <= 5) throw new Error('Status file is too small');
   const result = { totalObjects: 0, totalWarnings: 0, totalErrors: 0, warnings: [] as string[], errors: [] as string[] };
@@ -43,13 +45,57 @@ export async function validateStatusFile(path: string): Promise<{
   return result;
 }
 
-export async function runStatusSchemaCli(args: string[]): Promise<number> {
+const display = (value: number) => value.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+
+export function renderStatusSchemaSummary(result: StatusValidationResult): string {
+  const sampleSize = Math.min(100, result.totalObjects);
+  const lines = [
+    '# Status.json Schema Validation', '',
+    `Validating [${display(result.totalObjects)}] objects in status.json...`, '',
+    '## Validation Summary', '', '| Metric | Count |', '|--------|-------|',
+    `| Total Objects | ${display(result.totalObjects)} |`,
+    `| Validation Errors | ${display(result.totalErrors)} |`,
+    `| Validation Warnings | ${display(result.totalWarnings)} |`, '',
+  ];
+  if (result.warnings.length) {
+    lines.push(`## Warnings (Sample from first ${sampleSize} objects)`, '',
+      `_Note: Only showing warnings from first ${sampleSize} objects to avoid overwhelming output._`, '');
+    const groups = new Map<string, { description: string; examples: string[] }>();
+    for (const warning of result.warnings) {
+      const key = warning.replace(/Object \d+( \([^)]+\))?:\s*/gi, '')
+        .replace(/\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2}/g, '<date>')
+        .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g, '<date>')
+        .replace(/found: \d+(\.\d+)? \(type: \w+\)/gi, 'found: <value> (type: <type>)')
+        .replace(/\(type: \w+\)/gi, '(type: <type>)');
+      const group = groups.get(key.toLowerCase()) ?? { description: key, examples: [] };
+      group.examples.push(warning);
+      groups.set(key.toLowerCase(), group);
+    }
+    const sorted = [...groups.values()].sort((a, b) => b.examples.length - a.examples.length || a.description.localeCompare(b.description));
+    for (const { description, examples } of sorted.slice(0, 10)) {
+      lines.push(`### [${examples.length} x] ${description}`, '', ...examples.slice(0, 3).map((example) => `- ${example}`));
+      if (examples.length > 3) lines.push(`- ... and ${display(examples.length - 3)} more`);
+      lines.push('');
+    }
+    if (sorted.length > 10) lines.push(`_... and ${display(sorted.length - 10)} more warning types_`, '');
+  }
+  if (result.errors.length) lines.push('## ⚠️ Critical Errors', '', ...result.errors.map((error) => `- ${error}`), '');
+  if (result.totalErrors) {
+    lines.push('❌ Schema validation FAILED!', '', `Found ${result.totalErrors} critical errors that indicate schema changes.`);
+  } else {
+    lines.push('✅ Schema validation completed successfully!', '', `All ${result.totalObjects} objects validated.`);
+    if (result.totalWarnings) lines.push('', `⚠️ Note: ${result.totalWarnings} warnings were found but do not indicate schema violations.`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export async function runStatusSchemaCli(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const { values } = parseArgs({ args, strict: true, options: { status: { type: 'string' } } });
   if (!values.status) throw new Error('Validation requires --status');
   const result = await validateStatusFile(values.status);
-  console.log(`Validated ${result.totalObjects} objects: ${result.totalErrors} errors, ${result.totalWarnings} warnings`);
-  for (const warning of result.warnings) console.log(`Warning: ${warning}`);
-  for (const error of result.errors) console.error(`Error: ${error}`);
+  const summary = renderStatusSchemaSummary(result);
+  process.stdout.write(summary);
+  if (env.GITHUB_STEP_SUMMARY?.trim()) await appendFile(env.GITHUB_STEP_SUMMARY, summary);
   return result.totalErrors ? 1 : 0;
 }
 

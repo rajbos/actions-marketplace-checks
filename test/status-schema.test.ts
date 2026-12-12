@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { runStatusSchemaCli, validateStatusFile } from '../src/collector/status-schema-cli.js';
+import { renderStatusSchemaSummary, runStatusSchemaCli, validateStatusFile } from '../src/collector/status-schema-cli.js';
 import { validateStatusAction } from '../src/collector/status-schema.js';
 
 test('schema decisions match PowerShell on representative status fixtures', () => {
@@ -59,7 +59,37 @@ test('validates every record but samples warnings from only the first 100', asyn
   assert.equal(result.warnings.length, 100);
   assert.equal(result.totalErrors, 1);
   await writeFile(path, '[{"name":"invalid","dependents":5}]');
-  assert.equal(await runStatusSchemaCli(['--status', path]), 1);
+  const summaryPath = join(directory, 'summary.md');
+  assert.equal(await runStatusSchemaCli(['--status', path], { GITHUB_STEP_SUMMARY: summaryPath }), 1);
+  assert.match(await readFile(summaryPath, 'utf8'), /Critical Errors/);
+});
+
+test('renders grouped warning and error summary like PowerShell', () => {
+  const fixtures = [
+    { name: 'one' }, { name: 'two' }, { name: 'three' }, { name: 'four', dependents: 2 },
+  ];
+  const script = `
+$items = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) '.github\\workflows\\validate-status-schema.ps1'), [ref]$null, [ref]$null)
+foreach ($name in @('Test-ActionSchema', 'Test-StatusJsonSchema')) {
+  $definition = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $name }, $true)
+  Invoke-Expression $definition[0].Extent.Text
+}
+$script:lines = [System.Collections.Generic.List[string]]::new()
+function Write-Message { param([string]$message, [bool]$logToSummary) $script:lines.Add($message) }
+function DisplayIntWithDots { param([int]$number) return $number.ToString() }
+$null = Test-StatusJsonSchema -statusData $items
+ConvertTo-Json -InputObject @($script:lines) -Compress
+`;
+  const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    input: JSON.stringify(fixtures), encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const findings = fixtures.map((fixture, index) => validateStatusAction(fixture, index)).flat();
+  const warnings = findings.filter((finding) => finding.severity === 'warning').map((finding) => finding.message);
+  const errors = findings.filter((finding) => finding.severity === 'error').map((finding) => finding.message);
+  const summary = renderStatusSchemaSummary({ totalObjects: fixtures.length, totalWarnings: warnings.length, totalErrors: errors.length, warnings, errors });
+  assert.ok(summary.startsWith(`${(JSON.parse(result.stdout) as string[]).join('\n')}\n`));
 });
 
 test('supports singleton JSON and rejects empty or malformed inputs', async (t) => {

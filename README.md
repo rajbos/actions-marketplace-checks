@@ -92,7 +92,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
 | `scan-organizations.yml` | No TypeScript workflow replacement; uses shared authentication and storage plus an external action. |
 | `validate-blob-token.yml`, `validate-node-versions.yml` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
-| `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; reporting and timestamp coercion parity and production workflow integration incomplete. |
+| `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; timestamp coercion parity and production workflow integration incomplete. |
 | `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
 | Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Individual TypeScript components exist; remaining PowerShell callers and cross-process behavior are not migrated. |
 | `functions-chunk.ps1`, `cleanup-stale-container-scans.ps1` | No direct workflow invocation found; local creation and scan-cleanup components exist, but these shared-script paths are not replaced. |
@@ -196,9 +196,9 @@ skipped indefinitely); GraphQL and API errors fail instead of recording zeros.
 the scorecard workflow. Other unconditional writers can still overwrite results;
 no production workflow uses these stages.
 The experimental `status:validate` command validates a local JSON fixture and
-streams array records. It samples warnings from the first 100 records, but its
-console report is not the PowerShell workflow's grouped Markdown summary.
-PowerShell's automatic timestamp coercion can also produce different warnings;
+streams array records. It samples warnings from the first 100 records and
+renders a grouped Markdown summary. PowerShell's automatic timestamp coercion
+can produce different warnings and grouping details;
 do not use it as the production schema gate before parity is verified.
 `backfill:workflow` uses the same staged conditional-blob mechanism for
 `version-refresh`, `description-backfill`, and `ai-description`; execution
