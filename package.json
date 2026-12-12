@@ -11,6 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "collector:workflow": "node dist/src/collector/collector-workflow-cli.js",
     "creation:workflow": "node dist/src/collector/creation-workflow-cli.js",
+    "dependabot:run": "node dist/src/collector/dependabot-cli.js",
     "mirror:workflow": "node dist/src/collector/mirror-workflow-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
     "test": "pnpm build && node --test dist/test/*.test.js"
