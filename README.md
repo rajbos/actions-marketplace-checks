@@ -91,7 +91,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
-| `validate-blob-token.yml` | No TypeScript workflow replacement; validation still uses shared PowerShell. |
+| `validate-blob-token.yml` | Local opt-in blob-access validator; production workflow integration incomplete. |
 | `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch; workflow integration incomplete. |
 | `validate-status-schema.yml` / `validate-status-schema.ps1` | Experimental local streaming validator; timestamp coercion parity and production workflow integration incomplete. |
 | `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
@@ -100,6 +100,13 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 
 `validate-npm-install.yml` and `typescript-collector-tests.yml` do not invoke a
 PowerShell entrypoint. This inventory does not imply live integration parity.
+
+The experimental `pnpm blob:validate --confirm-read` checks the three existing
+blob paths using `BLOB_SAS_TOKEN`, streams downloads to temporary files, and
+requires JSON arrays. It fails on missing blobs instead of treating a missing
+status or retry queue as a successful empty download. It keeps the legacy
+1 MiB minimum for status; only fixture transports are exercised by tests.
+The command reads real storage when explicitly invoked and is not run by tests.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
