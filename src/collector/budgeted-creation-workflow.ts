@@ -1,9 +1,11 @@
-import { open, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { open, readFile, stat, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { cleanupPlanHash } from './cleanup-all.js';
 import { CreationBudget, parseCreationBudgetBinding } from './creation-budget.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { hashFile, readRunManifest, withCollectorRunLock } from './local-collector-run.js';
 import { runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
+import { canonicalPath } from './local-file-lock.js';
 import { writeJsonValue } from './status-file.js';
 
 type Dependencies = Parameters<typeof runLocalCreationWorkflowChunk>[3];
@@ -50,6 +52,24 @@ export async function runBudgetedCreationChunk(options: {
   runDirectory: string; id: number; queuePath: string; organization: string;
   storage: ConditionalBlobStorage; sasUrl: string;
 }, dependencies: Dependencies): Promise<{ complete: boolean }> {
+  const { budget, binding } = await budgetForRun(options);
+  return runLocalCreationWorkflowChunk(options.runDirectory, options.id, options.queuePath, {
+    ...dependencies,
+    create: async (upstream) => {
+      if (await hashFile(join(options.runDirectory, 'run.json')) !== binding.runHash) throw new Error('Creation run changed during execution');
+      const name = `${upstream.owner}_${upstream.repo}`;
+      const token = await budget.reserve(name);
+      const result = await dependencies.create(upstream);
+      if (result.kind === 'success') await budget.complete(name, token);
+      else await budget.recordFailure(name, token);
+      return result;
+    },
+  }, { attemptOnce: true });
+}
+
+async function budgetForRun(options: {
+  runDirectory: string; organization: string; storage: ConditionalBlobStorage; sasUrl: string;
+}): Promise<{ budget: CreationBudget; binding: ReturnType<typeof parseCreationBudgetBinding>; run: Awaited<ReturnType<typeof readRunManifest>> }> {
   const run = await readRunManifest(options.runDirectory);
   if (run.kind !== 'mirror-creation') throw new Error('Invalid mirror creation run');
   const binding = parseCreationBudgetBinding(JSON.parse(await readFile(join(options.runDirectory, 'budget.json'), 'utf8')) as unknown);
@@ -59,15 +79,21 @@ export async function runBudgetedCreationChunk(options: {
   }
   const allowed = new Set(run.chunks.flatMap((chunk) => chunk.names.map((name) => name.toLowerCase())));
   const budget = new CreationBudget(options.storage, options.sasUrl, binding.fileName, binding, allowed);
-  return runLocalCreationWorkflowChunk(options.runDirectory, options.id, options.queuePath, {
-    ...dependencies,
-    create: async (upstream) => {
-      if (await hashFile(join(options.runDirectory, 'run.json')) !== binding.runHash) throw new Error('Creation run changed during execution');
-      const name = `${upstream.owner}_${upstream.repo}`;
-      const token = await budget.reserve(name);
-      const result = await dependencies.create(upstream);
-      if (result.kind === 'success') await budget.complete(name, token);
-      return result;
-    },
-  }, { attemptOnce: true });
+  return { budget, binding, run };
+}
+
+export async function exportCreationBudgetFailures(options: {
+  runDirectory: string; organization: string; outputPath: string; storage: ConditionalBlobStorage; sasUrl: string;
+}): Promise<{ count: number; sha256: string }> {
+  const run = await canonicalPath(options.runDirectory);
+  const output = await canonicalPath(options.outputPath);
+  const rel = relative(run, output);
+  if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))) {
+    throw new Error('Failure export must be outside the creation run directory');
+  }
+  const { budget, binding } = await budgetForRun(options);
+  const failures = await budget.failures();
+  const bytes = Buffer.from(`${JSON.stringify({ version: 1, runId: binding.runId, failures }, null, 2)}\n`);
+  await writeFile(output, bytes, { flag: 'wx', mode: 0o600 });
+  return { count: failures.length, sha256: cleanupPlanHash(bytes) };
 }

@@ -5,7 +5,7 @@ import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
-import { initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
+import { exportCreationBudgetFailures, initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -40,10 +40,23 @@ export async function runCreationWorkflowCli(
       queue: { type: 'string' }, organization: { type: 'string' }, injection: { type: 'string' }, limit: { type: 'string' },
       'budget-blob': { type: 'string' }, 'confirm-blob-read': { type: 'boolean', default: false },
       'confirm-blob-write': { type: 'boolean', default: false },
+      'failures-output': { type: 'string' },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'budget-failures') {
+    if (!values.run || !values.organization || !values['failures-output'] ||
+        !values['confirm-blob-read'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Failure export requires --run, --organization, --failures-output, --confirm-blob-read and BLOB_SAS_TOKEN');
+    }
+    const result = await exportCreationBudgetFailures({
+      runDirectory: values.run, organization: values.organization, outputPath: values['failures-output'],
+      storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
+    });
+    report(`Exported ${result.count} observed creation failures; SHA-256 ${result.sha256}`);
+    return 0;
+  }
   if (positionals[0] === 'budget-init') {
     const limit = number(values.limit, 0);
     if (!values.run || !values.organization || !values['budget-blob'] || limit === null ||

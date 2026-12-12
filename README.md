@@ -269,9 +269,12 @@ creations and unresolved attempts consume slots; an error or interrupted
 process leaves its reservation pending for operator investigation rather than
 assuming no mirror was created. Budgeted chunks cannot be rerun automatically
 and cannot use the unbudgeted chunk entrypoint. This conservative budget can
-underutilize the legacy success limit. Chunk failure queues still need
-separate coordination and atomic consolidation, and local run locks do not
-coordinate different hosts. No production workflow uses these stages.
+underutilize the legacy success limit. Returned creation failures are recorded
+idempotently in the same conditional ledger, and `budget-failures` exports a
+point-in-time event snapshot with stable IDs. It is not a legacy failure queue
+and may omit in-flight attempts; queue consolidation and atomic status/queue
+publication remain unresolved. Local run locks do not coordinate different
+hosts. No production workflow uses these stages.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation. Missing requested mirrors and failed artifact writes leave the

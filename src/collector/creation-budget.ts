@@ -15,7 +15,7 @@ export interface CreationBudgetBinding {
   fileName: string;
 }
 
-interface Entry { name: string; token: string; state: 'pending' | 'created' }
+interface Entry { name: string; token: string; state: 'pending' | 'created'; failed: boolean }
 interface Ledger extends CreationBudgetBinding { entries: Entry[] }
 
 function isBinding(value: unknown): value is CreationBudgetBinding {
@@ -51,11 +51,12 @@ function parseLedger(value: unknown, binding: CreationBudgetBinding, allowed: Re
     const item = entry as Record<string, unknown>;
     if (typeof item.name !== 'string' || !allowed.has(item.name.toLowerCase()) ||
         typeof item.token !== 'string' || !/^[a-f0-9-]{36}$/i.test(item.token) ||
-        (item.state !== 'pending' && item.state !== 'created') || seen.has(item.name.toLowerCase())) {
+        (item.state !== 'pending' && item.state !== 'created') || typeof item.failed !== 'boolean' ||
+        (item.state === 'created' && item.failed) || seen.has(item.name.toLowerCase())) {
       throw new Error('Invalid creation budget entry');
     }
     seen.add(item.name.toLowerCase());
-    return { name: item.name, token: item.token, state: item.state };
+    return { name: item.name, token: item.token, state: item.state, failed: item.failed };
   });
   if (entries.length > binding.limit) throw new Error('Creation budget exceeds its limit');
   return { ...binding, entries };
@@ -113,7 +114,7 @@ export class CreationBudget {
         throw new Error('Creation target already has a budget reservation; recovery required');
       }
       if (ledger.entries.length >= ledger.limit) throw new Error('Global creation budget exhausted');
-      ledger.entries.push({ name, token, state: 'pending' });
+      ledger.entries.push({ name, token, state: 'pending', failed: false });
       return { result: token, write: true };
     });
   }
@@ -123,8 +124,30 @@ export class CreationBudget {
       const entry = ledger.entries.find((item) => item.name.toLowerCase() === name.toLowerCase());
       if (!entry || entry.token !== token) throw new Error('Creation budget reservation does not match');
       if (entry.state === 'created') return { result: undefined, write: false };
+      if (entry.failed) throw new Error('Failed creation reservation requires recovery');
       entry.state = 'created';
       return { result: undefined, write: true };
     });
+  }
+
+  async recordFailure(name: string, token: string): Promise<void> {
+    await this.update((ledger) => {
+      const entry = ledger.entries.find((item) => item.name.toLowerCase() === name.toLowerCase());
+      if (!entry || entry.token !== token || entry.state !== 'pending') throw new Error('Creation budget reservation does not match');
+      if (entry.failed) return { result: undefined, write: false };
+      entry.failed = true;
+      return { result: undefined, write: true };
+    });
+  }
+
+  async failures(): Promise<Array<{ id: string; owner: string; name: string }>> {
+    return this.update((ledger) => ({
+      result: ledger.entries.filter((entry) => entry.failed).map((entry) => {
+        const separator = entry.name.indexOf('_');
+        if (separator <= 0 || separator === entry.name.length - 1) throw new Error('Invalid failed creation target');
+        return { id: entry.token, owner: entry.name.slice(0, separator), name: entry.name.slice(separator + 1) };
+      }),
+      write: false,
+    }));
   }
 }

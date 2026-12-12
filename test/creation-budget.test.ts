@@ -74,6 +74,15 @@ test('budgeted staged chunks reserve before creation and fail closed on ambiguou
     env, runtime, now, blob.storage), 1);
   assert.equal(creates, 1);
   assert.equal(JSON.parse(blob.contents()!).entries[0].state, 'pending');
+  assert.equal(JSON.parse(blob.contents()!).entries[0].failed, true);
+  const output = join(root, 'failures.json');
+  assert.equal(await runCreationWorkflowCli(['budget-failures', '--run', run, '--organization', 'example',
+    '--failures-output', output, '--confirm-blob-read'], env, runtime, now, blob.storage), 0);
+  const failureExport = JSON.parse(await readFile(output, 'utf8'));
+  assert.deepEqual(failureExport.failures.map((entry: { owner: string; name: string }) => [entry.owner, entry.name]), [['o', 'a']]);
+  assert.equal(failureExport.failures[0].id, JSON.parse(blob.contents()!).entries[0].token);
+  await assert.rejects(runCreationWorkflowCli(['budget-failures', '--run', run, '--organization', 'example',
+    '--failures-output', output, '--confirm-blob-read'], env, runtime, now, blob.storage), /EEXIST/);
   await assert.rejects(runCreationWorkflowCli(['budget-chunk', ...common, '--chunk', '0', '--queue', join(root, 'queue-0.json')],
     env, runtime, now, blob.storage), /EEXIST/);
   await assert.rejects(runCreationWorkflowCli(['chunk', '--run', run, '--organization', 'example', '--injection', 'fixture',
