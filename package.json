@@ -14,6 +14,7 @@
     "creation:workflow": "node dist/src/collector/creation-workflow-cli.js",
     "dependabot:run": "node dist/src/collector/dependabot-cli.js",
     "dependabot:workflow": "node dist/src/collector/dependabot-workflow-cli.js",
+    "environment:report": "node dist/src/collector/environment-report-cli.js",
     "mirror:workflow": "node dist/src/collector/mirror-workflow-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
     "ossf:workflow": "node dist/src/collector/scorecard-workflow-cli.js",
