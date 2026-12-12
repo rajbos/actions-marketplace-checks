@@ -1,0 +1,27 @@
+name: TypeScript migration fixture
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: node dist/src/workflow/launcher.js smoke workflow-fixture-output
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: typescript-migration-fixture
+          path: workflow-fixture-output/
+          if-no-files-found: warn
