@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { selectMarketplaceChunk } from './marketplace-chunk.js';
 import { splitRepositoryUrl, valueFor } from './marketplace-status.js';
@@ -70,9 +70,17 @@ export async function prepareLocalCreationWorkflow(options: {
 
 export async function runLocalCreationWorkflowChunk(
   runDirectory: string, id: number, failuresQueuePath: string, dependencies: Dependencies,
+  options: { attemptOnce?: boolean } = {},
 ): Promise<{ complete: boolean }> {
   if (!Number.isSafeInteger(id) || id < 0 || !failuresQueuePath.trim()) throw new Error('Invalid creation chunk configuration');
   return withCollectorChunkLock(runDirectory, id, async (runDirectory) => {
+    try {
+      await stat(join(runDirectory, 'budget.json'));
+      if (!options.attemptOnce) throw new Error('This run requires budgeted creation chunks');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (options.attemptOnce) throw new Error('Creation budget binding is missing');
+    }
     const run = await readRunManifest(runDirectory);
     if (run.version !== 2 || run.kind !== 'mirror-creation' || !run.preparedHash) throw new Error('Invalid creation run');
     const chunk = run.chunks[id];
@@ -91,7 +99,15 @@ export async function runLocalCreationWorkflowChunk(
       version: 2, runId: run.runId, id, baselineHash: run.baselineHash,
       marketplaceHash: run.marketplaceHash, preparedHash: run.preparedHash,
     };
-    await writeJsonValue(manifestPath, { ...provenance, complete: false });
+    if (options.attemptOnce) {
+      const marker = await open(manifestPath, 'wx', 0o600);
+      try {
+        await marker.writeFile(JSON.stringify({ ...provenance, complete: false }));
+        await marker.sync();
+      } finally { await marker.close(); }
+    } else {
+      await writeJsonValue(manifestPath, { ...provenance, complete: false });
+    }
     let complete = false;
     try {
       await Promise.all([partialPath, failuresPath, summaryPath].map((path) => rm(path, { force: true })));

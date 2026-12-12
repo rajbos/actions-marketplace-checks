@@ -3,6 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
+import { createBlobTransport } from './blob-transport.js';
+import { ConditionalBlobStorage } from './conditional-blob-storage.js';
+import { initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -28,16 +31,46 @@ function number(value: string | undefined, minimum: number): number | null {
 
 export async function runCreationWorkflowCli(
   args: string[], env: NodeJS.ProcessEnv, runtimeFactory: RuntimeFactory = createRuntime, now = () => new Date(),
+  storageFactory: () => ConditionalBlobStorage = () => new ConditionalBlobStorage(createBlobTransport()),
 ): Promise<number> {
   const { values, positionals } = parseArgs({
     args, strict: true, allowPositionals: true, options: {
       status: { type: 'string' }, marketplace: { type: 'string' }, names: { type: 'string' },
       work: { type: 'string' }, chunks: { type: 'string' }, run: { type: 'string' }, chunk: { type: 'string' },
       queue: { type: 'string' }, organization: { type: 'string' }, injection: { type: 'string' }, limit: { type: 'string' },
+      'budget-blob': { type: 'string' }, 'confirm-blob-read': { type: 'boolean', default: false },
+      'confirm-blob-write': { type: 'boolean', default: false },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'budget-init') {
+    const limit = number(values.limit, 0);
+    if (!values.run || !values.organization || !values['budget-blob'] || limit === null ||
+        !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Budget initialization requires --run, --organization, --limit, --budget-blob, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    await initializeCreationBudget({
+      runDirectory: values.run, organization: values.organization, limit,
+      fileName: values['budget-blob'], storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
+    });
+    report('Creation budget initialized');
+    return 0;
+  }
+  if (positionals[0] === 'budget-chunk') {
+    const id = number(values.chunk, 0);
+    if (!values.run || !values.queue || !values.organization || !values.injection || id === null ||
+        !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Budgeted chunk requires --run, --chunk, --queue, --organization, --injection, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+    const result = await runBudgetedCreationChunk({
+      runDirectory: values.run, id, queuePath: values.queue, organization: values.organization,
+      storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
+    }, dependencies);
+    report(`Budgeted creation chunk ${id}${result.complete ? ' complete' : ' incomplete'}`);
+    return result.complete ? 0 : 1;
+  }
   if (positionals[0] === 'run') {
     const limit = number(values.limit, 0);
     if (!values.status || !values.marketplace || !values.queue || !values.organization || !values.injection || limit === null) {

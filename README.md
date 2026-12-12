@@ -262,6 +262,16 @@ and `consolidate` stages for an explicitly supplied names file, with
 same-filesystem failure-queue locking and verified partial/summary artifacts.
 It does not replace automatic work selection or provide distributed queue
 locking. Running a chunk with real credentials creates mirrors.
+The experimental `budget-init` and `budget-chunk` creation stages bind a run
+to a conditional blob ledger and reserve a global slot before each attempt.
+They require explicit blob-read and blob-write confirmations. Both successful
+creations and unresolved attempts consume slots; an error or interrupted
+process leaves its reservation pending for operator investigation rather than
+assuming no mirror was created. Budgeted chunks cannot be rerun automatically
+and cannot use the unbudgeted chunk entrypoint. This conservative budget can
+underutilize the legacy success limit. Chunk failure queues still need
+separate coordination and atomic consolidation, and local run locks do not
+coordinate different hosts. No production workflow uses these stages.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation. Missing requested mirrors and failed artifact writes leave the
