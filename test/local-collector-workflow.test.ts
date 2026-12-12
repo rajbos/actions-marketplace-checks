@@ -36,9 +36,16 @@ test('imports independent worker artifacts and consolidates them through the CLI
     limit: 2, mode: 'chunked', numberOfChunks: 2,
   }, deps, deps);
   assert.equal(run.chunks, 2);
+  const runManifestPath = join(run.runDirectory, 'run.json');
+  const runManifest = JSON.parse(await readFile(runManifestPath, 'utf8'));
+  runManifest.unrelated = 'not-for-export';
+  await writeFile(runManifestPath, JSON.stringify(runManifest));
+  await writeFile(join(run.runDirectory, 'unrelated.txt'), 'not-for-export');
   const workers = [join(directory, 'worker-0'), join(directory, 'worker-1')];
   for (const [id, worker] of workers.entries()) {
-    await cp(run.runDirectory, worker, { recursive: true });
+    assert.equal(await runWorkflowCli(['export', '--run', run.runDirectory, '--artifact', worker], {}), 0);
+    assert.deepEqual((await readdir(worker)).sort(), ['baseline.json', 'marketplace.json', 'prepared.json', 'run.json']);
+    assert.equal(JSON.parse(await readFile(join(worker, 'run.json'), 'utf8')).unrelated, undefined);
     assert.equal((await runLocalCollectorChunk(worker, id, async () => deps, () => {})).complete, true);
     assert.equal(await runWorkflowCli(['import', '--run', run.runDirectory, '--chunk', String(id), '--artifact', worker], {}), 0);
   }
@@ -47,6 +54,37 @@ test('imports independent worker artifacts and consolidates them through the CLI
   assert.deepEqual(JSON.parse(await readFile(statusPath, 'utf8')), [
     { name: 'o_a', mirrorFound: false }, { name: 'o_b', mirrorFound: false },
   ]);
+});
+
+test('worker input export rejects existing, nested and changed destinations without overwriting', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-export-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const run = await prepareLocalCollectorWorkflow({
+    statusPath, marketplacePath, workDirectory: directory, mirrorOrganization: 'mirrors',
+    limit: 1, mode: 'chunked', numberOfChunks: 1,
+  }, deps, deps);
+  const destination = join(directory, 'worker');
+  const args = ['export', '--run', run.runDirectory, '--artifact', destination];
+  assert.equal(await runWorkflowCli(args, {}), 0);
+  await assert.rejects(runWorkflowCli(args, {}), /EEXIST/);
+  await assert.rejects(runWorkflowCli(['export', '--run', run.runDirectory, '--artifact', join(run.runDirectory, 'nested')], {}), /outside/);
+  const manifestPath = join(run.runDirectory, 'run.json');
+  const originalManifest = await readFile(manifestPath, 'utf8');
+  const unsafeManifest = JSON.parse(originalManifest);
+  unsafeManifest.blobVersion = { kind: 'not-found', resource: 'https://user:fixture@example.invalid/blob' };
+  await writeFile(manifestPath, JSON.stringify(unsafeManifest));
+  await assert.rejects(runWorkflowCli(['export', '--run', run.runDirectory, '--artifact', join(directory, 'unsafe')], {}), /credential-free/);
+  await writeFile(manifestPath, originalManifest);
+  await writeFile(join(run.runDirectory, 'prepared.json'), '[]');
+  const changedDestination = join(directory, 'changed-worker');
+  await assert.rejects(runWorkflowCli(['export', '--run', run.runDirectory, '--artifact', changedDestination], {}), /do not match/);
+  assert.equal((await readdir(directory)).includes('changed-worker'), false);
+  assert.ok(await readFile(join(destination, 'run.json'), 'utf8'));
 });
 
 test('rejects tampered and misassigned worker artifacts before importing', async (t) => {

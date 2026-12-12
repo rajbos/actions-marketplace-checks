@@ -111,14 +111,16 @@ opt-in with `--api-max-writes` and `--legacy-writers-stopped`, plus
 The flag is an operator assertion, not a mechanism that stops legacy writers.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
-For independent workers, copy the prepared run directory to each worker and
-return each chunk's `partial`, `failures`, and `manifest` files. The `import
+For independent workers, `export --run <run-directory> --artifact
+<new-directory>` copies only verified prepared inputs and a credential-free
+run manifest; send that directory to each worker and return each chunk's
+`partial`, `failures`, and `manifest` files. The `import
 --run <run-directory> --chunk <id> --artifact <directory>` command validates
 the assignment and hashes before adding those files; existing artifacts are
 never replaced. This enables offline artifact handoff, not GitHub Actions
 artifact transfer or distributed locking. Hashes detect corruption and mixing
-of runs, not malicious fabrication by a worker. Interrupted imports can leave
-unmanifested files that require inspection before retrying.
+of runs, not malicious fabrication by a worker. Interrupted exports or imports
+can leave incomplete files that require inspection before retrying.
 Chunked selection uses the pre-preparation baseline, while direct selection
 uses the prepared status, matching their respective PowerShell callers.
 The combined command runs chunks sequentially. Independent chunks can run

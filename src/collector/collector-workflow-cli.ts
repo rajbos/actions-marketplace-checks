@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
+import { exportCollectorInputs } from './collector-artifact-export.js';
 import { importCollectorChunk } from './collector-artifact-import.js';
 import { DependentLookup } from './dependents.js';
 import { createDependentTransport } from './dependent-transport.js';
@@ -42,7 +43,7 @@ export async function runWorkflowCli(
     },
   });
   const report = (message: string) => console.log(message);
-  if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, import, consolidate or consolidate-blob');
+  if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, export, import, consolidate or consolidate-blob');
   let api: { client: ReturnType<typeof createConditionalApiClient>; maxWrites: number } | undefined;
   if (values['api-max-writes'] !== undefined || values['legacy-writers-stopped']) {
     const maxWrites = values['api-max-writes'];
@@ -60,6 +61,12 @@ export async function runWorkflowCli(
     const result = await consolidateLocalCollectorRun(values.run, values.status, report, api);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
+  }
+  if (positionals[0] === 'export') {
+    if (!values.run || !values.artifact) throw new Error('Export requires --run and --artifact');
+    await exportCollectorInputs(values.run, values.artifact);
+    report(`Exported collector inputs to ${values.artifact}`);
+    return 0;
   }
   if (positionals[0] === 'import') {
     if (!values.run || !values.artifact || values.chunk === undefined || !/^\d+$/.test(values.chunk) ||
