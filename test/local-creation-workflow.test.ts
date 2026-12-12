@@ -35,6 +35,25 @@ test('direct creation selects missing mirrors and counts successful creations, n
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('automatic staged preparation deduplicates upstreams and rejects ambiguous or invalid inputs', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'creation-auto-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const status = join(directory, 'status-fixture.json'), marketplace = join(directory, 'marketplace-fixture.json');
+  await writeFile(status, '[{"name":"o_existing"}]');
+  await writeFile(marketplace, JSON.stringify([
+    { repoUrl: 'o/z' }, { repoUrl: 'o/a' }, { repoUrl: 'o/a/nested' }, { repoUrl: 'o/existing' },
+  ]));
+  const args = ['prepare-auto', '--status', status, '--marketplace', marketplace, '--work', directory, '--chunks', '2'];
+  assert.equal(await runCreationWorkflowCli(args, {}), 0);
+  const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('creation-run-'))!);
+  const manifest = JSON.parse(await readFile(join(run, 'run.json'), 'utf8'));
+  assert.deepEqual(manifest.chunks.map((chunk: { names: string[] }) => chunk.names), [['o_a'], ['o_z']]);
+  await writeFile(marketplace, '[{"repoUrl":"a_b/c"},{"repoUrl":"a/b_c"}]');
+  await assert.rejects(runCreationWorkflowCli(args, {}), /Ambiguous mirror name/);
+  await writeFile(marketplace, '[{"repoUrl":"https://example.test/a/b"}]');
+  await assert.rejects(runCreationWorkflowCli(args, {}), /invalid repository URL/);
+});
+
 test('prepares, executes and consolidates creation chunks with a shared failure queue', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'creation-workflow-'));
   try {

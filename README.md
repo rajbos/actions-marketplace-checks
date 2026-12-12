@@ -260,8 +260,10 @@ or stale summaries; its external failure-queue lock assertion does not acquire a
 The experimental `creation:workflow` command adds separate `prepare`, `chunk`
 and `consolidate` stages for an explicitly supplied names file, with
 same-filesystem failure-queue locking and verified partial/summary artifacts.
-It does not replace automatic work selection or provide distributed queue
-locking. Running a chunk with real credentials creates mirrors.
+`prepare-auto` selects missing mirrors from the captured marketplace and status
+snapshots; it fails on invalid URLs or ambiguous mirror names. These stages do
+not provide distributed queue locking. Running a chunk with real credentials
+creates mirrors.
 The experimental `budget-init` and `budget-chunk` creation stages bind a run
 to a conditional blob ledger and reserve a global slot before each attempt.
 The cap applies to workers sharing that one run and ledger, not separate runs.

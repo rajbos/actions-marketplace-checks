@@ -135,6 +135,18 @@ export async function runCreationWorkflowCli(
     report(`Creation run ${run.runId} artifacts: ${run.runDirectory}; ${run.chunks} chunks`);
     return 0;
   }
+  if (positionals[0] === 'prepare-auto') {
+    const numberOfChunks = number(values.chunks, 1);
+    if (!values.status || !values.marketplace || !values.work || numberOfChunks === null || values.names) {
+      throw new Error('Automatic preparation requires --status, --marketplace, --work and --chunks, without --names');
+    }
+    const run = await prepareLocalCreationWorkflow({
+      statusPath: values.status, marketplacePath: values.marketplace, autoSelect: true,
+      workDirectory: values.work, numberOfChunks,
+    });
+    report(`Creation run ${run.runId} artifacts: ${run.runDirectory}; ${run.chunks} chunks`);
+    return 0;
+  }
   if (positionals[0] === 'consolidate') {
     if (!values.run || !values.status) throw new Error('Consolidate requires --run and --status');
     if ((await readRunManifest(values.run)).kind !== 'mirror-creation') throw new Error('Invalid mirror creation run');

@@ -110,10 +110,9 @@ test('successful budgeted chunks persist both the reservation and status artifac
   const root = await mkdtemp(join(tmpdir(), 'creation-budget-success-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const status = join(root, 'status-fixture.json'), marketplace = join(root, 'marketplace-fixture.json');
-  const names = join(root, 'names-fixture.json'), baselineQueue = join(root, 'queue-baseline.json');
+  const baselineQueue = join(root, 'queue-baseline.json');
   await writeFile(status, '[]');
-  await writeFile(marketplace, '[{"repoUrl":"o/a"}]');
-  await writeFile(names, '["o_a"]');
+  await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/a/nested"}]');
   await writeFile(baselineQueue, '[]');
   const now = () => new Date('2026-03-01T12:00:00Z');
   const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
@@ -121,8 +120,8 @@ test('successful budgeted chunks persist both the reservation and status artifac
     async create() { return { kind: 'success' as const }; },
   });
   const blob = memoryBlob(), env = { BLOB_SAS_TOKEN: sas };
-  await runCreationWorkflowCli(['prepare', '--status', status, '--marketplace', marketplace,
-    '--names', names, '--work', root, '--chunks', '1'], env, runtime, now, blob.storage);
+  await runCreationWorkflowCli(['prepare-auto', '--status', status, '--marketplace', marketplace,
+    '--work', root, '--chunks', '1'], env, runtime, now, blob.storage);
   const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
   await runCreationWorkflowCli(['budget-init', '--run', run, '--organization', 'example', '--limit', '1',
     '--budget-blob', 'budget-fixture.json', '--queue', baselineQueue, '--confirm-blob-read', '--confirm-blob-write'], env, runtime, now, blob.storage);

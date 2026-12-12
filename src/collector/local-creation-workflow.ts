@@ -2,19 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { copyFile, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { selectMarketplaceChunk } from './marketplace-chunk.js';
-import { splitRepositoryUrl, valueFor } from './marketplace-status.js';
+import { splitRepositoryUrl, valueFor, type MarketplaceAction } from './marketplace-status.js';
 import { validRepositoryPart } from './mirror-git-workspace.js';
 import { canonicalPath } from './local-file-lock.js';
 import { runCoordinatedMarketplaceCreationChunk } from './local-coordinated-mirrors.js';
 import { hashFile, isTrivyFailure, readRunManifest, withCollectorChunkLock, withStatusLock } from './local-collector-run.js';
+import { selectMarketplaceCreationCandidates } from './marketplace-mirror-creation.js';
 import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './status-reader.js';
 import { writeJsonArray, writeJsonValue } from './status-file.js';
 
 type Dependencies = Parameters<typeof runCoordinatedMarketplaceCreationChunk>[1];
 
 export async function prepareLocalCreationWorkflow(options: {
-  statusPath: string; marketplacePath: string; namesPath: string; workDirectory: string; numberOfChunks: number;
-}): Promise<{ runId: string; runDirectory: string; chunks: number }> {
+  statusPath: string; marketplacePath: string; workDirectory: string; numberOfChunks: number;
+} & ({ namesPath: string; autoSelect?: false } | { autoSelect: true; namesPath?: never })):
+Promise<{ runId: string; runDirectory: string; chunks: number }> {
   if (!Number.isSafeInteger(options.numberOfChunks) || options.numberOfChunks < 1) throw new Error('Invalid creation chunk count');
   const runDirectory = await mkdtemp(join(options.workDirectory, 'creation-run-'));
   const baselinePath = join(runDirectory, 'baseline.json');
@@ -22,21 +24,29 @@ export async function prepareLocalCreationWorkflow(options: {
   const marketplacePath = join(runDirectory, 'marketplace.json');
   await withStatusLock(options.statusPath, (resolved) => copyFile(resolved, baselinePath));
   await copyFile(baselinePath, preparedPath);
-  const [status, actions, requested] = await Promise.all([
-    readCollectorStatus(baselinePath), readMarketplaceActions(options.marketplacePath),
-    readJsonArray(options.namesPath, (item): item is string => typeof item === 'string'),
-  ]);
+  const [status, actions] = await Promise.all([readCollectorStatus(baselinePath), readMarketplaceActions(options.marketplacePath)]);
   const known = new Set<string>();
   for (const action of status) {
     const key = action.name.toLowerCase();
     if (!key.trim() || known.has(key)) throw new Error('Baseline contains invalid or duplicate action names');
     known.add(key);
   }
-  const selection = selectMarketplaceChunk(actions, requested);
-  if (selection.notFound.length || selection.withoutRepository.length) throw new Error('Creation assignment contains unavailable marketplace actions');
+  let selected: MarketplaceAction[];
+  if (options.autoSelect) {
+    const result = selectMarketplaceCreationCandidates(actions, status, () => {});
+    if (result.invalid) throw new Error(`Creation selection contains ${result.invalid} invalid repository URL(s)`);
+    selected = result.candidates.map((candidate) => ({
+      repoUrl: `${candidate.owner}/${candidate.repo}`, forkedRepoName: candidate.name,
+    }));
+  } else {
+    const requested = await readJsonArray(options.namesPath, (item): item is string => typeof item === 'string');
+    const selection = selectMarketplaceChunk(actions, requested);
+    if (selection.notFound.length || selection.withoutRepository.length) throw new Error('Creation assignment contains unavailable marketplace actions');
+    selected = selection.selected;
+  }
   const seen = new Set<string>();
   const names: string[] = [];
-  const normalized = selection.selected.map((action) => {
+  const normalized = selected.map((action) => {
     const url = valueFor(action, 'repoUrl');
     const coordinates = typeof url === 'string' ? splitRepositoryUrl(url) : null;
     if (!coordinates || !validRepositoryPart(coordinates.owner) || !validRepositoryPart(coordinates.repo)) {
