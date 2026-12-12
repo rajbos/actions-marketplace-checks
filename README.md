@@ -155,7 +155,11 @@ entry. The local creation runner requires externally held status and failure loc
 its coordinated wrapper acquires same-filesystem locks, but its two state files
 are not updated transactionally. These components
 are not wired into the production mirror-creation workflow.
-The experimental creation chunk runner writes only newly created records to
+The `creation:workflow run` command selects missing mirrors from the marketplace
+snapshot and processes them sequentially until the success budget is reached,
+using local status and failure-queue locks. It can create real mirrors. It does
+not coordinate with other machines or production writers, and its status and
+queue checkpoints are not atomic together. The experimental creation chunk runner writes only newly created records to
 its partial status file and marks its summary incomplete before processing and
 until all artifacts are written successfully. Consumers must reject incomplete
 or stale summaries; its external failure-queue lock assertion does not acquire a lock.

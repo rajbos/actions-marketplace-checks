@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
+import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
 
 type Dependencies = Parameters<typeof runLocalCreationWorkflowChunk>[3];
@@ -32,11 +33,23 @@ export async function runCreationWorkflowCli(
     args, strict: true, allowPositionals: true, options: {
       status: { type: 'string' }, marketplace: { type: 'string' }, names: { type: 'string' },
       work: { type: 'string' }, chunks: { type: 'string' }, run: { type: 'string' }, chunk: { type: 'string' },
-      queue: { type: 'string' }, organization: { type: 'string' }, injection: { type: 'string' },
+      queue: { type: 'string' }, organization: { type: 'string' }, injection: { type: 'string' }, limit: { type: 'string' },
     },
   });
-  if (positionals.length !== 1) throw new Error('Expected prepare, chunk or consolidate');
+  if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'run') {
+    const limit = number(values.limit, 0);
+    if (!values.status || !values.marketplace || !values.queue || !values.organization || !values.injection || limit === null) {
+      throw new Error('Run requires --status, --marketplace, --queue, --organization, --injection and --limit');
+    }
+    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+    const result = await runCoordinatedMarketplaceMirrorCreation({
+      statusPath: values.status, actionsPath: values.marketplace, failuresPath: values.queue, limit,
+    }, dependencies);
+    report(`Creation attempted ${result.attempted}, created ${result.created}, failed ${result.failed}`);
+    return result.failed || result.invalid || result.stopped ? 1 : 0;
+  }
   if (positionals[0] === 'prepare') {
     const numberOfChunks = number(values.chunks, 1);
     if (!values.status || !values.marketplace || !values.names || !values.work || numberOfChunks === null) {
