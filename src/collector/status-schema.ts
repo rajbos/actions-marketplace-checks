@@ -36,6 +36,22 @@ function contains(values: readonly string[], value: unknown): boolean {
   return typeof value === 'string' && values.some((item) => item.toLowerCase() === value.toLowerCase());
 }
 
+function validDateString(value: string): boolean {
+  const time = /^\s*(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d{1,7})?)?\s*(AM|PM)?\s*$/i.exec(value);
+  if (time) {
+    const hour = Number(time[1]), minute = Number(time[2]), second = Number(time[3] ?? 0);
+    return minute < 60 && second < 60 && (time[4] ? hour >= 1 && hour <= 12 : hour < 24);
+  }
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ].*)?$/.exec(value);
+  if (iso) {
+    const year = Number(iso[1]), month = Number(iso[2]), day = Number(iso[3]);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (!year || month < 1 || month > 12 || day < 1 || day > days[month - 1]!) return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
 function powershellJsonDate(value: unknown): string | null {
   // ConvertFrom-Json materializes ISO timestamps as DateTime before the legacy format check.
   if (typeof value !== 'string') return null;
@@ -121,7 +137,7 @@ export function validateStatusAction(value: unknown, index: number): SchemaFindi
     const date = get(field);
     if (!present(date)) { if (required) warn(missing); }
     else if (typeof date !== 'string') warn(`${field} should be a date/string, found: ${typeName(date)}`);
-    else if (!Number.isFinite(Date.parse(date))) warn(`${field} has unexpected format: ${date}`);
+    else if (!validDateString(date)) warn(`${field} has unexpected format: ${date}`);
   };
   const policy = get('immutableReleasePolicy');
   if (present(policy)) {
@@ -150,7 +166,7 @@ export function validateStatusAction(value: unknown, index: number): SchemaFindi
       if (!contains(['present', 'deleted'], status)) error(`${label}.status should be one of 'present', 'deleted', found: ${text(status)}`);
       const observed = property(observation, 'observedAt');
       if (!present(observed)) warn(`${label} missing 'observedAt' field`);
-      else if (typeof observed === 'string' && !Number.isFinite(Date.parse(observed))) warn(`${label}.observedAt has unexpected format: ${observed}`);
+      else if (typeof observed === 'string' && !validDateString(observed)) warn(`${label}.observedAt has unexpected format: ${observed}`);
       const target = property(observation, 'releaseTargetCommitish');
       if (present(target) && typeof target !== 'string') warn(`${label}.releaseTargetCommitish should be a string or null, found: ${typeName(target)}`);
       const mismatch = property(observation, 'tagReleaseMismatch');

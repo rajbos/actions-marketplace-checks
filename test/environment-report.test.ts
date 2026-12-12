@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { reportRateLimit, runEnvironmentReportCli } from '../src/collector/environment-report-cli.js';
+import { renderEnvironmentReport } from '../src/collector/environment-report.js';
 
 test('environment report matches legacy summary for fixture metrics', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'environment-report-'));
@@ -14,7 +15,7 @@ test('environment report matches legacy summary for fixture metrics', async (t) 
   const summaryPath = join(directory, 'summary.md');
   const legacySummary = join(directory, 'legacy.md');
   const status = [
-    { name: 'o_a', mirrorFound: true, lastSynced: '2999-01-01T00:00:00Z', actionType: { actionType: 'Docker', actionDockerType: 'Dockerfile', dockerfileHasCustomCode: true }, fundingInfo: { hasFunding: true, platformCount: 2, platforms: ['github'] }, tagInfo: [{ sha: null }], releaseInfo: [{ target_commitish: 'main' }], repoInfo: {} },
+    { name: 'o_a', mirrorFound: true, lastSynced: '2999-01-01T00:00:00.1234567+02:00', actionType: { actionType: 'Docker', actionDockerType: 'Dockerfile', dockerfileHasCustomCode: true }, fundingInfo: { hasFunding: true, platformCount: 2, platforms: ['github'] }, tagInfo: [{ sha: null }], releaseInfo: [{ target_commitish: 'main' }], repoInfo: {} },
     { name: 'o_b', mirrorFound: true, lastSynced: '2000-01-01T00:00:00Z', actionType: { actionType: 'Docker', actionDockerType: 'Image', dockerImageReference: 'a/b' } },
     { name: 'o_c', actionType: { actionType: 'Docker' } },
     { name: 'o_d', actionType: 'Node', mirrorFound: 'true', tagInfo: 'v1', releaseInfo: { target_commitish: null } },
@@ -38,8 +39,26 @@ $data = [Console]::In.ReadToEnd() | ConvertFrom-Json
   assert.equal(legacy.status, 0, legacy.stderr);
   assert.equal(await runEnvironmentReportCli(['--status', statusPath, '--marketplace', marketplacePath],
     { ...env, GITHUB_STEP_SUMMARY: summaryPath }), 0);
-  const normalize = (text: string) => text.replace(/\r\n/g, '\n').replace(/_Report generated: .*? UTC_/, '_Report generated_');
+  const normalize = (text: string) => text.replace(/\r\n/g, '\n').replace(/_Report generated: .*? UTC_/, '_Report generated_')
+    .replace('Never Synced (all tracked actions)', 'Never Synced').replace('% of tracked |', '% |')
+    .replace('mirrored repos synced in the last 7 days', 'repos synced in the last 7 days');
   assert.equal(normalize(await readFile(summaryPath, 'utf8')), normalize(await readFile(legacySummary, 'utf8')));
+});
+
+test('freshness only counts mirrors and the generated time is UTC', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'environment-mirrors-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const status = join(directory, 'status.json'), marketplace = join(directory, 'marketplace.json');
+  await writeFile(status, JSON.stringify([
+    { name: 'o_mirror', mirrorFound: true, lastSynced: '2000-01-01T00:00:00Z' },
+    { name: 'o_unmirrored', mirrorFound: false, lastSynced: '2999-01-01T00:00:00Z' },
+  ]));
+  await writeFile(marketplace, JSON.stringify([{ name: 'o/mirror' }, { name: 'o/unmirrored' }]));
+  const report = await renderEnvironmentReport(status, marketplace, new Date('2026-03-01T12:34:56Z'), {});
+  assert.match(report, /_Report generated: 2026-03-01 12:34:56 UTC_/);
+  assert.match(report, /Synced in Last 7 Days \| 0 \| 0%/);
+  assert.match(report, /\*\*1\*\* repos with mirrors have not been synced/);
+  assert.match(report, /Freshness\*\* \(Synced in Last 7 Days\) \| 0%/);
 });
 
 test('environment report rejects empty fixture datasets', async (t) => {
@@ -47,6 +66,7 @@ test('environment report rejects empty fixture datasets', async (t) => {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'fixture.json');
   await writeFile(path, '[]');
+  await assert.rejects(runEnvironmentReportCli(['--status', path, '--marketplace', path], { GITHUB_STEP_SUMMARY: path }), /must not overwrite/);
   await assert.rejects(runEnvironmentReportCli(['--status', path, '--marketplace', path], {}), /nonempty/);
 });
 

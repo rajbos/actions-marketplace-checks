@@ -9,6 +9,25 @@ const get = (value: unknown, key: string): unknown => {
   return record ? valueFor(record, key) : undefined;
 };
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
+function reportDate(value: unknown): number {
+  if (typeof value !== 'string') return NaN;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ].*)?$/.exec(value);
+  if (iso) {
+    const year = Number(iso[1]), month = Number(iso[2]), day = Number(iso[3]);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (!year || month < 1 || month > 12 || day < 1 || day > days[month - 1]!) return NaN;
+  }
+  return Date.parse(value);
+}
+function reportDateLabel(value: string, timestamp: number): string {
+  const date = new Date(timestamp);
+  const utc = /Z$/i.test(value);
+  const year = utc ? date.getUTCFullYear() : date.getFullYear();
+  const month = (utc ? date.getUTCMonth() : date.getMonth()) + 1;
+  const day = utc ? date.getUTCDate() : date.getDate();
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
 const present = (value: unknown): boolean => {
   if (Array.isArray(value)) return value.length > 1 || value.length === 1 && present(value[0]);
   return value !== undefined && value !== null && value !== false && value !== '' && value !== 0;
@@ -30,7 +49,6 @@ const vulnerabilityCounts = (): VulnerabilityCounts =>
 export interface ReportData {
   total: number;
   verified: number;
-  githubVerified: number;
   types: { node: number; docker: number; composite: number; unknown: number };
   docker: { local: number; remote: number; custom: number; baseOnly: number; references: number };
   definitions: { yml: number; yaml: number; upperDocker: number; lowerDocker: number };
@@ -51,8 +69,14 @@ export interface ReportData {
 
 export interface DependentEntry { name: string; dependents: string; count: number; updated: string }
 
+const groupedKeys = new WeakMap<Map<string, number>, Map<string, string>>();
 function increment(map: Map<string, number>, key: string): void {
-  map.set(key, (map.get(key) ?? 0) + 1);
+  let keys = groupedKeys.get(map);
+  if (!keys) { keys = new Map(); groupedKeys.set(map, keys); }
+  const folded = key.toLowerCase();
+  const existing = keys.get(folded) ?? key;
+  keys.set(folded, existing);
+  map.set(existing, (map.get(existing) ?? 0) + 1);
 }
 function compareDependent(a: DependentEntry, b: DependentEntry): number {
   return b.count - a.count;
@@ -64,18 +88,18 @@ function addTop(list: DependentEntry[], value: DependentEntry): void {
 }
 function monthsAgo(now: Date, count: number): number {
   const date = new Date(now);
-  const day = date.getUTCDate();
-  date.setUTCDate(1);
-  date.setUTCMonth(date.getUTCMonth() - count);
-  const maxDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
-  date.setUTCDate(Math.min(day, maxDay));
+  const day = date.getDate();
+  date.setDate(1);
+  date.setMonth(date.getMonth() - count);
+  const maxDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  date.setDate(Math.min(day, maxDay));
   return date.getTime();
 }
 
 export function newReportData(now: Date): ReportData {
   if (!Number.isFinite(now.getTime())) throw new Error('Invalid report time');
   return {
-    total: 0, verified: 0, githubVerified: 0, types: { node: 0, docker: 0, composite: 0, unknown: 0 },
+    total: 0, verified: 0, types: { node: 0, docker: 0, composite: 0, unknown: 0 },
     docker: { local: 0, remote: 0, custom: 0, baseOnly: 0, references: 0 },
     definitions: { yml: 0, yaml: 0, upperDocker: 0, lowerDocker: 0 },
     baseImages: new Map(), remoteImages: new Map(), nodeVersions: new Map(),
@@ -99,7 +123,7 @@ function collectVulnerability(
   if (!object(status)) throw new Error('Invalid vulnerability status');
   counts.analyzed++;
   const high = number(get(status, 'high')), critical = number(get(status, 'critical'));
-  if (high > 0) { counts.high++; counts.maxHigh = high; }
+  if (high > 0) { counts.high++; counts.maxHigh = Math.max(counts.maxHigh, high); }
   if (critical > 0) { counts.critical++; counts.maxCritical = Math.max(counts.maxCritical, critical); }
   if (high > 0 || critical > 0) counts.vulnerable++;
   if (high + critical > 10) {
@@ -170,11 +194,10 @@ export function collectReportAction(
   }
   if (present(get(action, 'verified'))) {
     data.verified++;
-    if (owner === 'github' || owner === 'actions') data.githubVerified++;
   }
   const repo = get(action, 'repoInfo');
   const rawUpdated = get(repo, 'updated_at');
-  const updated = typeof rawUpdated === 'string' ? Date.parse(rawUpdated) : NaN;
+  const updated = reportDate(rawUpdated);
   if (present(rawUpdated) && !Number.isFinite(updated)) throw new Error('Invalid repository update date');
   if (Number.isFinite(updated)) {
     data.repos.count++;
@@ -185,7 +208,9 @@ export function collectReportAction(
     if (present(get(repo, 'archived'))) data.repos.archived++;
   }
   const funding = get(action, 'fundingInfo');
-  if (get(funding, 'hasFunding') === true) {
+  const hasFunding = get(funding, 'hasFunding');
+  if (hasFunding === true || hasFunding === 1 ||
+      typeof hasFunding === 'string' && hasFunding.toLowerCase() === 'true') {
     data.funding.count++;
     data.funding.totalPlatforms += number(get(funding, 'platformCount'));
     const platforms = get(funding, 'platforms');
@@ -231,7 +256,7 @@ export function collectReportAction(
     const display = String(dependents);
     const count = Number(display.replaceAll(' ', '').replaceAll(',', ''));
     if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid dependent count in status');
-    const entry = { name, dependents: display, count, updated: Number.isFinite(updated) ? new Date(updated).toISOString().slice(0, 10) : 'N/A' };
+    const entry = { name, dependents: display, count, updated: Number.isFinite(updated) && typeof rawUpdated === 'string' ? reportDateLabel(rawUpdated, updated) : 'N/A' };
     data.dependentsAvailable++;
     addTop(data.mostUsed, entry);
     if (!name.toLowerCase().startsWith('actions_')) addTop(data.mostUsedOutsideActions, entry);

@@ -45,3 +45,18 @@ Export-ModuleMember -Function Test-GitHubActionVersioning
   await assert.rejects(runSemverChecker('owner/repo', 'fixture-secret', process.env, join(root, 'missing.psm1')),
     /module could not be loaded/);
 });
+
+test('checker adapter rejects negative counts from the external module', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'semver-checker-invalid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const module = join(root, 'checker.psm1');
+  await writeFile(module, `
+function Test-GitHubActionVersioning {
+  param([string]$Repository, [string]$Token, [string]$CheckMinorVersion, [switch]$PassThru)
+  [pscustomobject]@{ ReturnCode = 0; FixedCount = -1; FailedCount = 0; UnfixableCount = 0; Issues = @() }
+}
+Export-ModuleMember -Function Test-GitHubActionVersioning
+`);
+  await assert.rejects(runSemverChecker('owner/repo', 'fixture-secret', process.env, module),
+    /Semver checker returned an invalid result/);
+});

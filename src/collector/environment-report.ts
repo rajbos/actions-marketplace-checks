@@ -64,7 +64,8 @@ export async function renderEnvironmentReport(
   const trackedNames = new Set<string>();
   const tracked: string[] = [];
   const types = new Map<string, { label: string; count: number }>();
-  let total = 0, mirrors = 0, synced7 = 0, synced30 = 0, neverSynced = 0;
+  let total = 0, mirrors = 0, neverSynced = 0;
+  let mirroredSynced7 = 0, mirroredSynced30 = 0;
   let tags = 0, tagSha = 0, releases = 0, releaseSha = 0, repos = 0, validTypes = 0, funded = 0, platforms = 0;
   let docker = 0, dockerInfo = 0, local = 0, remote = 0, remoteRef = 0, customInfo = 0, custom = 0;
   await scanJsonArray(statusPath, (value) => {
@@ -74,12 +75,17 @@ export async function renderEnvironmentReport(
     const name = read(item, 'name');
     if (nonempty(name)) { trackedNames.add(name.toLowerCase()); tracked.push(name); }
     else tracked.push('');
-    if (equalsTrue(read(item, 'mirrorFound'))) mirrors++;
+    const hasMirror = equalsTrue(read(item, 'mirrorFound'));
+    if (hasMirror) mirrors++;
     const synced = read(item, 'lastSynced');
     if (!synced) neverSynced++;
     const date = typeof synced === 'string' ? Date.parse(synced) : NaN;
-    if (Number.isFinite(date) && date > now.getTime() - 7 * 86400000) synced7++;
-    if (Number.isFinite(date) && date > now.getTime() - 30 * 86400000) synced30++;
+    if (Number.isFinite(date) && date > now.getTime() - 7 * 86400000) {
+      if (hasMirror) mirroredSynced7++;
+    }
+    if (Number.isFinite(date) && date > now.getTime() - 30 * 86400000) {
+      if (hasMirror) mirroredSynced30++;
+    }
     const tagList = read(item, 'tagInfo');
     const releaseList = read(item, 'releaseInfo');
     if (truthy(tagList)) {
@@ -136,10 +142,10 @@ export async function renderEnvironmentReport(
   if (!marketplaceCount || !total) throw new Error('Environment report requires nonempty datasets');
   const removed = tracked.filter((name) => name && !marketplaceNames.has(name.toLowerCase()));
   const both = total - removed.length;
-  const needing = mirrors - synced7;
+  const needing = mirrors - mirroredSynced7;
   const analyze = workflowUrl(env, 'analyze.yml');
   const pad = (value: number) => String(value).padStart(2, '0');
-  const generated = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const generated = `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}-${pad(now.getUTCDate())} ${pad(now.getUTCHours())}:${pad(now.getUTCMinutes())}:${pad(now.getUTCSeconds())}`;
   const lines = [
     '# Environment State Documentation', '',
     `_Report generated: ${generated} UTC_`, '',
@@ -165,9 +171,9 @@ export async function renderEnvironmentReport(
     `| ❌ No Mirror | ${count(total - mirrors)} | ${percent(total - mirrors, total)}% |`, '',
     `*To improve this coverage, run this workflow: [Analyze](${analyze})*`, '',
     '## Sync Activity', '', '| Time Window | Count | % of Mirrors |', '|-------------|------:|-------------:|',
-    `| 🟢 Synced in Last 7 Days | ${count(synced7)} | ${percent(synced7, mirrors)}% |`,
-    `| 🟡 Synced in Last 30 Days | ${count(synced30)} | ${percent(synced30, mirrors)}% |`,
-    `| ⚪ Never Synced | ${count(neverSynced)} | ${percent(neverSynced, total)}% |`, '',
+    `| 🟢 Synced in Last 7 Days | ${count(mirroredSynced7)} | ${percent(mirroredSynced7, mirrors)}% |`,
+    `| 🟡 Synced in Last 30 Days | ${count(mirroredSynced30)} | ${percent(mirroredSynced30, mirrors)}% |`,
+    `| ⚪ Never Synced (all tracked actions) | ${count(neverSynced)} | ${percent(neverSynced, total)}% of tracked |`, '',
     '### Repos Needing Updates', '',
     `**${count(needing)}** repos with mirrors have not been synced in the last 7 days (${percent(needing, mirrors)}% of mirrored repos)`, '',
     `*To improve this coverage, run this workflow: [Update Mirrors](${workflowUrl(env, 'update-forks.yml')})*`, '',
@@ -215,7 +221,7 @@ export async function renderEnvironmentReport(
     '## Health Metrics', '', '| Metric | Value | Status |', '|--------|------:|:-------|');
   const health = (value: number, excellent: number, good: number) =>
     value >= excellent ? '🟢 Excellent' : value >= good ? '🟡 Good' : '🔴 Needs Attention';
-  const coverage = percent(total, marketplaceCount), freshness = percent(synced7, mirrors), completion = percent(validTypes, total);
+  const coverage = percent(total, marketplaceCount), freshness = percent(mirroredSynced7, mirrors), completion = percent(validTypes, total);
   lines.push(`| **Coverage** (Tracked vs Marketplace) | ${coverage}% | ${health(coverage, 90, 75)} |`,
     `| **Freshness** (Synced in Last 7 Days) | ${freshness}% | ${health(freshness, 80, 60)} |`,
     `| **Completion** (Action Type Identified) | ${completion}% | ${health(completion, 90, 75)} |`, '',
@@ -223,7 +229,7 @@ export async function renderEnvironmentReport(
     `- **${count(marketplaceCount)}** actions in the marketplace`,
     `- **${count(total)}** actions tracked in our system`,
     `- **${count(mirrors)}** valid mirrors maintained`,
-    `- **${count(synced7)}** repos synced in the last 7 days`,
+    `- **${count(mirroredSynced7)}** mirrored repos synced in the last 7 days`,
     `- **${count(needing)}** repos need updates (not synced in last 7 days)`,
     `- **${count(untracked)}** new actions to track`, '');
   return `${lines.join('\n')}\n`;

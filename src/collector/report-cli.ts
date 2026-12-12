@@ -123,6 +123,10 @@ export async function runReportCli(
     await writeFile(join(output, 'report.md'), report, { flag: 'wx', mode: 0o600 });
     if (env.GITHUB_STEP_SUMMARY?.trim()) await appendFile(env.GITHUB_STEP_SUMMARY, report);
     process.stdout.write(report);
+    console.log(`\nTotal actions: ${data.total} with ${data.tags.tags} tags and ${data.tags.releases} release information`);
+    console.log(`Repos with tag info but no releases: ${data.tags.withoutReleases}`);
+    console.log(`Repos with mismatches between tag and release count: ${data.tags.mismatch}`);
+    console.log(`Repos with immutable releases known: ${data.tags.immutableKnown}, enabled: ${data.tags.immutableEnabled}`);
     if (values['upload-alerts']) {
       const sasUrl = env.BLOB_SAS_TOKEN;
       if (!sasUrl || !version) throw new Error('Missing conditional alert upload state');

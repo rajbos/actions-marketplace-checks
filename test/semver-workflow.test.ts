@@ -153,3 +153,18 @@ test('stops instead of calling the checker with exhausted core quota or an expir
   assert.equal(checkerCalls, 0);
   assert.throws(() => createSemverOperations(deps, 1201), /execution limits/);
 });
+
+test('stops the semver run when GitHub App authentication cannot issue a token', async () => {
+  const operations = createSemverOperations({
+    appCount: 1, organization: 'example', startedAt: new Date('2026-03-01T00:00:00Z'), budgetSeconds: 3600,
+    now: () => new Date('2026-03-01T00:00:00Z'), report: () => {}, wait: async () => {},
+    manager: {
+      getTokenForOrganization: async () => { throw new Error('sensitive authentication detail'); },
+      moveToNextApp: () => {},
+    },
+    client: () => { throw new Error('client must not be constructed'); },
+    checker: async () => result,
+  }, 0);
+  await assert.rejects(operations.check('owner/repo'), (error: unknown) =>
+    error instanceof SemverStopped && error.message === 'Could not obtain a GitHub App token');
+});

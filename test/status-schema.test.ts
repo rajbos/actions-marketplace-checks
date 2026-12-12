@@ -24,6 +24,23 @@ test('schema decisions match PowerShell on representative status fixtures', () =
     { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-31T04:05:06Z' } },
     { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-13T04:05:06.123456789Z' } },
     { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '0001-01-01T04:05:06Z' } },
+    { owner: 'o', name: 'o_repo', immutableReleasePolicy: 'enabled',
+      immutableReleasePolicyCheckedAt: '2024-02-31T04:05:06Z',
+      immutableReleasePolicyChangedAt: '2023-02-29',
+      immutableReleaseObservations: [{ releaseId: 1, tagName: 'v1', immutabilityState: 'immutable',
+        status: 'present', observedAt: '2024-04-31T04:05:06Z' }],
+      immutableReleaseObservationsCheckedAt: '2024-02-31' },
+    { owner: 'o', name: 'o_repo', immutableReleasePolicy: 'enabled',
+      immutableReleasePolicyCheckedAt: '12:00', immutableReleasePolicyChangedAt: '1:05 PM',
+      immutableReleaseObservations: [{ releaseId: 1, tagName: 'v1', immutabilityState: 'immutable',
+        status: 'present', observedAt: '24:00' }],
+      immutableReleaseObservationsCheckedAt: '23:59:59.1234567' },
+    { owner: 'o', name: 'o_repo', repoInfo: { updated_at: '2024-02-13T04:05:06.1234567+02:00' },
+      immutableReleasePolicy: 'enabled', immutableReleasePolicyCheckedAt: '2024-02-13T04:05:06.1234567+02:00',
+      immutableReleasePolicyChangedAt: '2024-02-13T04:05:06.123456789Z',
+      immutableReleaseObservations: [{ releaseId: 1, tagName: 'v1', immutabilityState: 'immutable',
+        status: 'present', observedAt: '2024-02-13T04:05:06.1234567-05:00' }],
+      immutableReleaseObservationsCheckedAt: '2024-02-13T04:05:06.1234567Z' },
   ];
   const script = `
 $items = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -37,18 +54,27 @@ for ($i = 0; $i -lt $items.Count; $i++) {
 }
 ConvertTo-Json -InputObject $results -Depth 20 -Compress
 `;
+  // On Windows .NET uses the system timezone even when Node honors TZ.
+  const env = { ...process.env };
+  if (process.platform === 'win32') delete env.TZ;
   const result = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-    input: JSON.stringify(fixtures), encoding: 'utf8',
+    input: JSON.stringify(fixtures), encoding: 'utf8', env,
   });
   assert.equal(result.status, 0, result.stderr);
-  const actual = fixtures.map((fixture, index) => {
-    const findings = validateStatusAction(fixture, index);
-    return {
-      warnings: findings.filter((finding) => finding.severity === 'warning').map((finding) => finding.message),
-      errors: findings.filter((finding) => finding.severity === 'error').map((finding) => finding.message),
-    };
-  });
-  assert.deepEqual(actual, JSON.parse(result.stdout));
+  const checker = `
+    import { validateStatusAction } from './dist/src/collector/status-schema.js';
+    const fixtures = JSON.parse(process.argv[1]);
+    console.log(JSON.stringify(fixtures.map((fixture, index) => {
+      const findings = validateStatusAction(fixture, index);
+      return {
+        warnings: findings.filter((finding) => finding.severity === 'warning').map((finding) => finding.message),
+        errors: findings.filter((finding) => finding.severity === 'error').map((finding) => finding.message),
+      };
+    })));
+  `;
+  const actual = spawnSync(process.execPath, ['--input-type=module', '-e', checker, JSON.stringify(fixtures)], { encoding: 'utf8', env });
+  assert.equal(actual.status, 0, actual.stderr);
+  assert.deepEqual(JSON.parse(actual.stdout), JSON.parse(result.stdout));
 });
 
 test('validates every record but samples warnings from only the first 100', async (t) => {
@@ -103,6 +129,7 @@ test('supports singleton JSON and rejects empty or malformed inputs', async (t) 
   const path = join(directory, 'fixture.json');
   await writeFile(path, '\uFEFF{"name":"o_a","owner":"o"}');
   assert.equal((await validateStatusFile(path)).totalObjects, 1);
+  await assert.rejects(runStatusSchemaCli(['--status', path], { GITHUB_STEP_SUMMARY: path }), /must not overwrite/);
   await writeFile(path, '[]');
   await assert.rejects(validateStatusFile(path), /too small/);
   await writeFile(path, '[     ]');

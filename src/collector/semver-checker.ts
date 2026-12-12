@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 
+// GitHubActionVersioning remains an external dependency, so callers must provide
+// pwsh and the module. Keep its invocation isolated and pass the token over stdin.
 export interface SemverIssue { Severity: string; Message: string; Status: string }
 export interface SemverCheckResult {
   ReturnCode: number;
@@ -83,7 +85,8 @@ export async function runSemverChecker(
       if (!result || !Array.isArray(issues) || typeof result.ReturnCode !== 'number' || !Number.isSafeInteger(result.ReturnCode) ||
           typeof result.FixedCount !== 'number' || !Number.isSafeInteger(result.FixedCount) ||
           typeof result.FailedCount !== 'number' || !Number.isSafeInteger(result.FailedCount) ||
-          typeof result.UnfixableCount !== 'number' || !Number.isSafeInteger(result.UnfixableCount)) {
+          typeof result.UnfixableCount !== 'number' || !Number.isSafeInteger(result.UnfixableCount) ||
+          result.FixedCount < 0 || result.FailedCount < 0 || result.UnfixableCount < 0) {
         fail('Semver checker returned an invalid result');
         return;
       }

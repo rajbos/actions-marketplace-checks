@@ -1,6 +1,7 @@
 import { appendFile, open, readFile, stat } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { pathsReferToSameFile } from './local-file-lock.js';
 import { scanJsonArray } from './status-reader.js';
 import { validateStatusAction } from './status-schema.js';
 
@@ -92,6 +93,9 @@ export function renderStatusSchemaSummary(result: StatusValidationResult): strin
 export async function runStatusSchemaCli(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const { values } = parseArgs({ args, strict: true, options: { status: { type: 'string' } } });
   if (!values.status) throw new Error('Validation requires --status');
+  if (env.GITHUB_STEP_SUMMARY?.trim() && await pathsReferToSameFile(values.status, env.GITHUB_STEP_SUMMARY)) {
+    throw new Error('Validation summary must not overwrite an input');
+  }
   const result = await validateStatusFile(values.status);
   const summary = renderStatusSchemaSummary(result);
   process.stdout.write(summary);

@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
 import { renderEnvironmentReport } from './environment-report.js';
+import { pathsReferToSameFile } from './local-file-lock.js';
 import type { GitHubApiClient } from './github-api.js';
 
 type ClientFactory = (
@@ -53,6 +54,13 @@ export async function runEnvironmentReportCli(
     },
   });
   if (!values.status || !values.marketplace) throw new Error('Environment report requires --status and --marketplace');
+  if (env.GITHUB_STEP_SUMMARY?.trim()) {
+    for (const path of [values.status, values.marketplace]) {
+      if (await pathsReferToSameFile(path, env.GITHUB_STEP_SUMMARY)) {
+        throw new Error('Environment summary must not overwrite an input');
+      }
+    }
+  }
   const report = await renderEnvironmentReport(values.status, values.marketplace, now(), env);
   process.stdout.write(report);
   if (env.GITHUB_STEP_SUMMARY?.trim()) await appendFile(env.GITHUB_STEP_SUMMARY, report);

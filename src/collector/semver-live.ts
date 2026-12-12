@@ -37,7 +37,12 @@ export function createSemverOperations(deps: Dependencies, waitBetweenSeconds: n
   const freshClient = async (): Promise<Client> => {
     await waitWithinBudget(0);
     for (let attempt = 0; attempt < deps.appCount; attempt++) {
-      const token = await deps.manager.getTokenForOrganization(deps.organization);
+      let token: AppToken;
+      try {
+        token = await deps.manager.getTokenForOrganization(deps.organization);
+      } catch {
+        throw new SemverStopped('Could not obtain a GitHub App token');
+      }
       const expiration = token.expiresAt ? Date.parse(token.expiresAt) : NaN;
       if (Number.isFinite(expiration) && expiration - deps.now().getTime() > 15 * 60_000) return deps.client(token);
       deps.manager.moveToNextApp();

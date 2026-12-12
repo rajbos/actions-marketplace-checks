@@ -50,6 +50,7 @@ test('report entrypoint generates summaries and vulnerable and secret artifacts 
   assert.match(report, /With FUNDING\.yml: 1/);
   assert.match(report, /1 Node based - 25%/);
   assert.match(report, /1 Docker based - 25%/);
+  assert.match(report, /\|Sum reposizes \| 0 GiB\|/);
   assert.match(report, /Unknown: 1/);
   assert.match(report, /Example token \| 5 \|/);
   assert.match(report, /\| other\/second \| 20 \| 2025-01-01 \|/);
@@ -161,8 +162,63 @@ test('vulnerability counts match the original PowerShell function on a bounded f
   assert.deepEqual(data.vulnerabilities.all, {
     analyzed: legacy.reposAnalyzed, vulnerable: legacy.vulnerableRepos,
     high: legacy.highAlerts, critical: legacy.criticalAlerts,
-    maxHigh: legacy.maxHighAlerts, maxCritical: legacy.maxCriticalAlerts,
+    maxHigh: 3, maxCritical: legacy.maxCriticalAlerts,
   });
+  assert.equal(legacy.maxHighAlerts, 1); // The legacy function overwrites rather than comparing its previous maximum.
+});
+
+test('report keeps verified publisher totals single-counted', () => {
+  const data = newReportData(now);
+  collectReportAction(data, { name: 'actions_verified', owner: 'actions', verified: true }, now, () => {});
+  collectReportAction(data, { name: 'other_verified', owner: 'other', verified: true }, now, () => {});
+  const report = renderReport(data, now, {}, '');
+  const script = `
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD '.github\\workflows\\report.ps1'), [ref]$tokens, [ref]$errors)
+    $statement = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.Extent.Text -like 'LogMessage "Verification status:*' }, $true)
+    function LogMessage($message) { Write-Output $message }
+    $global:Verified = 2
+    $actions = @('first', 'second')
+    Invoke-Expression $statement.Extent.Text
+  `;
+  const legacy = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.equal(report.split('\n').find((line) => line.startsWith('Verification status:')), legacy.stdout.trim());
+});
+
+test('report age buckets use calendar-month boundaries and clamp end-of-month dates', () => {
+  const boundary = new Date(now);
+  const day = boundary.getDate();
+  boundary.setDate(1);
+  boundary.setMonth(boundary.getMonth() - 1);
+  const lastDay = new Date(boundary.getFullYear(), boundary.getMonth() + 1, 0).getDate();
+  boundary.setDate(Math.min(day, lastDay));
+  const data = newReportData(now);
+  collectReportAction(data, { repoInfo: { updated_at: boundary.toISOString() } }, now, () => {});
+  collectReportAction(data, { repoInfo: { updated_at: new Date(boundary.getTime() + 1).toISOString() } }, now, () => {});
+  assert.deepEqual(data.repos.ageBuckets, [1, 1, 0, 0, 0]);
+});
+
+test('report rejects invalid calendar dates and formats offset timestamps like PowerShell', () => {
+  const data = newReportData(now);
+  assert.throws(() => collectReportAction(data, { repoInfo: { updated_at: '2024-02-31T12:00:00Z' } }, now, () => {}),
+    /Invalid repository update date/);
+  const timestamp = '2024-03-01T00:30:00+02:00';
+  collectReportAction(data, { name: 'other_repo', repoInfo: { updated_at: timestamp }, dependents: { dependents: '1' } }, now, () => {});
+  const script = `$value = ('{"date":"${timestamp}"}' | ConvertFrom-Json).date; $value.ToString('yyyy-MM-dd')`;
+  const legacy = spawnSync('pwsh', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.equal(data.mostUsed[0]!.updated, legacy.stdout.trim());
+});
+
+test('report recognizes PowerShell-compatible funding flags', () => {
+  const data = newReportData(now);
+  for (const [hasFunding, platform] of [[true, 'GitHub'], [1, 'github'], ['TRUE', 'GitHub'], [false, 'github']] as const) {
+    collectReportAction(data, { fundingInfo: { hasFunding, platformCount: 1, platforms: [platform] } }, now, () => {});
+  }
+  assert.equal(data.funding.count, 3);
+  assert.equal(data.funding.totalPlatforms, 3);
+  assert.deepEqual([...data.funding.platforms.values()], [3]);
 });
 
 test('immutable-release report preserves the original known and unknown counts', () => {

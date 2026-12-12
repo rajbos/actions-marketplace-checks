@@ -59,7 +59,7 @@ export function renderReport(data: ReportData, now: Date, env: NodeJS.ProcessEnv
     if (repos.sizeCount) add('', "## Action's repo size", 'How big are the repos? Determined by looking at the size of the repo in Mib.',
       '|Description| Info|', '|---|---:|', `|Total actions | ${display(count)}|`,
       `|Actions with repo info | ${display(repos.count)}|`, `|Repos with size info | ${display(repos.sizeCount)}|`,
-      `|Coverage (of all actions) | ${percent(repos.sizeCount, count)}%|`, `|Sum reposizes | ${display(repos.sizeSum / 1024)} GiB|`,
+      `|Coverage (of all actions) | ${percent(repos.sizeCount, count)}%|`, `|Sum reposizes | ${display(repos.sizeSum / 1024 / 1024)} GiB|`,
       `|Repos > 100MiB | ${display(repos.sizeOver100MiB)}|`, `|Average size | ${average(repos.sizeSum / 1024, repos.sizeCount)} MiB|`,
       `|Largest size | ${average(repos.sizeMax / 1024, 1)} MiB|`);
     add('', improve('Get repo info', 'repoInfo.yml'), '');
@@ -79,7 +79,9 @@ export function renderReport(data: ReportData, now: Date, env: NodeJS.ProcessEnv
       add(`|Total funding platforms configured|${funding.totalPlatforms}||`,
         `|Average platforms per funded action|${average(funding.totalPlatforms, funding.count)}||`, '');
       if (funding.platforms.size) {
-        add('### Most Common Funding Platforms', '```mermaid', 'pie title Funding Platform Distribution');
+        add('### Most Common Funding Platforms', '```mermaid',
+          "%%{init: {'theme':'dark', 'themeVariables': { 'darkMode':'true','primaryColor': '#000000' }}}%%",
+          'pie title Funding Platform Distribution');
         for (const [platform, occurrences] of top(funding.platforms)) add(`    "${safe(platform)} : ${occurrences}" : ${occurrences}`);
         add('```', '', '|Platform|Count|', '|---|---:|');
         for (const [platform, occurrences] of top(funding.platforms)) add(`|${safe(platform)}|${occurrences}|`);
@@ -147,7 +149,7 @@ export function renderReport(data: ReportData, now: Date, env: NodeJS.ProcessEnv
   }
   const defined = definitions.yml + definitions.yaml + definitions.upperDocker + definitions.lowerDocker;
   add('```', '', '## Action definition setup',
-    'How is the action defined? The runner can pick it up from these files in the root of the repo: action.yml, action.yaml, dockerfile or Dockerfile.', '',
+    'How is the action defined? The runner can pick it up from these files in the root of the repo: action.yml, action.yaml, dockerfile or Dockerfile. The Dockerfile can also be referenced from the action definition file. If that is the case, it will show up as one of those two files in this overview.',
     '```mermaid', 'flowchart LR');
   for (const [index, label, occurrences] of [
     ['B', 'action.yml', definitions.yml], ['C', 'action.yaml', definitions.yaml],
@@ -165,7 +167,9 @@ export function renderReport(data: ReportData, now: Date, env: NodeJS.ProcessEnv
     `Found ${display(total(data.nodeVersions))} Node based actions with ${display(data.nodeVersions.size)} unique Node versions.`);
   for (const [version, occurrences] of top(data.nodeVersions, data.nodeVersions.size)) add(`- Node ${safe(version)}: ${display(occurrences)}`);
   const all = vulnerabilities.all, github = vulnerabilities.github;
-  add('', improve('Analyze', 'analyze.yml'), '',
+  add('', improve('Analyze', 'analyze.yml'), '');
+  if (!all.analyzed) add('# No repos analyzed');
+  add(
     `## Potentially vulnerable Repos: ${display(all.vulnerable)} out of ${display(all.analyzed)} analyzed repos [Total: ${display(count)}]`,
     '| Type | Count | GitHub Count |', '|---|---:|---|',
     `| Total high alerts | ${display(all.high)} | ${display(github.high)} |`,
@@ -174,13 +178,14 @@ export function renderReport(data: ReportData, now: Date, env: NodeJS.ProcessEnv
     `| Critical alerts | ${display(all.maxCritical)} |`, '', '| Average number of alerts per vuln. repo | Count |', '|---|---:|',
     `| High alerts per vulnerable repo | ${average(all.high, all.analyzed, 1)}|`,
     `| Critical alerts per vulnerable repo | ${average(all.critical, all.analyzed, 1)}|`,
+    '', `*To improve this coverage, run these workflows: [Analyze](${workflow(env, 'analyze.yml')}) (forks repos) and [Enable Dependabot](${workflow(env, 'dependabot-updates.yml')}) (enables Dependabot)*`,
     ...chart('actions', count, all), ...chart('Node actions', data.vulnerabilityTotals.node, vulnerabilities.node),
     ...chart('Composite actions', data.vulnerabilityTotals.composite, vulnerabilities.composite), '',
     improve('Get repo info', 'repoInfo.yml'), '', secretSummary,
     `Found [${data.dependentsAvailable}] actions with dependents info available`, '', '## Most used actions:',
     ...usedTable(data.mostUsed, false), '', '## Most used actions (excluding actions org):',
     ...usedTable(data.mostUsedOutsideActions, true), '', improve('Get repo info', 'repoInfo.yml'), '',
-    `Verification status: [${data.verified + data.githubVerified}] out of [${count}] actions are from a verified publisher`,
+    `Verification status: [${data.verified}] out of [${count}] actions are from a verified publisher`,
     `Found [${display(data.ossf.available)}] actions with OSSF info available for [${display(data.ossf.checked)}] repos out of a [${display(count)}] total which is [${average(data.ossf.available * 100, count)}%].`, '',
     improve('Get actions that use the OSS Scan action', 'ossf-scan.yml'), '');
   return `${lines.join('\n')}\n`;
