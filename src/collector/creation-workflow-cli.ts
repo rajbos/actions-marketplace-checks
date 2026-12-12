@@ -7,7 +7,7 @@ import { createBlobTransport } from './blob-transport.js';
 import { blobUrl } from './blob-storage.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
-import { applyCombinedCreationState, initializeCombinedCreationState } from './creation-combined-state.js';
+import { applyCombinedCreationState, initializeCombinedCreationState, validateCombinedCreationTarget } from './creation-combined-state.js';
 import { prepareCombinedCreationWorkflow } from './creation-combined-workflow.js';
 import { readCombinedCreationSource } from './creation-combined-source.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
@@ -63,8 +63,9 @@ export async function runCreationWorkflowCli(
     const source = await readCombinedCreationSource(runDirectory);
     const url = new URL(blobUrl(sasUrl, stateBlob, 'status'));
     if (`${url.origin}${url.pathname}` !== source.resource) throw new Error('Combined creation state does not match the source');
-    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
     const storage = storageFactory();
+    await validateCombinedCreationTarget({ runDirectory, storage, sasUrl, fileName: stateBlob });
+    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
     const result = await runBudgetedCreationWorkflow({
       runDirectory, organization, queueDirectory: values['queue-directory'],
       outputPath: values['state-output'], storage, sasUrl,

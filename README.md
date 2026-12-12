@@ -290,10 +290,12 @@ Conditional writes atomically merge creation events into that one blob and
 deduplicate retries; a conflicting status or queue update aborts the write.
 `prepare-combined` captures both baselines from one read of that blob and
 binds later event application to the same resource and queue snapshot.
-`combined-run` executes budgeted local chunks and attempts both a local state
+`combined-run` checks that the bound combined state exists and is valid before
+executing budgeted local chunks, then attempts both a local state
 export and conditional application of observed events after an attempt, even
 when a chunk or export fails. Errors remain visible; incomplete or in-flight
-work may require a later `state-apply` and operator recovery.
+work may require a later `state-apply` and operator recovery. The preflight
+cannot prevent another writer from changing the state during execution.
 These stages do not update the existing legacy blobs, and no existing
 production consumer reads the combined contract. Initial state must be supplied
 from an authoritative, coordinated snapshot; initialization does not establish

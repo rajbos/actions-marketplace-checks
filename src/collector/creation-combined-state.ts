@@ -54,6 +54,21 @@ export function parseCombinedCreationState(value: unknown): CombinedState {
   return { ...state, version: 1, status, failures, appliedEvents: state.appliedEvents as string[] };
 }
 
+export async function validateCombinedCreationTarget(options: {
+  runDirectory: string; storage: ConditionalBlobStorage; sasUrl: string; fileName: string;
+}): Promise<void> {
+  const source = await readCombinedCreationSource(options.runDirectory);
+  const directory = await mkdtemp(join(tmpdir(), 'creation-combined-check-'));
+  try {
+    const path = join(directory, 'state.json');
+    const version = await options.storage.download(options.sasUrl, options.fileName, path);
+    if (version.kind !== 'found' || version.resource !== source.resource) {
+      throw new Error('Combined creation state is missing or does not match the source');
+    }
+    parseCombinedCreationState(JSON.parse(await readFile(path, 'utf8')) as unknown);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
 export async function initializeCombinedCreationState(options: {
   storage: ConditionalBlobStorage; sasUrl: string; fileName: string; statusPath: string; failuresPath: string;
 }): Promise<void> {

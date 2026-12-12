@@ -111,9 +111,11 @@ test('combined-run applies completed events even when a chunk and local export f
   const env = { BLOB_SAS_TOKEN: 'https://storage.example.test/container?sig=fixture' };
   const now = () => new Date('2026-03-01T12:00:00Z');
   const output = join(root, 'snapshot.json');
+  let attempts = 0;
   const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
     now, report: () => {}, stoppedReason: () => null,
     async create(upstream) {
+      attempts++;
       if (upstream.repo === 'a') return { kind: 'success' as const };
       await writeFile(output, 'occupied');
       return { kind: 'error' as const, message: 'ambiguous fixture' };
@@ -127,8 +129,17 @@ test('combined-run applies completed events even when a chunk and local export f
   const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
   await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
     '--budget-blob', 'budget.json', '--queue', join(run, 'queue-seed.json'), ...confirmations]);
-  await assert.rejects(call(['combined-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
-    '--queue-directory', root, '--state-output', output, '--state-blob', 'state.json', ...confirmations]), /EEXIST/);
+  const runArgs = ['combined-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
+    '--queue-directory', root, '--state-output', output, '--state-blob', 'state.json', ...confirmations];
+  const resource = '/container/status/state.json';
+  const original = records.get(resource)!;
+  records.delete(resource);
+  await assert.rejects(call(runArgs), /state is missing/);
+  records.set(resource, { data: '{"version": 1}', version: original.version });
+  await assert.rejects(call(runArgs), /Invalid combined creation state/);
+  assert.equal(attempts, 0);
+  records.set(resource, original);
+  await assert.rejects(call(runArgs), /EEXIST/);
   const state = JSON.parse(records.get('/container/status/state.json')!.data);
   assert.deepEqual(state.status, [{ name: 'o_a', dependabot: null, owner: 'o' }]);
   assert.deepEqual(state.failures, [{ owner: 'o', name: 'b', timesFailed: 0 }]);
