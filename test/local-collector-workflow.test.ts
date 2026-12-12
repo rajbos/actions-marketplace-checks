@@ -24,6 +24,33 @@ function dependencies(request: CollectorPipelineDependencies['client']['request'
   };
 }
 
+test('prepare emits array matrix and work flag for nonempty and empty runs', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'collector-matrix-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const statusPath = join(directory, 'status-fixture.json');
+  const marketplacePath = join(directory, 'marketplace-fixture.json');
+  const output = join(directory, 'github-output');
+  await writeFile(statusPath, '[{"name":"o_a","mirrorFound":true},{"name":"o_b","mirrorFound":true}]');
+  await writeFile(marketplacePath, '[]');
+  const deps = dependencies(async () => ({ kind: 'error', status: 404, message: 'not found', url: 'fixture' }));
+  const runtime = async () => ({ dependencies: deps, close: async () => {} });
+  const args = ['prepare', '--status', statusPath, '--marketplace', marketplacePath, '--work', directory,
+    '--organization', 'mirrors', '--limit', '2', '--mode', 'chunked', '--chunks', '2', '--github-output'];
+  await assert.rejects(runWorkflowCli(args, {}, runtime), /GITHUB_OUTPUT/);
+  const original = await readFile(statusPath, 'utf8');
+  await assert.rejects(runWorkflowCli(args, { GITHUB_OUTPUT: statusPath }, runtime), /must not overwrite/);
+  assert.equal(await readFile(statusPath, 'utf8'), original);
+  assert.equal(await runWorkflowCli(args, { GITHUB_OUTPUT: output }, runtime), 0);
+  const lines = (await readFile(output, 'utf8')).trimEnd().split('\n');
+  assert.equal(lines[0], 'matrix-repoinfo=[0,1]');
+  assert.equal(lines[1], 'has-repoinfo-work=true');
+  assert.match(lines[2]!, /^run-directory=.+collector-run-/);
+  await writeFile(statusPath, '[]');
+  await writeFile(output, '');
+  assert.equal(await runWorkflowCli(args, { GITHUB_OUTPUT: output }, runtime), 0);
+  assert.match(await readFile(output, 'utf8'), /^matrix-repoinfo=\[\]\nhas-repoinfo-work=false\n/);
+});
+
 test('imports independent worker artifacts and consolidates them through the CLI', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'collector-artifacts-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -725,11 +752,13 @@ test('executes blob preparation and consolidation through the CLI with fixture t
       COLLECTOR_BLOB_SAS_URL: 'https://storage.example.test/container?sig=fixture',
       COLLECTOR_CONDITIONAL_API_ORIGIN: 'https://api.example.test',
       COLLECTOR_CONDITIONAL_API_KEY: 'fixture-key',
+      GITHUB_OUTPUT: join(directory, 'github-output'),
     };
     assert.equal(await runWorkflowCli([
       'prepare-blob', '--blob-file', 'fixture.json', '--marketplace', marketplacePath, '--work', directory,
-      '--organization', 'mirrors', '--limit', '1', '--mode', 'chunked', '--chunks', '1',
+      '--organization', 'mirrors', '--limit', '1', '--mode', 'chunked', '--chunks', '1', '--github-output',
     ], env, runtime, storage), 0);
+    assert.match(await readFile(env.GITHUB_OUTPUT, 'utf8'), /^matrix-repoinfo=\[\]\nhas-repoinfo-work=false\n/);
     const run = join(directory, (await readdir(directory)).find((name) => name.startsWith('collector-run-'))!);
     let apiWrites = 0;
     const apiFactory = () => ({

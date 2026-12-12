@@ -121,6 +121,9 @@ never replaced. This enables offline artifact handoff, not GitHub Actions
 artifact transfer or distributed locking. Hashes detect corruption and mixing
 of runs, not malicious fabrication by a worker. Interrupted exports or imports
 can leave incomplete files that require inspection before retrying.
+Passing `--github-output` to `prepare` or `prepare-blob` writes
+`matrix-repoinfo`, `has-repoinfo-work`, and `run-directory` to `GITHUB_OUTPUT`.
+The matrix is always an array, including when there are no chunks.
 Chunked selection uses the pre-preparation baseline, while direct selection
 uses the prepared status, matching their respective PowerShell callers.
 The combined command runs chunks sequentially. Independent chunks can run

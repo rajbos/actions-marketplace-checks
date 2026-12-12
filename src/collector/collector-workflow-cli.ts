@@ -1,3 +1,4 @@
+import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
@@ -11,6 +12,7 @@ import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { createConditionalApiClient } from './conditional-api-client.js';
 import { createInstalledTrivyScanner } from './trivy-factory.js';
+import { canonicalPath } from './local-file-lock.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 
 type Dependencies = Omit<CollectorPipelineDependencies, 'save' | 'scanMetrics'>;
@@ -38,12 +40,35 @@ export async function runWorkflowCli(
       organization: { type: 'string' }, limit: { type: 'string' }, mode: { type: 'string' },
       chunks: { type: 'string' }, chunk: { type: 'string' }, run: { type: 'string' },
       artifact: { type: 'string' },
+      'github-output': { type: 'boolean', default: false },
       'blob-file': { type: 'string' }, attempts: { type: 'string' },
       'api-max-writes': { type: 'string' }, 'legacy-writers-stopped': { type: 'boolean', default: false },
     },
   });
   const report = (message: string) => console.log(message);
   if (positionals.length !== 1) throw new Error('Expected collect, prepare, prepare-blob, chunk, export, import, consolidate or consolidate-blob');
+  if (values['github-output'] && (!['prepare', 'prepare-blob'].includes(positionals[0]!) ||
+      !env.GITHUB_OUTPUT?.trim() || !values.work || /[\r\n]/.test(values.work))) {
+    throw new Error('GitHub output requires prepare or prepare-blob, --work without newlines and GITHUB_OUTPUT');
+  }
+  if (values['github-output']) {
+    const outputPath = env.GITHUB_OUTPUT;
+    if (!outputPath) throw new Error('GITHUB_OUTPUT is required');
+    const paths = await Promise.all([outputPath, ...[values.status, values.marketplace]
+      .filter((path): path is string => !!path)].map(canonicalPath));
+    const normalize = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+    if (paths.slice(1).some((path) => normalize(path) === normalize(paths[0]!))) {
+      throw new Error('GITHUB_OUTPUT must not overwrite collector input');
+    }
+  }
+  const writePreparedOutputs = async (prepared: { runDirectory: string; chunks: number }) => {
+    if (!values['github-output']) return;
+    if (/[\r\n]/.test(prepared.runDirectory)) throw new Error('Invalid run directory for GitHub output');
+    const outputPath = env.GITHUB_OUTPUT;
+    if (!outputPath?.trim()) throw new Error('GITHUB_OUTPUT is required');
+    const matrix = Array.from({ length: prepared.chunks }, (_, id) => id);
+    await appendFile(outputPath, `matrix-repoinfo=${JSON.stringify(matrix)}\nhas-repoinfo-work=${matrix.length > 0}\nrun-directory=${prepared.runDirectory}\n`);
+  };
   let api: { client: ReturnType<typeof createConditionalApiClient>; maxWrites: number } | undefined;
   if (values['api-max-writes'] !== undefined || values['legacy-writers-stopped']) {
     const maxWrites = values['api-max-writes'];
@@ -123,11 +148,13 @@ export async function runWorkflowCli(
       const prepared = await prepareBlobCollectorWorkflow({
         ...options, sasUrl, fileName,
       }, blobStorage, deps, deps);
+      await writePreparedOutputs(prepared);
       report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
       return 0;
     }
     if (positionals[0] === 'prepare') {
       const prepared = await prepareLocalCollectorWorkflow(options, deps, deps);
+      await writePreparedOutputs(prepared);
       report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
       return 0;
     }
