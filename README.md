@@ -87,7 +87,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner and experimental conditional blob stages; production workflow integration incomplete. |
 | `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
 | `environment-state.yml` / `environment-state.ps1` | Local streaming environment report and opt-in rate-limit display; edge-case parity and workflow integration incomplete. |
-| `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
+| `report.yml` / `report.ps1` | Experimental local report and alert-artifact workflow; exact formatting, edge-case parity and GitHub workflow integration incomplete. |
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1`; `remove-all-repos.yml` / `cleanup-all-repos.ps1` | No TypeScript workflow replacement; destructive operations remain PowerShell. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
@@ -107,6 +107,20 @@ requires JSON arrays. It fails on missing blobs instead of treating a missing
 status or retry queue as a successful empty download. It keeps the legacy
 1 MiB minimum for status; only fixture transports are exercised by tests.
 The command reads real storage when explicitly invoked and is not run by tests.
+
+The experimental `pnpm report:workflow --status <fixture> --output-directory
+<new-directory> --alerts-fixture <fixture>` streams local status records and
+produces a Markdown report, vulnerability lists, and a secret-scanning artifact.
+Use `--fetch-alerts` instead of `--alerts-fixture` only when explicitly
+authorized to query GitHub. `--upload-alerts` additionally requires
+`--legacy-writers-stopped` and `BLOB_SAS_TOKEN`; it conditionally writes using
+the blob version read before fetching alerts, and aborts on conflicts. The
+flag asserts rather than enforces that legacy unconditional writers stopped.
+Fixture alerts cannot be uploaded. Failed runs can leave a partial output
+directory, which must be inspected before retrying. Unlike the legacy
+always-run upload, alert retrieval or report failures never publish stale
+artifacts. Formatting and malformed-input behavior are not fully equivalent;
+the production workflow remains on PowerShell.
 
 The local collector workflow CLI supports direct and chunked runs, separate
 `prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes

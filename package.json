@@ -21,6 +21,7 @@
     "organization:scan": "node dist/src/collector/organization-scan-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
     "ossf:workflow": "node dist/src/collector/scorecard-workflow-cli.js",
+    "report:workflow": "node dist/src/collector/report-cli.js",
     "status:validate": "node dist/src/collector/status-schema-cli.js",
     "test": "pnpm build && node --test dist/test/*.test.js"
   },
