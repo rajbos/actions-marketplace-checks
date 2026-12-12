@@ -157,6 +157,11 @@ The experimental creation chunk runner writes only newly created records to
 its partial status file and marks its summary incomplete before processing and
 until all artifacts are written successfully. Consumers must reject incomplete
 or stale summaries; its external failure-queue lock assertion does not acquire a lock.
+The experimental `creation:workflow` command adds separate `prepare`, `chunk`
+and `consolidate` stages for an explicitly supplied names file, with
+same-filesystem failure-queue locking and verified partial/summary artifacts.
+It does not replace automatic work selection or provide distributed queue
+locking. Running a chunk with real credentials creates mirrors.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation. Missing requested mirrors and failed artifact writes leave the

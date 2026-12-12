@@ -1,0 +1,77 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
+import { createEnvironmentClient } from './environment-client.js';
+import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
+import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
+
+type Dependencies = Parameters<typeof runLocalCreationWorkflowChunk>[3];
+type RuntimeFactory = (env: NodeJS.ProcessEnv, organization: string, injection: string,
+  now: () => Date, report: (message: string) => void) => Promise<Dependencies>;
+
+const createRuntime: RuntimeFactory = async (env, organization, injection, now, report) => {
+  const client = await createEnvironmentClient(env, now(), now, report);
+  const wait = async (seconds: number) => { await delay(seconds * 1000); };
+  return {
+    create: createCompleteMirrorCreator(client, organization, injection, wait, report),
+    now, report, stoppedReason: () => client.stoppedReason,
+  };
+};
+
+function number(value: string | undefined, minimum: number): number | null {
+  if (!value || !/^\d+$/.test(value)) return null;
+  const result = Number(value);
+  return Number.isSafeInteger(result) && result >= minimum ? result : null;
+}
+
+export async function runCreationWorkflowCli(
+  args: string[], env: NodeJS.ProcessEnv, runtimeFactory: RuntimeFactory = createRuntime, now = () => new Date(),
+): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args, strict: true, allowPositionals: true, options: {
+      status: { type: 'string' }, marketplace: { type: 'string' }, names: { type: 'string' },
+      work: { type: 'string' }, chunks: { type: 'string' }, run: { type: 'string' }, chunk: { type: 'string' },
+      queue: { type: 'string' }, organization: { type: 'string' }, injection: { type: 'string' },
+    },
+  });
+  if (positionals.length !== 1) throw new Error('Expected prepare, chunk or consolidate');
+  const report = (message: string) => console.log(message);
+  if (positionals[0] === 'prepare') {
+    const numberOfChunks = number(values.chunks, 1);
+    if (!values.status || !values.marketplace || !values.names || !values.work || numberOfChunks === null) {
+      throw new Error('Prepare requires --status, --marketplace, --names, --work and --chunks');
+    }
+    const run = await prepareLocalCreationWorkflow({
+      statusPath: values.status, marketplacePath: values.marketplace, namesPath: values.names,
+      workDirectory: values.work, numberOfChunks,
+    });
+    report(`Creation run ${run.runId} artifacts: ${run.runDirectory}; ${run.chunks} chunks`);
+    return 0;
+  }
+  if (positionals[0] === 'consolidate') {
+    if (!values.run || !values.status) throw new Error('Consolidate requires --run and --status');
+    if ((await readRunManifest(values.run)).kind !== 'mirror-creation') throw new Error('Invalid mirror creation run');
+    const result = await consolidateLocalCollectorRun(values.run, values.status, report);
+    report(`Consolidated ${result.consolidated} creation chunks${result.incomplete ? ' (incomplete)' : ''}`);
+    return result.incomplete ? 1 : 0;
+  }
+  const id = number(values.chunk, 0);
+  if (positionals[0] !== 'chunk' || !values.run || !values.queue || !values.organization || !values.injection || id === null) {
+    throw new Error('Chunk requires --run, --chunk, --queue, --organization and --injection');
+  }
+  const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+  const result = await runLocalCreationWorkflowChunk(values.run, id, values.queue, dependencies);
+  report(`Creation chunk ${id}${result.complete ? ' complete' : ' incomplete'}`);
+  return result.complete ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runCreationWorkflowCli(process.argv.slice(2), process.env).then(
+    (code) => { process.exitCode = code; },
+    (error: unknown) => {
+      console.error(`Creation workflow failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      process.exitCode = 1;
+    },
+  );
+}
