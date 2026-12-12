@@ -17,6 +17,7 @@
     "mirror:workflow": "node dist/src/collector/mirror-workflow-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
     "ossf:workflow": "node dist/src/collector/scorecard-workflow-cli.js",
+    "status:validate": "node dist/src/collector/status-schema-cli.js",
     "test": "pnpm build && node --test dist/test/*.test.js"
   },
   "dependencies": {

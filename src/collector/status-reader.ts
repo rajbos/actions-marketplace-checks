@@ -8,7 +8,16 @@ import type { MarketplaceAction } from './marketplace-status.js';
 
 export async function readJsonArray<T>(path: string, validate: (value: unknown) => value is T): Promise<T[]> {
   const result: T[] = [];
+  await scanJsonArray(path, (value) => {
+    if (!validate(value)) throw new Error(`Invalid record in ${path}`);
+    result.push(value);
+  });
+  return result;
+}
+
+export async function scanJsonArray(path: string, visit: (value: unknown, index: number) => void): Promise<void> {
   let first = true;
+  let index = 0;
   const stripBom = new Transform({
     decodeStrings: false,
     transform(chunk: string, _encoding, callback) {
@@ -23,12 +32,8 @@ export async function readJsonArray<T>(path: string, validate: (value: unknown) 
     objectMode: true,
     write(chunk: unknown, _encoding, callback) {
       const value = chunk !== null && typeof chunk === 'object' && 'value' in chunk ? chunk.value : undefined;
-      if (!validate(value)) {
-        callback(new Error(`Invalid record in ${path}`));
-        return;
-      }
-      result.push(value);
-      callback();
+      try { visit(value, index++); callback(); }
+      catch (error) { callback(error instanceof Error ? error : new Error('Failed to process JSON record')); }
     },
   });
   const guard = new Transform({
@@ -43,7 +48,6 @@ export async function readJsonArray<T>(path: string, validate: (value: unknown) 
     },
   });
   await pipeline(createReadStream(path, { encoding: 'utf8' }), stripBom, jsonParser.parser(), guard, StreamArray.make(), collect);
-  return result;
 }
 
 function isObject(value: unknown): value is MarketplaceAction {
