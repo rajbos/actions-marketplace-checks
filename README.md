@@ -284,6 +284,14 @@ a merge with external writers; a failed export requires recovery from the
 ledger. Atomic publication to the existing separate status and queue
 blobs remains unresolved. Local run locks do not coordinate different hosts.
 No production workflow uses these stages.
+The experimental `state-init` and `state-apply` stages use a **new** combined
+blob contract containing status, failure queue, and applied-event receipts.
+Conditional writes atomically merge creation events into that one blob and
+deduplicate retries; a conflicting status or queue update aborts the write.
+These stages do not update the existing legacy blobs, and no existing
+production consumer reads the combined contract. Initial state must be supplied
+from an authoritative, coordinated snapshot; initialization does not establish
+that provenance. They require explicit blob-read and blob-write confirmations.
 The experimental mirror update runner writes chunk status and summaries, but
 its summary's `incomplete` and `stopped` fields must be checked before
 consolidation. Missing requested mirrors and failed artifact writes leave the

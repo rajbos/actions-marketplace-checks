@@ -6,6 +6,7 @@ import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
+import { applyCombinedCreationState, initializeCombinedCreationState } from './creation-combined-state.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -43,10 +44,36 @@ export async function runCreationWorkflowCli(
       'failures-output': { type: 'string' },
       'state-output': { type: 'string' },
       'queue-directory': { type: 'string' },
+      'state-blob': { type: 'string' }, 'max-attempts': { type: 'string' },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'state-init') {
+    if (!values.status || !values.queue || !values['state-blob'] || !values['confirm-blob-read'] ||
+        !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('State initialization requires --status, --queue, --state-blob, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    await initializeCombinedCreationState({
+      storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN, fileName: values['state-blob'],
+      statusPath: values.status, failuresPath: values.queue,
+    });
+    report('Combined creation state initialized');
+    return 0;
+  }
+  if (positionals[0] === 'state-apply') {
+    const attempts = number(values['max-attempts'] ?? '3', 1);
+    if (!values.run || !values.organization || !values['state-blob'] || attempts === null ||
+        !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('State apply requires --run, --organization, --state-blob, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    const result = await applyCombinedCreationState({
+      runDirectory: values.run, organization: values.organization, storage: storageFactory(),
+      sasUrl: env.BLOB_SAS_TOKEN, fileName: values['state-blob'], maxAttempts: attempts,
+    });
+    report(`Combined creation state ${result.kind}; applied ${result.applied} events${result.incomplete ? ' (incomplete)' : ''}`);
+    return result.kind === 'conflict' || result.incomplete ? 1 : 0;
+  }
   if (positionals[0] === 'budget-run') {
     if (!values.run || !values.organization || !values.injection || !values['queue-directory'] ||
         !values['state-output'] || !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {

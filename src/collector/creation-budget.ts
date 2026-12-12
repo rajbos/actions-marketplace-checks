@@ -154,9 +154,9 @@ export class CreationBudget {
     }));
   }
 
-  async snapshot(): Promise<Array<{ name: string; state: 'pending' | 'created'; failed: boolean }>> {
+  async snapshot(): Promise<Array<{ name: string; token: string; state: 'pending' | 'created'; failed: boolean }>> {
     return this.update((ledger) => ({
-      result: ledger.entries.map(({ name, state, failed }) => ({ name, state, failed })), write: false,
+      result: ledger.entries.map(({ name, token, state, failed }) => ({ name, token, state, failed })), write: false,
     }));
   }
 }

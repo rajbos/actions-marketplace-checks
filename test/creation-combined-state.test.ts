@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import { runCreationWorkflowCli } from '../src/collector/creation-workflow-cli.js';
+import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storage.js';
+import type { BlobTransport } from '../src/collector/blob-storage.js';
+
+test('combined status and queue updates survive conflicts and replay without duplicating events', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'creation-combined-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const status = join(root, 'status.json'), queue = join(root, 'queue.json');
+  const marketplace = join(root, 'marketplace.json');
+  await writeFile(status, '[{"name":"o_existing","stars":1}]');
+  await writeFile(queue, '[{"owner":"o","name":"b","timesFailed":2,"extra":true}]');
+  await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/b"}]');
+  const records = new Map<string, { data: string; version: number }>();
+  let conflict = false, loseResponse = false;
+  const transport: BlobTransport = async (request) => {
+    const key = new URL(request.url).pathname;
+    const prior = records.get(key);
+    if (request.method === 'GET') return !prior ? { status: 404 }
+      : { status: 200, etag: `"${prior.version}"`, body: Readable.from([prior.data]) };
+    let data = '';
+    for await (const chunk of request.body!) data += chunk.toString();
+    if (!prior ? request.headers?.['If-None-Match'] !== '*' : request.headers?.['If-Match'] !== `"${prior.version}"`) {
+      return { status: 412 };
+    }
+    if (key.endsWith('/state-fixture.json') && conflict && prior) {
+      conflict = false;
+      const state = JSON.parse(prior.data);
+      state.status[0].stars = 2;
+      state.failures[0].timesFailed = 3;
+      state.custom = { keep: true };
+      records.set(key, { data: JSON.stringify(state), version: prior.version + 1 });
+      return { status: 412 };
+    }
+    records.set(key, { data, version: (prior?.version ?? 0) + 1 });
+    if (key.endsWith('/state-fixture.json') && loseResponse) {
+      loseResponse = false;
+      throw new Error('fixture lost response');
+    }
+    return { status: 201 };
+  };
+  const storage = () => new ConditionalBlobStorage(transport);
+  const env = { BLOB_SAS_TOKEN: 'https://storage.example.test/container?sig=fixture' };
+  const now = () => new Date('2026-03-01T12:00:00Z');
+  const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
+    now, report: () => {}, stoppedReason: () => null,
+    async create(upstream) { return upstream.repo === 'a'
+      ? { kind: 'success' as const } : { kind: 'error' as const, message: 'ambiguous fixture' }; },
+  });
+  const call = (args: string[]) => runCreationWorkflowCli(args, env, runtime, now, storage);
+  const confirmations = ['--confirm-blob-read', '--confirm-blob-write'];
+  await call(['prepare-auto', '--status', status, '--marketplace', marketplace, '--work', root, '--chunks', '2']);
+  const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
+  await call(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
+    '--budget-blob', 'budget-fixture.json', '--queue', queue, ...confirmations]);
+  await call(['state-init', '--status', status, '--queue', queue, '--state-blob', 'state-fixture.json', ...confirmations]);
+  assert.equal(await call(['budget-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
+    '--queue-directory', root, '--state-output', join(root, 'snapshot.json'), ...confirmations]), 1);
+  const apply = ['state-apply', '--run', run, '--organization', 'example', '--state-blob', 'state-fixture.json', ...confirmations];
+  conflict = true;
+  loseResponse = true;
+  await assert.rejects(call(apply), /outcome may be unknown/);
+  assert.equal(await call(apply), 1);
+  const state = JSON.parse(records.get('/container/status/state-fixture.json')!.data);
+  assert.deepEqual(state.status, [{ name: 'o_existing', stars: 2 }, { name: 'o_a', dependabot: null, owner: 'o' }]);
+  assert.deepEqual(state.failures, [{ owner: 'o', name: 'b', timesFailed: 4, extra: true }]);
+  assert.deepEqual(state.custom, { keep: true });
+  assert.equal(state.appliedEvents.length, 2);
+  assert.equal(await call(apply), 1);
+  assert.equal(JSON.parse(records.get('/container/status/state-fixture.json')!.data).failures[0].timesFailed, 4);
+  const missingQueue = join(root, 'missing-queue.json');
+  await writeFile(missingQueue, '[]');
+  await call(['state-init', '--status', status, '--queue', missingQueue, '--state-blob', 'conflict-fixture.json', ...confirmations]);
+  const prior = records.get('/container/status/conflict-fixture.json')!.data;
+  await assert.rejects(call(['state-apply', '--run', run, '--organization', 'example',
+    '--state-blob', 'conflict-fixture.json', ...confirmations]), /failure queue conflict/);
+  assert.equal(records.get('/container/status/conflict-fixture.json')!.data, prior);
+});

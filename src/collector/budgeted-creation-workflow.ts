@@ -7,7 +7,8 @@ import { ConditionalBlobStorage } from './conditional-blob-storage.js';
 import { hashFile, readRunManifest, withCollectorRunLock } from './local-collector-run.js';
 import { runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
 import { canonicalPath, withLocalFileLocks } from './local-file-lock.js';
-import { isFailedMirrorCreation } from './marketplace-mirror-creation.js';
+import { isFailedMirrorCreation, type FailedMirrorCreation } from './marketplace-mirror-creation.js';
+import type { CollectorAction } from './contracts.js';
 import { readCollectorStatus, readJsonArray } from './status-reader.js';
 import { writeJsonValue } from './status-file.js';
 
@@ -105,6 +106,22 @@ async function budgetForRun(options: {
   const allowed = new Set(run.chunks.flatMap((chunk) => chunk.names.map((name) => name.toLowerCase())));
   const budget = new CreationBudget(options.storage, options.sasUrl, binding.fileName, binding, allowed);
   return { budget, binding, run };
+}
+
+export async function readCreationBudgetSnapshot(options: {
+  runDirectory: string; organization: string; storage: ConditionalBlobStorage; sasUrl: string;
+}): Promise<{
+  runId: string; baseline: CollectorAction[]; failures: FailedMirrorCreation[];
+  entries: Awaited<ReturnType<CreationBudget['snapshot']>>;
+  assigned: string[];
+}> {
+  const { budget, binding, run } = await budgetForRun(options);
+  const [baseline, failures, entries] = await Promise.all([
+    readCollectorStatus(join(options.runDirectory, 'baseline.json')),
+    readJsonArray(join(options.runDirectory, 'failure-baseline.json'), isFailedMirrorCreation),
+    budget.snapshot(),
+  ]);
+  return { runId: binding.runId, baseline, failures, entries, assigned: run.chunks.flatMap((chunk) => chunk.names) };
 }
 
 export async function exportCreationBudgetState(options: {
