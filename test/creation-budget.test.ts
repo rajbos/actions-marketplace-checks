@@ -138,3 +138,42 @@ test('successful budgeted chunks persist both the reservation and status artifac
   assert.equal(await runCreationWorkflowCli(['consolidate', '--run', run, '--status', status], env, runtime, now, blob.storage), 0);
   assert.equal(JSON.parse(await readFile(status, 'utf8'))[0].name, 'o_a');
 });
+
+test('budget-run always exports recoverable state after a partial failure', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'creation-budget-always-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const status = join(root, 'status-fixture.json'), marketplace = join(root, 'marketplace-fixture.json');
+  const names = join(root, 'names-fixture.json'), queue = join(root, 'queue-baseline.json');
+  await writeFile(status, '[]');
+  await writeFile(marketplace, '[{"repoUrl":"o/a"},{"repoUrl":"o/b"}]');
+  await writeFile(names, '["o_a","o_b"]');
+  await writeFile(queue, '[]');
+  let created = 0;
+  const now = () => new Date('2026-03-01T12:00:00Z');
+  const runtime: Parameters<typeof runCreationWorkflowCli>[2] = async () => ({
+    now, report: () => {}, stoppedReason: () => null,
+    async create() { created++; return { kind: 'error' as const, message: 'ambiguous fixture' }; },
+  });
+  const blob = memoryBlob(), env = { BLOB_SAS_TOKEN: sas };
+  await runCreationWorkflowCli(['prepare', '--status', status, '--marketplace', marketplace,
+    '--names', names, '--work', root, '--chunks', '2'], env, runtime, now, blob.storage);
+  const run = join(root, (await readdir(root)).find((name) => name.startsWith('creation-run-'))!);
+  await runCreationWorkflowCli(['budget-init', '--run', run, '--organization', 'example', '--limit', '2',
+    '--budget-blob', 'budget-fixture.json', '--queue', queue, '--confirm-blob-read', '--confirm-blob-write'],
+  env, runtime, now, blob.storage);
+  const occupied = join(root, 'occupied.json');
+  await writeFile(occupied, '{"unchanged":true}');
+  await assert.rejects(runCreationWorkflowCli(['budget-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
+    '--queue-directory', root, '--state-output', occupied, '--confirm-blob-read', '--confirm-blob-write'],
+  env, runtime, now, blob.storage), /new file/);
+  assert.equal(created, 0);
+  const output = join(root, 'state.json');
+  assert.equal(await runCreationWorkflowCli(['budget-run', '--run', run, '--organization', 'example', '--injection', 'fixture',
+    '--queue-directory', root, '--state-output', output, '--confirm-blob-read', '--confirm-blob-write'],
+  env, runtime, now, blob.storage), 1);
+  const snapshot = JSON.parse(await readFile(output, 'utf8'));
+  assert.deepEqual(snapshot.failures, [{ owner: 'o', name: 'a', timesFailed: 0 }]);
+  assert.equal(snapshot.unresolved, 1);
+  assert.equal(snapshot.unattempted, 1);
+  assert.equal(created, 1);
+});

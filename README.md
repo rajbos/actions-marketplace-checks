@@ -276,8 +276,10 @@ idempotently in the same conditional ledger, and `budget-failures` exports a
 point-in-time event snapshot with stable IDs. It is not a legacy failure queue
 and may omit in-flight attempts. `budget-state` materializes status and queue
 together from one ledger read and the captured baselines, reporting unresolved
-and unattempted targets. It is a point-in-time artifact, not a merge with
-external writers. Atomic publication to the existing separate status and queue
+and unattempted targets. `budget-run` processes local chunks and attempts the
+same state export even after a chunk fails. It is a point-in-time artifact, not
+a merge with external writers; a failed export requires recovery from the
+ledger. Atomic publication to the existing separate status and queue
 blobs remains unresolved. Local run locks do not coordinate different hosts.
 No production workflow uses these stages.
 The experimental mirror update runner writes chunk status and summaries, but

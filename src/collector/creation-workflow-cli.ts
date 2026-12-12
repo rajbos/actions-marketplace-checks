@@ -5,7 +5,7 @@ import { createCompleteMirrorCreator } from './complete-mirror-creator.js';
 import { createEnvironmentClient } from './environment-client.js';
 import { createBlobTransport } from './blob-transport.js';
 import { ConditionalBlobStorage } from './conditional-blob-storage.js';
-import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk } from './budgeted-creation-workflow.js';
+import { exportCreationBudgetFailures, exportCreationBudgetState, initializeCreationBudget, runBudgetedCreationChunk, runBudgetedCreationWorkflow } from './budgeted-creation-workflow.js';
 import { consolidateLocalCollectorRun, readRunManifest } from './local-collector-run.js';
 import { runCoordinatedMarketplaceMirrorCreation } from './local-coordinated-mirrors.js';
 import { prepareLocalCreationWorkflow, runLocalCreationWorkflowChunk } from './local-creation-workflow.js';
@@ -42,10 +42,24 @@ export async function runCreationWorkflowCli(
       'confirm-blob-write': { type: 'boolean', default: false },
       'failures-output': { type: 'string' },
       'state-output': { type: 'string' },
+      'queue-directory': { type: 'string' },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected run, prepare, chunk or consolidate');
   const report = (message: string) => console.log(message);
+  if (positionals[0] === 'budget-run') {
+    if (!values.run || !values.organization || !values.injection || !values['queue-directory'] ||
+        !values['state-output'] || !values['confirm-blob-read'] || !values['confirm-blob-write'] || !env.BLOB_SAS_TOKEN) {
+      throw new Error('Budgeted run requires --run, --organization, --injection, --queue-directory, --state-output, blob confirmations and BLOB_SAS_TOKEN');
+    }
+    const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
+    const result = await runBudgetedCreationWorkflow({
+      runDirectory: values.run, organization: values.organization, queueDirectory: values['queue-directory'],
+      outputPath: values['state-output'], storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN,
+    }, dependencies);
+    report(`Creation run ${result.incomplete ? 'incomplete' : 'complete'}; state SHA-256 ${result.snapshot.sha256}`);
+    return result.incomplete ? 1 : 0;
+  }
   if (positionals[0] === 'budget-state') {
     if (!values.run || !values.organization || !values['state-output'] ||
         !values['confirm-blob-read'] || !env.BLOB_SAS_TOKEN) {

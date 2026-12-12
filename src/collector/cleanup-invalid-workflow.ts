@@ -127,20 +127,22 @@ export async function executeInvalidCleanup(options: {
           throw new Error(`Cleanup target changed since preparation: ${target.name}`);
         }
       }
+      let failed = false;
       let failure: unknown;
       let exitCode = 1;
       try {
         exitCode = await runCleanupAllCli(['execute', '--plan', planPath, '--sha256', options.planHash,
           '--confirm-owner', options.owner, '--all-writers-stopped', '--journal', journalPath, '--execute'], options.env, factory);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
+        if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') throw error;
+        failed = true;
         failure = error;
       }
       try {
         let journal: Buffer;
         try { journal = await readFile(journalPath); }
         catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT' && failure !== undefined) throw failure;
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT' && failed) throw failure;
           throw error;
         }
         const outcome = confirmedCleanupTargets(planBytes, journal, options.planHash);
@@ -151,10 +153,10 @@ export async function executeInvalidCleanup(options: {
         if (options.afterReconcile) await options.afterReconcile({ planBytes, journalBytes: journal, baselinePath });
         if (outcome.incomplete) exitCode = 1;
       } catch (error) {
-        if (failure !== undefined && error !== failure) throw new AggregateError([failure, error], 'Cleanup and status reconciliation failed');
+        if (failed && error !== failure) throw new AggregateError([failure, error], 'Cleanup and status reconciliation failed');
         throw error;
       }
-      if (failure !== undefined) throw failure;
+      if (failed) throw failure;
       return manifest.notVisible ? 1 : exitCode;
     });
   });

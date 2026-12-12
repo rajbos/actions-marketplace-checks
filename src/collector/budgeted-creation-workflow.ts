@@ -183,3 +183,49 @@ export async function exportCreationBudgetFailures(options: {
   await writeFile(output, bytes, { flag: 'wx', mode: 0o600 });
   return { count: failures.length, sha256: cleanupPlanHash(bytes) };
 }
+
+export async function runBudgetedCreationWorkflow(options: {
+  runDirectory: string; organization: string; queueDirectory: string; outputPath: string;
+  storage: ConditionalBlobStorage; sasUrl: string;
+}, dependencies: Dependencies): Promise<{ incomplete: boolean; snapshot: Awaited<ReturnType<typeof exportCreationBudgetState>> }> {
+  const { run } = await budgetForRun(options);
+  const runDirectory = await canonicalPath(options.runDirectory);
+  const queueDirectory = await canonicalPath(options.queueDirectory);
+  if (!(await stat(queueDirectory)).isDirectory()) throw new Error('Creation queue path is not a directory');
+  const rel = relative(runDirectory, queueDirectory);
+  if (!rel || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`))) {
+    throw new Error('Creation queues must be outside the run directory');
+  }
+  const output = await canonicalPath(options.outputPath);
+  const outputRel = relative(runDirectory, output);
+  if (!outputRel || (!isAbsolute(outputRel) && outputRel !== '..' && !outputRel.startsWith(`..${sep}`)) ||
+      await exists(output)) throw new Error('Creation state output must be a new file outside the run directory');
+  const queues = run.chunks.map((chunk) => join(queueDirectory, `creation-${run.runId}-${chunk.id}.json`));
+  const key = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+  if (queues.some((path) => key(path) === key(output)) || (await Promise.all(queues.map(exists))).some(Boolean)) {
+    throw new Error('Creation queue paths must be new and distinct from the state output');
+  }
+  let incomplete = false;
+  let failed = false;
+  let failure: unknown;
+  try {
+    for (const chunk of run.chunks) {
+      const result = await runBudgetedCreationChunk({
+        ...options, id: chunk.id, queuePath: queues[chunk.id]!,
+      }, dependencies);
+      if (!result.complete) { incomplete = true; break; }
+    }
+  } catch (error) {
+    incomplete = true;
+    failed = true;
+    failure = error;
+  }
+  let snapshot: Awaited<ReturnType<typeof exportCreationBudgetState>>;
+  try { snapshot = await exportCreationBudgetState(options); }
+  catch (error) {
+    if (failed) throw new AggregateError([failure, error], 'Creation run and state export failed');
+    throw error;
+  }
+  if (failed) throw failure;
+  return { incomplete: incomplete || !!snapshot.unresolved || !!snapshot.unattempted, snapshot };
+}
