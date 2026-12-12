@@ -85,7 +85,7 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 | `ai-description-generation.yml` / `ai-description-generation.ps1` | Local model runner; shared status coordination and workflow integration incomplete. |
 | `api-upsert.yml` / `api-upsert.ps1` and Node uploader | Local collector can invoke an injected conditional API client with its verified baseline; deployed backend and production workflow integration incomplete. |
 | `dependabot-updates.yml` / `dependabot-updates.ps1` | Local Dependabot runner with same-filesystem status locking; production workflow and blob integration incomplete. |
-| `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner with same-filesystem status locking; production workflow and blob integration incomplete. |
+| `ossf-scan.yml` / `ossf-scan.ps1` | Local scorecard scanner and experimental conditional blob stages; production workflow integration incomplete. |
 | `environment-state.yml` / `environment-state.ps1` | No TypeScript workflow replacement. |
 | `report.yml` / `report.ps1` | No TypeScript workflow replacement. |
 | `semver-check.yml` / `semver-check.ps1` | No TypeScript workflow replacement. |
@@ -179,7 +179,13 @@ provides distributed coordination; do not use them against production inputs
 before migration and integration are verified.
 The experimental `ossf:scan` command uses the scorecard API and a local
 status lock. Unlike the PowerShell scanner, it fails on unexpected HTTP errors
-instead of recording a successful check; it has no production blob integration.
+instead of recording a successful check. `ossf:workflow` adds separate
+`prepare`, `scan`, and `consolidate` stages for conditional blob storage using
+`COLLECTOR_BLOB_SAS_URL`. It stores the baseline and proposal with hashes,
+re-reads and merges on write conflicts, and reports a partial scan as a failure
+even when its completed observations are saved. A terminated process may leave
+unverified artifacts that must not be consolidated. Other unconditional
+writers can still overwrite results; no production workflow uses these stages.
 The experimental `dependabot:run` command can enable alerts on real mirrors and
 uses the local status lock. It retains the PowerShell alert check's first-100
 limit and its `TimeSpan.Hours` freshness behavior (valid prior statuses are

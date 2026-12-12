@@ -14,6 +14,7 @@
     "dependabot:run": "node dist/src/collector/dependabot-cli.js",
     "mirror:workflow": "node dist/src/collector/mirror-workflow-cli.js",
     "ossf:scan": "node dist/src/collector/ossf-scan-cli.js",
+    "ossf:workflow": "node dist/src/collector/scorecard-workflow-cli.js",
     "test": "pnpm build && node --test dist/test/*.test.js"
   },
   "dependencies": {
