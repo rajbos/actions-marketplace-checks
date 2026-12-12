@@ -35,12 +35,15 @@ export async function withStatusLock<T>(statusPath: string, operation: (resolved
   }
 }
 
-interface RunManifest {
+export interface RunManifest {
   version: 1 | 2;
   runId: string;
   baselineHash: string;
   marketplaceHash: string;
   preparedHash?: string;
+  mode?: 'direct' | 'chunked';
+  limit?: number;
+  mirrorOrganization?: string;
   chunks: Array<{ id: number; names: string[] }>;
 }
 
@@ -66,6 +69,25 @@ function isRunManifest(value: unknown): value is RunManifest {
   });
 }
 
+export async function readRunManifest(runDirectory: string): Promise<RunManifest> {
+  const manifest: unknown = JSON.parse(await readFile(join(runDirectory, 'run.json'), 'utf8'));
+  if (!isRunManifest(manifest)) throw new Error('Invalid collector run manifest');
+  return manifest;
+}
+
+export async function withCollectorRunLock<T>(runDirectory: string, operation: (resolvedRun: string) => Promise<T>): Promise<T> {
+  const resolvedRun = await realpath(runDirectory);
+  const lockPath = join(resolvedRun, '.consolidate.lock');
+  const lock = await open(lockPath, 'wx', 0o600);
+  try {
+    await lock.writeFile(randomUUID(), 'utf8');
+    return await operation(resolvedRun);
+  } finally {
+    try { await lock.close(); }
+    finally { await rm(lockPath); }
+  }
+}
+
 export async function consolidateLocalCollectorRun(
   runDirectory: string, statusPath: string, report: (message: string) => void,
   api?: { client: ConditionalActionClient; maxWrites: number },
@@ -73,24 +95,14 @@ export async function consolidateLocalCollectorRun(
   if (api && (!Number.isSafeInteger(api.maxWrites) || api.maxWrites < 0)) {
     throw new RangeError('Invalid conditional upload limit');
   }
-  const resolvedRun = await realpath(runDirectory);
-  const lockPath = join(resolvedRun, '.consolidate.lock');
-  const lock = await open(lockPath, 'wx', 0o600);
-  try {
-    await lock.writeFile(randomUUID(), 'utf8');
-    return await consolidateUnlocked(resolvedRun, statusPath, report, api);
-  } finally {
-    try { await lock.close(); }
-    finally { await rm(lockPath); }
-  }
+  return withCollectorRunLock(runDirectory, (resolvedRun) => consolidateUnlocked(resolvedRun, statusPath, report, api));
 }
 
 async function consolidateUnlocked(
   runDirectory: string, statusPath: string, report: (message: string) => void,
   api?: { client: ConditionalActionClient; maxWrites: number },
 ): Promise<{ consolidated: number; incomplete: boolean; api?: ConditionalBatchResult }> {
-  const manifest: unknown = JSON.parse(await readFile(join(runDirectory, 'run.json'), 'utf8'));
-  if (!isRunManifest(manifest)) throw new Error('Invalid collector run manifest');
+  const manifest = await readRunManifest(runDirectory);
   const verifyDirectory = await mkdtemp(join(runDirectory, 'verify-'));
   try {
     const baselinePath = join(verifyDirectory, 'baseline.json');

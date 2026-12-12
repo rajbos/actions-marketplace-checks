@@ -4,7 +4,7 @@ import { createEnvironmentClient } from './environment-client.js';
 import { DependentLookup } from './dependents.js';
 import { createDependentTransport } from './dependent-transport.js';
 import { consolidateLocalCollectorRun } from './local-collector-run.js';
-import { runLocalCollectorWorkflow } from './local-collector-workflow.js';
+import { prepareLocalCollectorWorkflow, runLocalCollectorChunk, runLocalCollectorWorkflow } from './local-collector-workflow.js';
 import { createInstalledTrivyScanner } from './trivy-factory.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
 
@@ -29,18 +29,32 @@ export async function runWorkflowCli(
     args, strict: true, allowPositionals: true, options: {
       status: { type: 'string' }, marketplace: { type: 'string' }, work: { type: 'string' },
       organization: { type: 'string' }, limit: { type: 'string' }, mode: { type: 'string' },
-      chunks: { type: 'string' }, run: { type: 'string' },
+      chunks: { type: 'string' }, chunk: { type: 'string' }, run: { type: 'string' },
     },
   });
   const report = (message: string) => console.log(message);
-  if (positionals.length !== 1 || !values.status) throw new Error('Expected collect or consolidate with --status');
+  if (positionals.length !== 1) throw new Error('Expected collect, prepare, chunk or consolidate');
   if (positionals[0] === 'consolidate') {
-    if (!values.run) throw new Error('Consolidate requires --run');
+    if (!values.run || !values.status) throw new Error('Consolidate requires --run and --status');
     const result = await consolidateLocalCollectorRun(values.run, values.status, report);
     report(`Consolidated ${result.consolidated} chunks${result.incomplete ? ' (incomplete)' : ''}`);
     return result.incomplete ? 1 : 0;
   }
-  if (positionals[0] !== 'collect' || !values.marketplace || !values.work || !values.organization ||
+  if (positionals[0] === 'chunk') {
+    if (!values.run || values.chunk === undefined || !/^\d+$/.test(values.chunk) ||
+        !Number.isSafeInteger(Number(values.chunk))) throw new Error('Chunk requires --run and numeric --chunk');
+    const now = () => new Date();
+    const runtime = await runtimeFactory(env, now, report);
+    try {
+      const artifact = await runLocalCollectorChunk(values.run, Number(values.chunk), async () => runtime.dependencies, report);
+      report(`Collector chunk ${artifact.id}${artifact.complete ? ' complete' : ' incomplete'}`);
+      return artifact.complete ? 0 : 1;
+    } finally {
+      await runtime.close();
+    }
+  }
+  if (!['collect', 'prepare'].includes(positionals[0]!) || !values.status ||
+      !values.marketplace || !values.work || !values.organization ||
       !values.limit || !/^\d+$/.test(values.limit) || !Number.isSafeInteger(Number(values.limit)) ||
       !values.mode || !['direct', 'chunked'].includes(values.mode) ||
       !values.chunks || !/^[1-9]\d*$/.test(values.chunks) || !Number.isSafeInteger(Number(values.chunks))) {
@@ -50,11 +64,17 @@ export async function runWorkflowCli(
   const runtime = await runtimeFactory(env, now, report);
   try {
     const deps = runtime.dependencies;
-    const result = await runLocalCollectorWorkflow({
+    const options = {
       statusPath: values.status, marketplacePath: values.marketplace, workDirectory: values.work,
       mirrorOrganization: values.organization, limit: Number(values.limit),
-      mode: values.mode === 'direct' ? 'direct' : 'chunked', numberOfChunks: Number(values.chunks),
-    }, async () => deps, deps);
+      mode: values.mode === 'direct' ? 'direct' as const : 'chunked' as const, numberOfChunks: Number(values.chunks),
+    };
+    if (positionals[0] === 'prepare') {
+      const prepared = await prepareLocalCollectorWorkflow(options, deps, deps);
+      report(`Collector run ${prepared.runId} artifacts: ${prepared.runDirectory}; ${prepared.chunks} chunks`);
+      return 0;
+    }
+    const result = await runLocalCollectorWorkflow(options, async () => deps, deps);
     report(`Collector run ${result.runId} artifacts: ${result.runDirectory}`);
     return result.incomplete ? 1 : 0;
   } finally {

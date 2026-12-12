@@ -99,15 +99,17 @@ experimental TypeScript path exists, not that it is enabled or fully equivalent.
 `validate-npm-install.yml` and `typescript-collector-tests.yml` do not invoke a
 PowerShell entrypoint. This inventory does not imply live integration parity.
 
-The local collector workflow CLI supports direct and chunked runs and a separate
-recovery consolidation command. It snapshots inputs and checks per-chunk hashes
+The local collector workflow CLI supports direct and chunked runs, separate
+`prepare`, `chunk`, and recovery `consolidate` commands. It snapshots inputs and checks per-chunk hashes
 and run identifiers before merging; incomplete chunks remain visible. An
 injected conditional API client receives only this run's collected changes,
 and is skipped if artifacts are incomplete; the CLI does not enable API uploads.
 Marketplace preparation is captured and hashed before selection; consolidation
 includes its additions and unselected changes as well as chunk updates.
-Chunks execute sequentially in one process, not as independent jobs. Locks are exclusive files on the same
-filesystem, not distributed locks: other writers
+The combined command runs chunks sequentially. Independent chunk invocations
+share a run lock with consolidation and fail immediately if it is held; they
+cannot run concurrently and callers must retry them. Locks are exclusive files
+on the same filesystem, not distributed locks: other writers
 must use the same lock, and a lock left by a terminated process requires manual
 inspection. The collection command can make real GitHub calls and run scanners;
 use only fixture inputs and mocked dependencies until cutover is approved.
