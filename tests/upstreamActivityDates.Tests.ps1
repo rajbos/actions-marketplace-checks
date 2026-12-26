@@ -79,6 +79,25 @@ Describe "Get-UpstreamActivityDates" {
     }
 }
 
+Describe "Get-UpstreamActivityDates with partial errors" {
+    BeforeAll {
+        $script:data = New-RepoData -head (New-Commit "2026-12-23T10:00:00Z") -tags @($null, (New-Tag "v1.0.0" (New-Commit "2020-01-01T00:00:00Z")))
+    }
+
+    It "Keeps the commit date but reports no tag when <case>" -ForEach @(
+        @{ case = "a tag node failed"; path = @("r0", "refs", "nodes", 0) }
+        @{ case = "the error names no field"; path = @("r0") }
+    ) {
+        $dates = Get-UpstreamActivityDates -repoData $data -errors @([PSCustomObject]@{ path = $path })
+        @($dates.Keys) | Should -Be @("last_commit_at")
+    }
+
+    It "Still reports the tag when an unrelated field failed" {
+        $dates = Get-UpstreamActivityDates -repoData $data -errors @([PSCustomObject]@{ path = @("r0", "fundingLinks") })
+        $dates.latest_tag_name | Should -Be "v1.0.0"
+    }
+}
+
 Describe "Set-RepoInfoActivityDates" {
     It "Never touches stored values when the lookup returned nothing" {
         $repoInfo = [PSCustomObject]@{ last_commit_at = "a"; latest_tag_name = "v1"; latest_tag_at = "b" }
@@ -121,6 +140,13 @@ Describe "GetRepoInfo REST fallback" {
         $result[2] | Should -Be "u"
         $result[3] | Should -BeNullOrEmpty
         $result[7] | Should -Be $failed
+    }
+
+    It "Flags a release lookup without any response as failed" {
+        Mock ApiCall { @{ Data = [PSCustomObject]@{ archived = $false; disabled = $false; updated_at = "u" }; ETag = "e" } } -ParameterFilter { $url -notmatch "releases" }
+        Mock ApiCall { $null } -ParameterFilter { $url -match "releases" }
+
+        (GetRepoInfo -owner "o" -repo "r" -accessToken "t" -startTime (Get-Date))[7] | Should -Be $true
     }
 }
 

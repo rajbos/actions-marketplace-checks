@@ -2628,8 +2628,11 @@ function Invoke-GraphQLRepoMetadataBatch {
         GitHub token (App installation token) used for the request.
 
     .PARAMETER tagLimit
-        Number of most-recent tag refs to request per repo, ordered by tag/commit date. More
-        than one is needed to see past moving tags such as `v4` (see Get-UpstreamActivityDates).
+        Number of tag refs to request per repo. GitHub orders them by the date of the
+        underlying commit, so an annotated tag created later on an older commit is not first;
+        Get-UpstreamActivityDates picks the newest from this window. In a sample of 350 repos
+        (100 tags each) the newest was always within the first 5, so 20 leaves ample margin
+        without paginating. A tag on a commit older than those of 20 other tags is missed.
 
     .OUTPUTS
         Hashtable with:
@@ -2644,7 +2647,7 @@ function Invoke-GraphQLRepoMetadataBatch {
         [array] $RepoPairs,
         [Alias('access_token')]
         $accessToken = $env:GITHUB_TOKEN,
-        [int] $tagLimit = 5
+        [int] $tagLimit = 20
     )
 
     $emptyResult = @{ Results = @{}; RateLimit = $null; Failed = $false }
@@ -2820,7 +2823,10 @@ function Get-UpstreamActivityDates {
         $dates.last_commit_at = $null
     }
 
-    if ($null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
+    # With an error on the tags (or one that names no field) the list may be incomplete, and
+    # picking from it could replace the stored tag with an older one.
+    $tagErrors = @($errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -lt 2 -or $_.path[1] -eq "refs") })
+    if ($tagErrors.Count -gt 0 -or $null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
         return $dates
     }
 

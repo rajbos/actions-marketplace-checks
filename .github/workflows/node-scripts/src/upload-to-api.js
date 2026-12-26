@@ -427,6 +427,15 @@ function canUploadWithoutDependentLoss(action, existingListAvailable) {
 }
 
 /**
+ * Without the existing API records there is nothing to carry activity fields over
+ * from, so only candidates that have collected all of them (null included) are safe.
+ */
+function canUploadWithoutActivityLoss(action, existingListAvailable) {
+  return existingListAvailable ||
+    ACTIVITY_FIELDS.every(field => action.repoInfo?.[field] !== undefined);
+}
+
+/**
  * Checks if an action needs to be updated based on repoInfo.updated_at comparison
  * (or, failing that, whether the append-only immutableReleaseObservations history,
  * the derived immutableReleaseCoverage, the immutable-release policy fields,
@@ -530,7 +539,8 @@ function buildActionData(action, existingAction = null) {
   if (action.aiDescription) actionData.aiDescription = action.aiDescription;
   if (action.aiDescriptionGeneratedAt) actionData.aiDescriptionGeneratedAt = action.aiDescriptionGeneratedAt;
   if (action.aiDescriptionModel) actionData.aiDescriptionModel = action.aiDescriptionModel;
-  if (action.repoInfo) actionData.repoInfo = mergeRepoInfo(action.repoInfo, existingAction?.repoInfo);
+  const repoInfo = mergeRepoInfo(action.repoInfo, existingAction?.repoInfo);
+  if (action.repoInfo || Object.keys(repoInfo).length > 0) actionData.repoInfo = repoInfo;
   if (action.tagInfo) actionData.tagInfo = action.tagInfo;
   if (action.releaseInfo) actionData.releaseInfo = action.releaseInfo;
   if (action.forkFound !== undefined) actionData.forkFound = action.forkFound;
@@ -724,6 +734,12 @@ async function uploadActions() {
       results.push({ success: false, action: key, error });
       continue;
     }
+    if (!canUploadWithoutActivityLoss(action, existingListAvailable)) {
+      const error = 'Cannot preserve existing activity dates because the API action list is unavailable';
+      console.error('  ✗ Failed: [' + key + '] ' + error);
+      results.push({ success: false, action: key, error });
+      continue;
+    }
 
     // Build the action data for the API outside try block so it's accessible in catch
     const actionData = buildActionData(action, existing);
@@ -884,6 +900,7 @@ module.exports = {
   trimReleaseInfoToLatest,
   needsUpdate,
   canUploadWithoutDependentLoss,
+  canUploadWithoutActivityLoss,
   isValidAction,
   buildActionData
 };

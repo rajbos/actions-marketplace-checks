@@ -334,8 +334,9 @@ function GetRepoInfo {
     $releaseUrl = "/repos/$owner/$repo/releases/latest"
     $releaseResponse = ApiCall -method GET -url $releaseUrl -hideFailedCall $true -returnErrorInfo $true -access_token $accessToken
     $latestReleaseDate = $null
-    # A 404 means the repo has no releases; any other error means we do not know
-    $releaseLookupFailed = $releaseResponse -is [hashtable] -and $releaseResponse.Error -and $releaseResponse.StatusCode -ne 404
+    # A 404 means the repo has no releases; any other error means we do not know. ApiCall also
+    # returns $null when it runs out of retries or stops on a rate limit.
+    $releaseLookupFailed = $null -eq $releaseResponse -or ($releaseResponse -is [hashtable] -and $releaseResponse.Error -and $releaseResponse.StatusCode -ne 404)
     if (-not ($releaseResponse -is [hashtable] -and $releaseResponse.Error)) {
         $latestReleaseDate = $releaseResponse.published_at
     }
