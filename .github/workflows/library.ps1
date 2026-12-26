@@ -2745,6 +2745,9 @@ function Invoke-GraphQLRepoMetadataBatch {
     # Map per-alias errors (missing/renamed repos come back as data.<alias> = null with a
     # matching entry in the top-level errors array whose path[0] is the alias)
     $errorsByAlias = @{}
+    # Errors without a path could affect any repo, so every result gets them. Otherwise a value
+    # missing because of such an error would look like it is confirmed to be absent upstream.
+    $pathlessErrors = @($response.errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -eq 0) })
     if ($null -ne $response.errors) {
         foreach ($err in $response.errors) {
             if ($null -ne $err.path -and $err.path.Count -gt 0) {
@@ -2764,7 +2767,7 @@ function Invoke-GraphQLRepoMetadataBatch {
         $repoErrors = @(if ($errorsByAlias.ContainsKey($alias)) { $errorsByAlias[$alias] })
 
         if ($null -eq $repoData -and $repoErrors.type -notcontains "NOT_FOUND") {
-            Write-Host "GraphQL returned no data for [$($pair.Owner)/$($pair.Repo)] without reporting it as not found: $($repoErrors.message -join '; ')"
+            Write-Host "GraphQL returned no data for [$($pair.Owner)/$($pair.Repo)] without reporting it as not found: $((@($repoErrors) + $pathlessErrors).message -join '; ')"
             continue
         }
 
@@ -2774,7 +2777,7 @@ function Invoke-GraphQLRepoMetadataBatch {
             Name = $pair.Name
             Data = $repoData
             NotFound = ($null -eq $repoData)
-            Errors = $repoErrors
+            Errors = @($repoErrors) + $pathlessErrors
         }
     }
 

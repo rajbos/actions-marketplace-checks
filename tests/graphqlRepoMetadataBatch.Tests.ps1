@@ -173,6 +173,22 @@ Describe "Invoke-GraphQLRepoMetadataBatch" {
             $result.Results["b_b"].NotFound | Should -Be $false
         }
 
+        It "Attaches errors without a path to every repo, so missing values stay unknown" {
+            Mock -CommandName Invoke-GraphQLQuery -MockWith {
+                '{"data":{"r0":{"defaultBranchRef":null,"latestRelease":null,"refs":{"nodes":[]}},"r1":null},"errors":[{"type":"NOT_FOUND","message":"Something went wrong"}]}'
+            }
+
+            $pairs = @(@{ Owner = "a"; Repo = "a"; Name = "a_a" }, @{ Owner = "b"; Repo = "b"; Name = "b_b" })
+            $result = Invoke-GraphQLRepoMetadataBatch -RepoPairs $pairs -accessToken "token"
+
+            $entry = $result.Results["a_a"]
+            $entry.Errors.Count | Should -Be 1
+            (Get-UpstreamActivityDates -repoData $entry.Data -errors $entry.Errors).Count | Should -Be 0
+            Test-GraphQLFieldFailed -errors $entry.Errors -field "latestRelease" | Should -Be $true
+            # An error that names no repo is no proof that this one was deleted
+            $result.Results.ContainsKey("b_b") | Should -Be $false
+        }
+
         It "Marks the batch as failed when the response has no data at all" {
             Mock -CommandName Invoke-GraphQLQuery -MockWith { '{"errors":[{"message":"Something went wrong"}]}' }
 
