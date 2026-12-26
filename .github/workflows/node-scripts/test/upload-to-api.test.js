@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const {
+  uploadActions,
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   compareTagStringsDesc,
@@ -551,4 +552,45 @@ test('without the API list only candidates with all activity fields can be uploa
   assert.strictEqual(canUploadWithoutActivityLoss(uncollected, false), false);
   assert.strictEqual(canUploadWithoutActivityLoss({ owner: 'o', name: 'n' }, false), false);
   assert.strictEqual(canUploadWithoutActivityLoss(uncollected, true), true);
+});
+
+test('the reconciliation summary agrees with the upload decision', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const Module = require('node:module');
+
+  const stored = withRepoInfo(activity);
+  const uploads = [];
+  const load = Module._load;
+  // The client package is private and not installed for tests
+  t.mock.method(Module, '_load', function (request, ...rest) {
+    if (request !== '@devops-actions/actions-marketplace-client') return load.call(this, request, ...rest);
+    return {
+      ActionsMarketplaceClient: class {
+        async listActions() { return [stored]; }
+        async upsertAction(action) { uploads.push(action); return { updated: true }; }
+      }
+    };
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-test-'));
+  const file = path.join(dir, 'actions.json');
+  fs.writeFileSync(file, JSON.stringify([{ owner: 'o', name: 'n' }]));
+  const argv = process.argv;
+  process.argv = ['node', 'upload-to-api.js', 'https://example.invalid', 'key', file];
+  const lines = [];
+  const log = t.mock.method(console, 'log', line => lines.push(String(line)));
+  try {
+    await uploadActions();
+  } finally {
+    log.mock.restore();
+    process.argv = argv;
+    fs.rmSync(dir, { recursive: true });
+  }
+
+  const delta = JSON.parse(lines[lines.indexOf('__DELTA_STATS_START__') + 1]);
+  assert.strictEqual(uploads.length, 0);
+  assert.strictEqual(delta.actionsNeedingUpdates, 0);
+  assert.strictEqual(delta.actionsUpToDate, 1);
 });
