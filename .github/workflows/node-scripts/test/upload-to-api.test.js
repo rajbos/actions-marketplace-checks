@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const {
+  uploadActions,
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   compareTagStringsDesc,
@@ -11,7 +12,9 @@ const {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  activityFieldsChanged,
   canUploadWithoutDependentLoss,
+  canUploadWithoutActivityLoss,
   buildActionData
 } = require('../src/upload-to-api');
 
@@ -478,4 +481,116 @@ test('needsUpdate returns true on a policy-only refresh even when repoInfo.updat
     immutableReleaseSummary: 'Enabled; no recent-release coverage available'
   };
   assert.strictEqual(needsUpdate(existing, candidate), true);
+});
+
+const activity = {
+  updated_at: '2026-11-25T00:00:00Z',
+  last_commit_at: '2026-12-23T10:00:00Z',
+  latest_tag_name: 'v1.2.0',
+  latest_tag_at: '2026-12-23T11:00:00Z'
+};
+const withRepoInfo = repoInfo => ({ owner: 'o', name: 'n', repoInfo });
+
+test('needsUpdate uploads new or changed activity fields when updated_at is unchanged', () => {
+  const candidate = withRepoInfo(activity);
+  assert.strictEqual(needsUpdate(withRepoInfo({ updated_at: activity.updated_at }), candidate), true);
+  for (const [field, old] of [
+    ['last_commit_at', '2026-01-01T00:00:00Z'],
+    ['latest_tag_name', 'v1.1.0'],
+    ['latest_tag_at', '2026-01-01T00:00:00Z'],
+    ['latest_tag_at', null]
+  ]) {
+    assert.strictEqual(needsUpdate(withRepoInfo({ ...activity, [field]: old }), candidate), true, field);
+  }
+});
+
+test('activity fields do not cause repeated uploads once stored', () => {
+  for (const repoInfo of [
+    activity,
+    { ...activity, latest_tag_name: null, latest_tag_at: null },
+    { ...activity, last_commit_at: 'not-a-date' },
+    { updated_at: activity.updated_at }
+  ]) {
+    const stored = JSON.parse(JSON.stringify(buildActionData(withRepoInfo(repoInfo))));
+    assert.strictEqual(needsUpdate(stored, buildActionData(withRepoInfo(repoInfo), stored)), false);
+  }
+  const sameInstant = { ...activity, last_commit_at: '2026-12-23T12:00:00.0000000+02:00' };
+  assert.strictEqual(needsUpdate(withRepoInfo(activity), withRepoInfo(sameInstant)), false);
+});
+
+test('missing or null candidate activity values are not a change', () => {
+  const existing = withRepoInfo(activity);
+  assert.strictEqual(needsUpdate(existing, withRepoInfo({ updated_at: activity.updated_at })), false);
+  assert.strictEqual(needsUpdate(existing, withRepoInfo({ ...activity, latest_tag_name: null, latest_tag_at: null })), false);
+  assert.strictEqual(activityFieldsChanged(null, { owner: 'o', name: 'n' }), false);
+});
+
+test('buildActionData keeps stored activity values that the candidate has not collected', () => {
+  const candidate = withRepoInfo({ updated_at: '2026-12-26T00:00:00Z', latest_tag_name: null, latest_tag_at: null });
+  const result = buildActionData(candidate, withRepoInfo(activity)).repoInfo;
+  assert.strictEqual(result.updated_at, '2026-12-26T00:00:00Z');
+  assert.strictEqual(result.last_commit_at, activity.last_commit_at);
+  assert.strictEqual(result.latest_tag_name, null);
+  assert.strictEqual(result.latest_tag_at, null);
+  assert.strictEqual('last_commit_at' in candidate.repoInfo, false);
+  assert.strictEqual('last_commit_at' in buildActionData(candidate, null).repoInfo, false);
+});
+
+test('buildActionData keeps the whole stored repoInfo when the candidate has none', () => {
+  const stored = withRepoInfo({ ...activity, archived: true, disabled: false, latest_release_published_at: '2026-12-01T00:00:00Z' });
+  const result = buildActionData({ owner: 'o', name: 'n' }, stored);
+  assert.deepStrictEqual(result.repoInfo, stored.repoInfo);
+  assert.strictEqual(needsUpdate(stored, result), false);
+  assert.strictEqual('repoInfo' in buildActionData({ owner: 'o', name: 'n' }), false);
+});
+
+test('without the API list only candidates with all activity fields can be uploaded', () => {
+  const nullTags = withRepoInfo({ ...activity, latest_tag_name: null, latest_tag_at: null });
+  const uncollected = withRepoInfo({ updated_at: activity.updated_at });
+  assert.strictEqual(canUploadWithoutActivityLoss(withRepoInfo(activity), false), true);
+  assert.strictEqual(canUploadWithoutActivityLoss(nullTags, false), true);
+  assert.strictEqual(canUploadWithoutActivityLoss(uncollected, false), false);
+  assert.strictEqual(canUploadWithoutActivityLoss({ owner: 'o', name: 'n' }, false), false);
+  assert.strictEqual(canUploadWithoutActivityLoss(uncollected, true), true);
+});
+
+test('the reconciliation summary agrees with the upload decision', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const Module = require('node:module');
+
+  const stored = withRepoInfo(activity);
+  const uploads = [];
+  const load = Module._load;
+  // The client package is private and not installed for tests
+  t.mock.method(Module, '_load', function (request, ...rest) {
+    if (request !== '@devops-actions/actions-marketplace-client') return load.call(this, request, ...rest);
+    return {
+      ActionsMarketplaceClient: class {
+        async listActions() { return [stored]; }
+        async upsertAction(action) { uploads.push(action); return { updated: true }; }
+      }
+    };
+  });
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-test-'));
+  const file = path.join(dir, 'actions.json');
+  fs.writeFileSync(file, JSON.stringify([{ owner: 'o', name: 'n' }]));
+  const argv = process.argv;
+  process.argv = ['node', 'upload-to-api.js', 'https://example.invalid', 'key', file];
+  const lines = [];
+  const log = t.mock.method(console, 'log', line => lines.push(String(line)));
+  try {
+    await uploadActions();
+  } finally {
+    log.mock.restore();
+    process.argv = argv;
+    fs.rmSync(dir, { recursive: true });
+  }
+
+  const delta = JSON.parse(lines[lines.indexOf('__DELTA_STATS_START__') + 1]);
+  assert.strictEqual(uploads.length, 0);
+  assert.strictEqual(delta.actionsNeedingUpdates, 0);
+  assert.strictEqual(delta.actionsUpToDate, 1);
 });

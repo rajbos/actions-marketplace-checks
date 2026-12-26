@@ -66,6 +66,7 @@ class StatusJsonSchema {
 
     # Repository information (typically present)
     [object] $repoInfo  # Hashtable with disabled, archived, updated_at, latest_release_published_at
+    # and optionally last_commit_at, latest_tag_name, latest_tag_at (absent = not collected yet, null = none upstream)
     
     # Version information (can be string, array, or null)
     [object] $tagInfo
@@ -242,6 +243,16 @@ function Test-ActionSchema {
                 if ($action.repoInfo.updated_at -notmatch '^\d{4}-\d{2}-\d{2}') {
                     $warnings += "Object ${index} ($($action.name)): repoInfo.updated_at has unexpected format: $($action.repoInfo.updated_at)"
                 }
+            }
+            # Optional upstream activity dates; absent and null are both valid
+            foreach ($field in @("last_commit_at", "latest_tag_at")) {
+                $value = $action.repoInfo.$field
+                if ($null -ne $value -and $value -isnot [DateTime] -and $value -notmatch '^\d{4}-\d{2}-\d{2}') {
+                    $warnings += "Object ${index} ($($action.name)): repoInfo.$field has unexpected format: $value"
+                }
+            }
+            if ($null -ne $action.repoInfo.latest_tag_name -and $action.repoInfo.latest_tag_name -isnot [string]) {
+                $warnings += "Object ${index} ($($action.name)): repoInfo.latest_tag_name should be string, found: $($action.repoInfo.latest_tag_name.GetType().Name)"
             }
         }
         else {
