@@ -98,6 +98,18 @@ Describe "Get-UpstreamActivityDates with partial errors" {
     }
 }
 
+Describe "Test-GraphQLFieldFailed" {
+    It "Returns <expected> for <case>" -ForEach @(
+        @{ case = "no errors"; errors = @(); expected = $false }
+        @{ case = "an error on the field"; errors = @([PSCustomObject]@{ path = @("r0", "latestRelease") }); expected = $true }
+        @{ case = "an error below the field"; errors = @([PSCustomObject]@{ path = @("r0", "latestRelease", "publishedAt") }); expected = $true }
+        @{ case = "an error without a field"; errors = @([PSCustomObject]@{ path = @("r0") }); expected = $true }
+        @{ case = "an error on another field"; errors = @([PSCustomObject]@{ path = @("r0", "refs") }); expected = $false }
+    ) {
+        Test-GraphQLFieldFailed -errors $errors -field "latestRelease" | Should -Be $expected
+    }
+}
+
 Describe "Set-RepoInfoActivityDates" {
     It "Never touches stored values when the lookup returned nothing" {
         $repoInfo = [PSCustomObject]@{ last_commit_at = "a"; latest_tag_name = "v1"; latest_tag_at = "b" }
@@ -158,6 +170,7 @@ Describe "repoInfo.ps1 wiring" {
         $content | Should -Match '-or \$graphqlResultsByName\.ContainsKey\(\$action\.name\)\) \{'
         $content | Should -Match 'Get-UpstreamActivityDates -repoData \$repoData -errors \$graphqlEntry\.Errors'
         ([regex]::Matches($content, 'Set-RepoInfoActivityDates -repoInfo')).Count | Should -Be 2
+        $content | Should -Match '\$releaseLookupFailed = \$null -eq \$repoData\.latestRelease -and \(Test-GraphQLFieldFailed -errors \$graphqlEntry\.Errors -field "latestRelease"\)'
         $content | Should -Match '(?s)if \(!\$releaseLookupFailed\) \{\s+\$action\.repoInfo\.latest_release_published_at'
     }
 }

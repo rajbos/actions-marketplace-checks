@@ -2825,8 +2825,7 @@ function Get-UpstreamActivityDates {
 
     # With an error on the tags (or one that names no field) the list may be incomplete, and
     # picking from it could replace the stored tag with an older one.
-    $tagErrors = @($errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -lt 2 -or $_.path[1] -eq "refs") })
-    if ($tagErrors.Count -gt 0 -or $null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
+    if ((Test-GraphQLFieldFailed -errors $errors -field "refs") -or $null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
         return $dates
     }
 
@@ -2870,6 +2869,18 @@ function Get-UpstreamActivityDates {
     $dates.latest_tag_name = $latest.Name
     $dates.latest_tag_at = $latest.Date
     return $dates
+}
+
+# Whether any of a repository's GraphQL errors affects the given field. An error that names no
+# field could affect all of them, so it counts too.
+function Test-GraphQLFieldFailed {
+    Param (
+        [array] $errors,
+        [string] $field
+    )
+
+    $fieldErrors = @($errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -lt 2 -or $_.path[1] -eq $field) })
+    return $fieldErrors.Count -gt 0
 }
 
 # GraphQL returns tagger dates with the tagger's own UTC offset, so store everything as UTC to

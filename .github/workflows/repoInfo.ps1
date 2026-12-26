@@ -2521,6 +2521,7 @@ function GetMoreInfo {
                     if ($repoData.latestRelease) {
                         $latest_release_published_at = $repoData.latestRelease.publishedAt
                     }
+                    $releaseLookupFailed = $null -eq $repoData.latestRelease -and (Test-GraphQLFieldFailed -errors $graphqlEntry.Errors -field "latestRelease")
                     $activityDates = Get-UpstreamActivityDates -repoData $repoData -errors $graphqlEntry.Errors
                 }
                 else {
