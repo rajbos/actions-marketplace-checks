@@ -362,6 +362,61 @@ function immutableReleasePolicyChanged(existingAction, candidateAction) {
   return false;
 }
 
+// Upstream activity fields under repoInfo. Absent means "not collected", null
+// means "collected, but the upstream repo has none".
+const ACTIVITY_DATE_FIELDS = ['last_commit_at', 'latest_tag_at'];
+const ACTIVITY_FIELDS = [...ACTIVITY_DATE_FIELDS, 'latest_tag_name'];
+
+function activityValuesEqual(field, existingValue, candidateValue) {
+  if (existingValue === candidateValue) {
+    return true;
+  }
+  if (!existingValue || !ACTIVITY_DATE_FIELDS.includes(field)) {
+    return false;
+  }
+  // The same instant can be serialized differently ("Z" versus an offset). An
+  // unparseable date gives NaN, which never equals anything.
+  return Date.parse(existingValue) === Date.parse(candidateValue);
+}
+
+/**
+ * Checks whether the candidate knows an upstream activity value (last commit,
+ * latest tag) that the API does not have yet. These can change without
+ * repoInfo.updated_at changing.
+ *
+ * A missing or null candidate value never counts as a change, so an entry that
+ * was not collected yet cannot trigger an upload that wipes stored data.
+ *
+ * @param {object|null} existingAction - The action from API storage (or null if not exists)
+ * @param {object} candidateAction - The action from status.json
+ * @returns {boolean} - true if a known candidate value differs
+ */
+function activityFieldsChanged(existingAction, candidateAction) {
+  const existingRepoInfo = existingAction?.repoInfo ?? {};
+  const candidateRepoInfo = candidateAction?.repoInfo ?? {};
+
+  return ACTIVITY_FIELDS.some(field => {
+    const candidateValue = candidateRepoInfo[field] ?? null;
+    return candidateValue !== null &&
+      !activityValuesEqual(field, existingRepoInfo[field] ?? null, candidateValue);
+  });
+}
+
+/**
+ * Returns the candidate repoInfo, carrying over stored activity fields that the
+ * candidate has not collected. The API replaces the whole record on upsert, so
+ * leaving them out would erase them. An explicit null is kept as null.
+ */
+function mergeRepoInfo(candidateRepoInfo, existingRepoInfo) {
+  const merged = { ...candidateRepoInfo };
+  for (const field of ACTIVITY_FIELDS) {
+    if (merged[field] === undefined && existingRepoInfo?.[field] !== undefined) {
+      merged[field] = existingRepoInfo[field];
+    }
+  }
+  return merged;
+}
+
 function hasDependentObservation(dependents) {
   return !!(dependents && dependents.dependentsLastUpdated &&
     /^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$/.test(String(dependents.dependents ?? '')));
@@ -375,7 +430,7 @@ function canUploadWithoutDependentLoss(action, existingListAvailable) {
  * Checks if an action needs to be updated based on repoInfo.updated_at comparison
  * (or, failing that, whether the append-only immutableReleaseObservations history,
  * the derived immutableReleaseCoverage, the immutable-release policy fields,
- * a successful dependent-count observation, or
+ * a successful dependent-count observation, the upstream activity fields, or
  * the immutableReleaseSummary have changed - see the helpers above).
  *
  * @param {object|null} existingAction - The action from API storage (or null if not exists)
@@ -394,6 +449,9 @@ function needsUpdate(existingAction, candidateAction) {
       const existingUpdated = new Date(existingAction.repoInfo.updated_at).toISOString();
       const candidateUpdated = new Date(candidateAction.repoInfo.updated_at).toISOString();
       if (existingUpdated !== candidateUpdated) {
+        return true;
+      }
+      if (activityFieldsChanged(existingAction, candidateAction)) {
         return true;
       }
       if (immutableReleaseObservationsChanged(existingAction, candidateAction)) {
@@ -472,7 +530,7 @@ function buildActionData(action, existingAction = null) {
   if (action.aiDescription) actionData.aiDescription = action.aiDescription;
   if (action.aiDescriptionGeneratedAt) actionData.aiDescriptionGeneratedAt = action.aiDescriptionGeneratedAt;
   if (action.aiDescriptionModel) actionData.aiDescriptionModel = action.aiDescriptionModel;
-  if (action.repoInfo) actionData.repoInfo = action.repoInfo;
+  if (action.repoInfo) actionData.repoInfo = mergeRepoInfo(action.repoInfo, existingAction?.repoInfo);
   if (action.tagInfo) actionData.tagInfo = action.tagInfo;
   if (action.releaseInfo) actionData.releaseInfo = action.releaseInfo;
   if (action.forkFound !== undefined) actionData.forkFound = action.forkFound;
@@ -821,6 +879,7 @@ module.exports = {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  activityFieldsChanged,
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   needsUpdate,

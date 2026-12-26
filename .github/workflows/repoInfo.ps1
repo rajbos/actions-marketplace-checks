@@ -280,7 +280,7 @@ function GetRepoInfo {
     )
 
     if ($null -eq $owner -or $owner.Length -eq 0) {
-        return ($null, $null, $null, $null, $null, $null, $false)
+        return ($null, $null, $null, $null, $null, $null, $false, $false)
     }
 
     # Check if we are nearing the 50-minute mark
@@ -316,16 +316,16 @@ function GetRepoInfo {
             Write-Host "Error loading repository info for [$owner/$repo]: StatusCode [$statusCode]"
         }
 
-        return ($null, $null, $null, $null, $statusCode, $null, $false)
+        return ($null, $null, $null, $null, $statusCode, $null, $false, $false)
     }
 
     if ($repoResponse -is [hashtable] -and $repoResponse.NotModified) {
         Write-Host "Repository info for [$owner/$repo] is unchanged (304 Not Modified) - call was free, not counted against rate limit"
-        return ($null, $null, $null, $null, $null, $repoResponse.ETag, $true)
+        return ($null, $null, $null, $null, $null, $repoResponse.ETag, $true, $false)
     }
 
     if ($null -eq $repoResponse -or $null -eq $repoResponse.Data) {
-        return ($null, $null, $null, $null, $null, $null, $false)
+        return ($null, $null, $null, $null, $null, $null, $false, $false)
     }
 
     $repoData = $repoResponse.Data
@@ -334,11 +334,13 @@ function GetRepoInfo {
     $releaseUrl = "/repos/$owner/$repo/releases/latest"
     $releaseResponse = ApiCall -method GET -url $releaseUrl -hideFailedCall $true -returnErrorInfo $true -access_token $accessToken
     $latestReleaseDate = $null
+    # A 404 means the repo has no releases; any other error means we do not know
+    $releaseLookupFailed = $releaseResponse -is [hashtable] -and $releaseResponse.Error -and $releaseResponse.StatusCode -ne 404
     if (-not ($releaseResponse -is [hashtable] -and $releaseResponse.Error)) {
         $latestReleaseDate = $releaseResponse.published_at
     }
 
-    return ($repoData.archived, $repoData.disabled, $repoData.updated_at, $latestReleaseDate, $null, $newEtag, $false)
+    return ($repoData.archived, $repoData.disabled, $repoData.updated_at, $latestReleaseDate, $null, $newEtag, $false, $releaseLookupFailed)
 }
 
 # GetRepoTagInfo and GetRepoReleases moved to library.ps1 so releaseInfo-refresh.ps1
@@ -2378,6 +2380,11 @@ function GetMoreInfo {
         }
 
         $needsGraphQLRefresh = !$hasRepoInfoFieldForBatch -or ($hasRepoInfoFieldForBatch -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoIsStaleForBatch
+        # Backfill: entries stored before the activity dates existed pick them up whenever they
+        # are selected for any reason, instead of only once their repoInfo goes stale.
+        if (!$needsGraphQLRefresh -and !(Get-Member -inputobject $action.repoInfo -name "last_commit_at" -Membertype Properties)) {
+            $needsGraphQLRefresh = $true
+        }
         if ($needsGraphQLRefresh) {
             ($ownerForBatch, $repoForBatch) = GetOrgActionInfo($action.name)
             if ($ownerForBatch -ne "" -and $repoForBatch -ne "") {
@@ -2474,7 +2481,7 @@ function GetMoreInfo {
                 }
             }
             
-            if (!$hasField -or ($null -eq $action.actionType.actionType) -or ($hasField -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoStale) {
+            if (!$hasField -or ($null -eq $action.actionType.actionType) -or ($hasField -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoStale -or $graphqlResultsByName.ContainsKey($action.name)) {
                 $repo_archived = $null
                 $repo_disabled = $null
                 $repo_updated_at = $null
@@ -2482,6 +2489,9 @@ function GetMoreInfo {
                 # Only ever set by the REST fallback path below (GraphQL has no ETag/304 concept here)
                 $repoNotModified = $false
                 $newRepoEtag = $null
+                $releaseLookupFailed = $false
+                # Only filled by GraphQL. After the REST fallback the stored values are kept as is.
+                $activityDates = @{}
 
                 $graphqlEntry = $null
                 if ($graphqlResultsByName.ContainsKey($action.name)) {
@@ -2510,6 +2520,7 @@ function GetMoreInfo {
                     if ($repoData.latestRelease) {
                         $latest_release_published_at = $repoData.latestRelease.publishedAt
                     }
+                    $activityDates = Get-UpstreamActivityDates -repoData $repoData -errors $graphqlEntry.Errors
                 }
                 else {
                     Write-Host "$i/$max - Checking extended action information for [$forkOrg/$($action.name)] via REST fallback. hasField: [$($null -ne $hasField)], actionType: [$($action.actionType.actionType)], updated_at: [$($action.repoInfo.updated_at)]"
@@ -2518,7 +2529,7 @@ function GetMoreInfo {
                         $existingRepoEtag = $action.repoInfo.etag
                     }
                     try {
-                        ($repo_archived, $repo_disabled, $repo_updated_at, $latest_release_published_at, $statusCode, $newRepoEtag, $repoNotModified) = GetRepoInfo -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime -etag $existingRepoEtag
+                        ($repo_archived, $repo_disabled, $repo_updated_at, $latest_release_published_at, $statusCode, $newRepoEtag, $repoNotModified, $releaseLookupFailed) = GetRepoInfo -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime -etag $existingRepoEtag
                         if ($statusCode -and ($statusCode -eq "NotFound")) {
                             $action.upstreamFound = $false
                             # todo: remove this repo from the list (and push it back into the original actions list!)
@@ -2595,6 +2606,7 @@ function GetMoreInfo {
                         if ($newRepoEtag) {
                             $repoInfo.etag = $newRepoEtag
                         }
+                        Set-RepoInfoActivityDates -repoInfo $repoInfo -activityDates $activityDates
 
                         $action | Add-Member -Name repoInfo -Value $repoInfo -MemberType NoteProperty
                         $memberAdded++ | Out-Null
@@ -2605,7 +2617,10 @@ function GetMoreInfo {
                         $action.repoInfo.archived = $repo_archived
                         $action.repoInfo.disabled = $repo_disabled
                         $action.repoInfo.updated_at = $repo_updated_at
-                        $action.repoInfo.latest_release_published_at = $latest_release_published_at
+                        if (!$releaseLookupFailed) {
+                            $action.repoInfo.latest_release_published_at = $latest_release_published_at
+                        }
+                        Set-RepoInfoActivityDates -repoInfo $action.repoInfo -activityDates $activityDates
                         $action.repoInfo | Add-Member -Name lastFetched -Value (Get-Date -Format 'o') -MemberType NoteProperty -Force
                         if ($newRepoEtag) {
                             $action.repoInfo | Add-Member -Name etag -Value $newRepoEtag -MemberType NoteProperty -Force

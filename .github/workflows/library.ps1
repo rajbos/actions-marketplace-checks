@@ -370,6 +370,11 @@ function Normalize-ActionDates {
 
         # Normalize repoInfo dates
         if ($action.repoInfo) {
+            foreach ($field in @("last_commit_at", "latest_tag_at")) {
+                if ($null -ne $action.repoInfo.$field) {
+                    $action.repoInfo.$field = ConvertTo-NormalizedDateTime -dateValue $action.repoInfo.$field
+                }
+            }
             if ($null -ne $action.repoInfo.updated_at) {
                 $normalized = ConvertTo-NormalizedDateTime -dateValue $action.repoInfo.updated_at
                 $action.repoInfo.updated_at = $normalized
@@ -2603,15 +2608,17 @@ function Invoke-GraphQLRepoMetadataBatch {
 
     .DESCRIPTION
         Uses GraphQL aliases to fetch basic metadata (archived/disabled/pushedAt/updatedAt/
-        diskUsage/stargazerCount/defaultBranchRef), fundingLinks, latestRelease and a page of
-        recent tag refs for up to ~50-100 repos in a single request. GraphQL has its own
+        diskUsage/stargazerCount/defaultBranchRef), fundingLinks, latestRelease and the most
+        recent tag refs for up to 50 repos in a single request (100 regularly returns a 502). GraphQL has its own
         rate-limit pool (points based, separate from REST), so this is used to offload work
         that would otherwise cost one REST call per repo per field.
 
         Missing or renamed repos come back with a null repository for their alias and a
         matching entry in the top-level `errors` array (`path[0]` equal to the alias). Those
         are surfaced as `NotFound = $true` on the result entry so callers can apply the same
-        handling as a REST 404, without treating the whole batch as failed.
+        handling as a REST 404, without treating the whole batch as failed. Repos that come
+        back null for any other reason (timeout, resource limit, forbidden) are left out of
+        Results, so callers fall back to REST instead of treating them as deleted.
 
     .PARAMETER RepoPairs
         Array of objects/hashtables with Owner, Repo and Name properties. Name is the
@@ -2621,15 +2628,14 @@ function Invoke-GraphQLRepoMetadataBatch {
         GitHub token (App installation token) used for the request.
 
     .PARAMETER tagLimit
-        Number of most-recent tag refs to request per repo. GraphQL's refs connection has no
-        commit-date ordering, so this returns the last N tags in alphabetical order - a
-        best-effort recency signal, not a guaranteed "most recently created" list.
+        Number of most-recent tag refs to request per repo, ordered by tag/commit date. More
+        than one is needed to see past moving tags such as `v4` (see Get-UpstreamActivityDates).
 
     .OUTPUTS
         Hashtable with:
         - Results: hashtable keyed by Name, each value @{ Owner; Repo; Name; Data; NotFound; Errors }
         - RateLimit: @{ cost; remaining; resetAt; limit } from the query's rateLimit field, or $null
-        - Failed: $true if the whole request failed (network/auth error), in which case callers
+        - Failed: $true if the whole request failed (network/auth error, no data), in which case callers
           should fall back to REST for every repo in the batch
     #>
     Param (
@@ -2675,11 +2681,18 @@ function Invoke-GraphQLRepoMetadataBatch {
     updatedAt
     diskUsage
     stargazerCount
-    defaultBranchRef {{ name target {{ oid }} }}
+    defaultBranchRef {{ name target {{ oid ... on Commit {{ committedDate }} }} }}
     fundingLinks {{ platform url }}
     latestRelease {{ tagName publishedAt }}
-    refs(refPrefix: "refs/tags/", last: {3}) {{
-      nodes {{ name target {{ oid }} }}
+    refs(refPrefix: "refs/tags/", first: {3}, orderBy: {{ field: TAG_COMMIT_DATE, direction: DESC }}) {{
+      nodes {{
+        name
+        target {{
+          oid
+          ... on Commit {{ committedDate }}
+          ... on Tag {{ tagger {{ date }} target {{ oid ... on Commit {{ committedDate }} }} }}
+        }}
+      }}
     }}
   }}
 '@ -f $alias, $ownerVar, $nameVar, $tagLimit)
@@ -2704,6 +2717,11 @@ function Invoke-GraphQLRepoMetadataBatch {
     }
     catch {
         Write-Host "GraphQL batch request failed for [$($aliasMap.Count)] repos: $($_.Exception.Message)"
+        return @{ Results = @{}; RateLimit = $null; Failed = $true }
+    }
+
+    if ($null -eq $response.data) {
+        Write-Host "GraphQL batch request returned no data for [$($aliasMap.Count)] repos: $($response.errors.message -join '; ')"
         return @{ Results = @{}; RateLimit = $null; Failed = $true }
     }
 
@@ -2739,9 +2757,12 @@ function Invoke-GraphQLRepoMetadataBatch {
     $results = @{}
     foreach ($alias in $aliasMap.Keys) {
         $pair = $aliasMap[$alias]
-        $repoData = $null
-        if ($null -ne $response.data) {
-            $repoData = $response.data.$alias
+        $repoData = $response.data.$alias
+        $repoErrors = @(if ($errorsByAlias.ContainsKey($alias)) { $errorsByAlias[$alias] })
+
+        if ($null -eq $repoData -and $repoErrors.type -notcontains "NOT_FOUND") {
+            Write-Host "GraphQL returned no data for [$($pair.Owner)/$($pair.Repo)] without reporting it as not found: $($repoErrors.message -join '; ')"
+            continue
         }
 
         $results[$pair.Name] = @{
@@ -2750,11 +2771,142 @@ function Invoke-GraphQLRepoMetadataBatch {
             Name = $pair.Name
             Data = $repoData
             NotFound = ($null -eq $repoData)
-            Errors = if ($errorsByAlias.ContainsKey($alias)) { $errorsByAlias[$alias] } else { @() }
+            Errors = $repoErrors
         }
     }
 
     return @{ Results = $results; RateLimit = $rateLimitInfo; Failed = $false }
+}
+
+<#
+    .SYNOPSIS
+    Reads the upstream activity dates from one repository node of a GraphQL batch.
+
+    .DESCRIPTION
+    Returns a hashtable holding only the fields whose value is actually known:
+    - last_commit_at:  committed date of the default branch head
+    - latest_tag_name / latest_tag_at: always returned together, describing the same tag
+
+    A key that is absent means "could not be determined", so the caller must keep what it
+    already has. A key that is present with a $null value means GitHub answered and there is
+    nothing there (an empty repository, or a repository without tags).
+
+    .PARAMETER repoData
+    The repository node returned by Invoke-GraphQLRepoMetadataBatch.
+
+    .PARAMETER errors
+    GraphQL errors reported for this repository. With any error, a missing value is treated
+    as unknown rather than as confirmed absent.
+#>
+function Get-UpstreamActivityDates {
+    Param (
+        $repoData,
+        [array] $errors = @()
+    )
+
+    $dates = @{}
+    if ($null -eq $repoData) {
+        return $dates
+    }
+
+    $hasErrors = $null -ne $errors -and $errors.Count -gt 0
+    $fieldNames = if ($repoData -is [System.Collections.IDictionary]) { @($repoData.Keys) } else { @($repoData.PSObject.Properties.Name) }
+
+    $lastCommitAt = ConvertTo-UtcActivityDate -dateValue $repoData.defaultBranchRef.target.committedDate
+    if ($null -ne $lastCommitAt) {
+        $dates.last_commit_at = $lastCommitAt
+    }
+    elseif (!$hasErrors -and $fieldNames -contains "defaultBranchRef" -and $null -eq $repoData.defaultBranchRef) {
+        $dates.last_commit_at = $null
+    }
+
+    if ($null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
+        return $dates
+    }
+
+    $tagNodes = @($repoData.refs.nodes | Where-Object { $null -ne $_ })
+    if ($tagNodes.Count -eq 0) {
+        if (!$hasErrors) {
+            $dates.latest_tag_name = $null
+            $dates.latest_tag_at = $null
+        }
+        return $dates
+    }
+
+    $tags = @(foreach ($node in $tagNodes) {
+        # Annotated tags carry their own date and point at the commit; lightweight tags
+        # point straight at the commit and have no other date than the commit's.
+        $isAnnotated = $null -ne $node.target.target
+        $commit = if ($isAnnotated) { $node.target.target } else { $node.target }
+        $tagDate = ConvertTo-UtcActivityDate -dateValue $node.target.tagger.date
+        if ($null -eq $tagDate) {
+            $tagDate = ConvertTo-UtcActivityDate -dateValue $commit.committedDate
+        }
+
+        # Tags on something other than a commit (a blob or tree) have no usable date
+        if ($null -ne $tagDate) {
+            $versionParts = if ($node.name -match '^v?(\d+(?:\.\d+)*)') { $Matches[1].Split('.').Count } else { 0 }
+            [PSCustomObject]@{ Name = $node.name; Date = $tagDate; CommitOid = $commit.oid; VersionParts = $versionParts }
+        }
+    })
+    if ($tags.Count -eq 0) {
+        return $dates
+    }
+
+    # Moving tags such as `v4` or `latest` sit on the same commit as the version they alias,
+    # so prefer the most specific version among the tags on the most recently tagged commit.
+    $newest = $tags | Sort-Object -Property Date -Descending -Stable | Select-Object -First 1
+    $latest = $tags |
+        Where-Object { $_.Name -eq $newest.Name -or ($null -ne $newest.CommitOid -and $_.CommitOid -eq $newest.CommitOid) } |
+        Sort-Object -Property VersionParts, Date -Descending -Stable |
+        Select-Object -First 1
+
+    $dates.latest_tag_name = $latest.Name
+    $dates.latest_tag_at = $latest.Date
+    return $dates
+}
+
+# GraphQL returns tagger dates with the tagger's own UTC offset, so store everything as UTC to
+# match updated_at. Returns $null for anything that is not a date, never a substitute.
+function ConvertTo-UtcActivityDate {
+    Param (
+        $dateValue
+    )
+
+    if ($dateValue -is [DateTime]) {
+        return $dateValue.ToUniversalTime()
+    }
+    if ($dateValue -is [string] -and $dateValue -ne "") {
+        try {
+            return ConvertTo-SafeUtcDateTime $dateValue
+        }
+        catch {
+            Write-Warning "Ignoring unparseable activity date [$dateValue]"
+        }
+    }
+
+    return $null
+}
+
+# Stores the known activity dates on a repoInfo object, leaving fields that are not in
+# $activityDates untouched. Handles both new (hashtable) and loaded (PSCustomObject) entries.
+function Set-RepoInfoActivityDates {
+    Param (
+        $repoInfo,
+        [hashtable] $activityDates
+    )
+
+    foreach ($field in @("last_commit_at", "latest_tag_name", "latest_tag_at")) {
+        if ($null -eq $activityDates -or !$activityDates.ContainsKey($field)) {
+            continue
+        }
+        if ($repoInfo -is [System.Collections.IDictionary]) {
+            $repoInfo[$field] = $activityDates[$field]
+        }
+        else {
+            $repoInfo | Add-Member -Name $field -Value $activityDates[$field] -MemberType NoteProperty -Force
+        }
+    }
 }
 
 function SplitUrlLastPart {

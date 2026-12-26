@@ -218,6 +218,26 @@ Describe "Status JSON Schema Validation" {
             $result.Warnings -join " " | Should -Match "repoInfo.updated_at has unexpected format"
         }
         
+        It "Should accept repoInfo activity dates as <case>" -ForEach @(
+            @{ case = "ISO strings"; commit = "2025-03-19T10:00:00Z"; tag = "v1"; tagAt = "2025-03-19T10:00:00Z" }
+            @{ case = "DateTime"; commit = [DateTime]::UtcNow; tag = "v1"; tagAt = [DateTime]::UtcNow }
+            @{ case = "null"; commit = $null; tag = $null; tagAt = $null }
+        ) {
+            $action = @{ owner = "o"; name = "o_r"; repoInfo = @{ last_commit_at = $commit; latest_tag_name = $tag; latest_tag_at = $tagAt } }
+
+            $result = Test-ActionSchema -action $action -index 0
+            $result.Warnings -join " " | Should -Not -Match "last_commit_at|latest_tag"
+        }
+
+        It "Should warn when repoInfo activity fields have a wrong format" {
+            $action = @{ owner = "o"; name = "o_r"; repoInfo = @{ last_commit_at = "nope"; latest_tag_name = 4; latest_tag_at = "nope" } }
+
+            $warnings = (Test-ActionSchema -action $action -index 0).Warnings -join " "
+            $warnings | Should -Match "repoInfo.last_commit_at has unexpected format"
+            $warnings | Should -Match "repoInfo.latest_tag_at has unexpected format"
+            $warnings | Should -Match "repoInfo.latest_tag_name should be string"
+        }
+
         It "Should warn when containerScan missing critical field" {
             $action = @{
                 owner = "test-owner"

@@ -126,7 +126,7 @@ Describe "Invoke-GraphQLRepoMetadataBatch" {
         It "Excludes entries with blank Owner/Repo from the query and results" {
             $mockResponse = @{
                 data = @{
-                    r0 = @{ isArchived = $false; isDisabled = $false; updatedAt = "2024-01-02T00:00:00Z" }
+                    r1 = @{ isArchived = $false; isDisabled = $false; updatedAt = "2024-01-02T00:00:00Z" }
                     rateLimit = @{ cost = 1; remaining = 4999; resetAt = "2024-01-01T01:00:00Z"; limit = 5000 }
                 }
             }
@@ -142,6 +142,44 @@ Describe "Invoke-GraphQLRepoMetadataBatch" {
 
             $result.Results.ContainsKey("invalid_entry") | Should -Be $false
             $result.Results.ContainsKey("ownerA_repoA") | Should -Be $true
+        }
+    }
+
+    Context "Query for upstream activity dates" {
+        It "Requests the head commit date and the most recent tags by date" {
+            Mock -CommandName Invoke-GraphQLQuery -MockWith { '{"data":{"r0":{"updatedAt":"2024-01-02T00:00:00Z"}}}' }
+
+            Invoke-GraphQLRepoMetadataBatch -RepoPairs @(@{ Owner = "o"; Repo = "r"; Name = "o_r" }) -accessToken "token" | Out-Null
+
+            Should -Invoke -CommandName Invoke-GraphQLQuery -Times 1 -ParameterFilter {
+                $Query -match 'defaultBranchRef \{ name target \{ oid \.\.\. on Commit \{ committedDate \} \} \}' -and
+                $Query -match 'first: 5, orderBy: \{ field: TAG_COMMIT_DATE, direction: DESC \}' -and
+                $Query -match '\.\.\. on Tag \{ tagger \{ date \}'
+            }
+        }
+    }
+
+    Context "Repo returned as null without a NOT_FOUND error" {
+        It "Leaves the repo out of the results so it falls back to REST instead of being marked deleted" {
+            Mock -CommandName Invoke-GraphQLQuery -MockWith {
+                '{"data":{"r0":null,"r1":{"updatedAt":"2024-01-02T00:00:00Z"}},"errors":[{"type":"RESOURCE_LIMITS_EXCEEDED","path":["r0"],"message":"limit"}]}'
+            }
+
+            $pairs = @(@{ Owner = "a"; Repo = "a"; Name = "a_a" }, @{ Owner = "b"; Repo = "b"; Name = "b_b" })
+            $result = Invoke-GraphQLRepoMetadataBatch -RepoPairs $pairs -accessToken "token"
+
+            $result.Failed | Should -Be $false
+            $result.Results.ContainsKey("a_a") | Should -Be $false
+            $result.Results["b_b"].NotFound | Should -Be $false
+        }
+
+        It "Marks the batch as failed when the response has no data at all" {
+            Mock -CommandName Invoke-GraphQLQuery -MockWith { '{"errors":[{"message":"Something went wrong"}]}' }
+
+            $result = Invoke-GraphQLRepoMetadataBatch -RepoPairs @(@{ Owner = "a"; Repo = "a"; Name = "a_a" }) -accessToken "token"
+
+            $result.Failed | Should -Be $true
+            $result.Results.Count | Should -Be 0
         }
     }
 
