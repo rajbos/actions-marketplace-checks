@@ -405,9 +405,13 @@ function activityFieldsChanged(existingAction, candidateAction) {
 /**
  * Returns the candidate repoInfo, carrying over stored activity fields that the
  * candidate has not collected. The API replaces the whole record on upsert, so
- * leaving them out would erase them. An explicit null is kept as null.
+ * leaving them out would erase them. An explicit null is kept as null. A candidate
+ * without any repoInfo keeps the stored one as a whole.
  */
 function mergeRepoInfo(candidateRepoInfo, existingRepoInfo) {
+  if (!candidateRepoInfo) {
+    return existingRepoInfo;
+  }
   const merged = { ...candidateRepoInfo };
   for (const field of ACTIVITY_FIELDS) {
     if (merged[field] === undefined && existingRepoInfo?.[field] !== undefined) {
@@ -540,7 +544,7 @@ function buildActionData(action, existingAction = null) {
   if (action.aiDescriptionGeneratedAt) actionData.aiDescriptionGeneratedAt = action.aiDescriptionGeneratedAt;
   if (action.aiDescriptionModel) actionData.aiDescriptionModel = action.aiDescriptionModel;
   const repoInfo = mergeRepoInfo(action.repoInfo, existingAction?.repoInfo);
-  if (action.repoInfo || Object.keys(repoInfo).length > 0) actionData.repoInfo = repoInfo;
+  if (repoInfo) actionData.repoInfo = repoInfo;
   if (action.tagInfo) actionData.tagInfo = action.tagInfo;
   if (action.releaseInfo) actionData.releaseInfo = action.releaseInfo;
   if (action.forkFound !== undefined) actionData.forkFound = action.forkFound;
@@ -838,7 +842,8 @@ async function uploadActions() {
     statusKeys.add(key);
     
     const existing = existingIndex.get(key);
-    if (needsUpdate(existing, action)) {
+    // Compare the same payload as the upload loop, so skipped entries count as up to date
+    if (needsUpdate(existing, buildActionData(action, existing))) {
       actionsNeedingUpdates++;
     } else {
       actionsUpToDate++;

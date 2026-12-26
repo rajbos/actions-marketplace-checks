@@ -45,7 +45,7 @@ eligible for the same bounded retry.
 - **latest_tag_name** / **latest_tag_at**: the most recently dated tag, as a pair. The date is the tagger date for annotated tags and the commit date for lightweight tags. A moving tag such as `v4` or `latest` is ignored when it sits on the same commit as the version it stands for
 - **latest_release_published_at**: publish date of the latest GitHub release
 
-Dates are ISO 8601 in UTC. For the commit and tag fields, an absent field means it has not been collected yet, and `null` means the upstream repo has none (an empty repo, or no tags). They are only refreshed through the GraphQL batch; a failed call or the REST fallback keeps the stored values.
+Dates are ISO 8601 in UTC. For the commit and tag fields, an absent field means it has not been collected yet, and `null` means the upstream repo has none (an empty repo, or no tags). They are only refreshed through the GraphQL batch; a failed call or the REST fallback keeps the stored values. The upload to the marketplace API also keeps stored values that an entry has not collected yet.
 
 ## Container Security Scanning
 
