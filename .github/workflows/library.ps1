@@ -2853,20 +2853,29 @@ function Get-UpstreamActivityDates {
 
         # Tags on something other than a commit (a blob or tree) have no usable date
         if ($null -ne $tagDate) {
-            $versionParts = if ($node.name -match '^v?(\d+(?:\.\d+)*)') { $Matches[1].Split('.').Count } else { 0 }
-            [PSCustomObject]@{ Name = $node.name; Date = $tagDate; CommitOid = $commit.oid; VersionParts = $versionParts }
+            $version = if ($node.name -match '^v?(\d+(?:\.\d+)*)') { $Matches[1] } else { "" }
+            # Zero-padded so that versions sort numerically as text
+            $versionSortKey = ($version.Split('.') | ForEach-Object { $_.PadLeft(20, '0') }) -join '.'
+            [PSCustomObject]@{ Name = $node.name; Date = $tagDate; CommitOid = $commit.oid; Version = $version; VersionSortKey = $versionSortKey }
         }
     })
     if ($tags.Count -eq 0) {
         return $dates
     }
 
-    # Moving tags such as `v4` or `latest` sit on the same commit as the version they alias,
-    # so prefer the most specific version among the tags on the most recently tagged commit.
-    $newest = $tags | Sort-Object -Property Date -Descending -Stable | Select-Object -First 1
+    # Leave out moving tags that only alias a version on the same commit: `v4` next to `v4.2.1`,
+    # or `latest` next to any version. Moving one is not a new version, not even when it moves
+    # back to an older one. The newest of the remaining tags wins, whatever its version.
     $latest = $tags |
-        Where-Object { $_.Name -eq $newest.Name -or ($null -ne $newest.CommitOid -and $_.CommitOid -eq $newest.CommitOid) } |
-        Sort-Object -Property VersionParts, Date -Descending -Stable |
+        Where-Object {
+            $tag = $_
+            $aliased = $tags | Where-Object {
+                $null -ne $tag.CommitOid -and $_.CommitOid -eq $tag.CommitOid -and $_.Version -ne "" -and
+                ($tag.Version -eq "" -or $_.Version.StartsWith("$($tag.Version)."))
+            }
+            $null -eq $aliased
+        } |
+        Sort-Object -Property Date, VersionSortKey -Descending -Stable |
         Select-Object -First 1
 
     $dates.latest_tag_name = $latest.Name

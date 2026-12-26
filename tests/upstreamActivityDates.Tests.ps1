@@ -58,6 +58,41 @@ Describe "Get-UpstreamActivityDates" {
         $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-20T00:00:00Z")
     }
 
+    It "Ignores a major tag that was moved back to an older version" {
+        $old = New-Commit "2026-11-01T00:00:00Z" "old"
+        $tags = @(
+            New-Tag "v4.2.0" (New-Commit "2026-12-01T00:00:00Z" "new")
+            New-Tag "v4" (New-AnnotatedTarget "2026-12-20T00:00:00Z" $old)
+            New-Tag "v4.1.0" $old
+        )
+
+        $dates = Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)
+
+        $dates.latest_tag_name | Should -Be "v4.2.0"
+        $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-01T00:00:00Z")
+    }
+
+    It "Reports the version tagged last when two versions share a commit" {
+        $commit = New-Commit "2026-11-01T00:00:00Z"
+        $tags = @((New-Tag "v1.2.3" $commit), (New-Tag "v2.0" (New-AnnotatedTarget "2026-12-01T00:00:00Z" $commit)))
+
+        $dates = Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)
+
+        $dates.latest_tag_name | Should -Be "v2.0"
+        $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-01T00:00:00Z")
+    }
+
+    It "Reports the highest version when the dates are equal" {
+        $commit = New-Commit "2026-11-01T00:00:00Z"
+        $tags = @((New-Tag "v1.9.0" $commit), (New-Tag "v1.10.0" $commit), (New-Tag "v1" $commit))
+        (Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)).latest_tag_name | Should -Be "v1.10.0"
+    }
+
+    It "Reports a non-version tag when its commit has no version tag" {
+        $tags = @((New-Tag "latest" (New-Commit "2026-12-01T00:00:00Z" "a")), (New-Tag "v1.0.0" (New-Commit "2026-11-01T00:00:00Z" "b")))
+        (Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)).latest_tag_name | Should -Be "latest"
+    }
+
     It "Reports a major tag that moved to a newer commit of its own" {
         $tags = @((New-Tag "v3.9.9" (New-Commit "2026-12-10T00:00:00Z" "c0")), (New-Tag "v4" (New-Commit "2026-12-20T00:00:00Z" "c1")))
         (Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)).latest_tag_name | Should -Be "v4"

@@ -42,7 +42,7 @@ eligible for the same bounded retry.
 `repoInfo.updated_at` and GitHub's `pushed_at` do not follow code changes on the default branch, so `repoInfo` also holds these optional fields, read from the upstream repo:
 
 - **last_commit_at**: committed date of the default branch head (merged PRs show up here)
-- **latest_tag_name** / **latest_tag_at**: the most recently dated tag, as a pair. The date is the tagger date for annotated tags and the commit date for lightweight tags. When a moving tag such as `v4` or `latest` sits on the same commit as a specific version, the specific version is reported
+- **latest_tag_name** / **latest_tag_at**: the most recently dated tag, as a pair. The date is the tagger date for annotated tags and the commit date for lightweight tags. A moving tag such as `v4` or `latest` is ignored when it sits on the same commit as the version it stands for
 - **latest_release_published_at**: publish date of the latest GitHub release
 
 Dates are ISO 8601 in UTC. For the commit and tag fields, an absent field means it has not been collected yet, and `null` means the upstream repo has none (an empty repo, or no tags). They are only refreshed through the GraphQL batch; a failed call or the REST fallback keeps the stored values.
