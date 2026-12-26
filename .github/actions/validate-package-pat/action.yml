@@ -38,9 +38,12 @@ runs:
         status=$(curl -sS -o "$body" -D "$headers" -w '%{http_code}' \
           -H "Authorization: Bearer $PAT" \
           -H "Accept: application/vnd.github+json" \
-          https://api.github.com/user)
+          https://api.github.com/user) || true # curl reports 000 when it gets no response
 
-        header() { grep -i "^$1:" "$headers" | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
+        # The step shell runs with -e and pipefail, so a header that is absent (a
+        # fine-grained PAT has no scopes, a PAT without expiry has no expiration)
+        # must not count as a failure: that would end the step without any message.
+        header() { { grep -i "^$1:" "$headers" || true; } | head -1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'; }
         login=$(jq -r '.login // "unknown"' "$body" 2>/dev/null || echo unknown)
         scopes=$(header x-oauth-scopes)
         expires=$(header github-authentication-token-expiration)
@@ -66,6 +69,10 @@ runs:
         } >> "$GITHUB_STEP_SUMMARY"
         echo "Token type: $kind | owner: $login | scopes: ${scopes:-none reported} | expires: ${expires:-n/a} | /user status: $status"
 
+        if [ "$status" = "000" ]; then
+          echo "::error::Could not reach api.github.com to validate the PAT. This is a connection problem, not proof that the PAT is bad."
+          exit 1
+        fi
         if [ "$status" != "200" ]; then
           echo "::error::PAT does not authenticate against api.github.com (HTTP $status). It is expired, revoked or invalid."
           exit 1
@@ -75,11 +82,15 @@ runs:
         encoded=$(printf '%s' "$PACKAGE" | sed 's#/#%2f#')
         pkg_status=$(curl -sS -o /dev/null -w '%{http_code}' \
           -H "Authorization: Bearer $PAT" \
-          "https://npm.pkg.github.com/$encoded")
+          "https://npm.pkg.github.com/$encoded") || true
         echo "| Package read ($PACKAGE) | HTTP $pkg_status |" >> "$GITHUB_STEP_SUMMARY"
         echo "Package read status for $PACKAGE: $pkg_status"
 
+        if [ "$pkg_status" = "000" ]; then
+          echo "::error::Could not reach npm.pkg.github.com to check access to $PACKAGE. This is a connection problem, not proof that the PAT is bad."
+          exit 1
+        fi
         if [ "$pkg_status" != "200" ]; then
-          echo "::error::PAT authenticates as '$login' but cannot read $PACKAGE from GitHub Packages (HTTP $pkg_status). Needs a classic PAT with read:packages, SSO-authorized for the devops-actions org, owned by a user with access to the package."
+          echo "::error::Token ($kind, scopes: ${scopes:-none reported}) authenticates as '$login' but cannot read $PACKAGE from GitHub Packages (HTTP $pkg_status). Needs a classic PAT with read:packages, SSO-authorized for the devops-actions org, owned by a user with access to the package."
           exit 1
         fi
