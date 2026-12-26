@@ -535,10 +535,11 @@ test('buildActionData keeps stored activity values that the candidate has not co
   assert.strictEqual('last_commit_at' in buildActionData(candidate, null).repoInfo, false);
 });
 
-test('buildActionData keeps stored activity values when the candidate has no repoInfo', () => {
-  const { updated_at, ...stored } = activity;
-  assert.deepStrictEqual(buildActionData({ owner: 'o', name: 'n' }, withRepoInfo(activity)).repoInfo, stored);
-  assert.strictEqual('repoInfo' in buildActionData({ owner: 'o', name: 'n' }, withRepoInfo({ updated_at })), false);
+test('buildActionData keeps the whole stored repoInfo when the candidate has none', () => {
+  const stored = withRepoInfo({ ...activity, archived: true, disabled: false, latest_release_published_at: '2026-12-01T00:00:00Z' });
+  const result = buildActionData({ owner: 'o', name: 'n' }, stored);
+  assert.deepStrictEqual(result.repoInfo, stored.repoInfo);
+  assert.strictEqual(needsUpdate(stored, result), false);
   assert.strictEqual('repoInfo' in buildActionData({ owner: 'o', name: 'n' }), false);
 });
 
