@@ -842,7 +842,8 @@ async function uploadActions() {
     statusKeys.add(key);
     
     const existing = existingIndex.get(key);
-    if (needsUpdate(existing, action)) {
+    // Compare the same payload as the upload loop, so skipped entries count as up to date
+    if (needsUpdate(existing, buildActionData(action, existing))) {
       actionsNeedingUpdates++;
     } else {
       actionsUpToDate++;
