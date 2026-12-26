@@ -154,7 +154,8 @@ Describe "Invoke-GraphQLRepoMetadataBatch" {
             Should -Invoke -CommandName Invoke-GraphQLQuery -Times 1 -ParameterFilter {
                 $Query -match 'defaultBranchRef \{ name target \{ oid \.\.\. on Commit \{ committedDate \} \} \}' -and
                 $Query -match 'first: 20, orderBy: \{ field: TAG_COMMIT_DATE, direction: DESC \}' -and
-                $Query -match '\.\.\. on Tag \{ tagger \{ date \}'
+                $Query -match '\.\.\. on Tag \{\s+tagger \{ date \}' -and
+                $Query -match '\.\.\. on Tag \{ target \{ oid \.\.\. on Commit \{ committedDate \} \} \}'
             }
         }
     }

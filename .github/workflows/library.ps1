@@ -2693,7 +2693,14 @@ function Invoke-GraphQLRepoMetadataBatch {
         target {{
           oid
           ... on Commit {{ committedDate }}
-          ... on Tag {{ tagger {{ date }} target {{ oid ... on Commit {{ committedDate }} }} }}
+          ... on Tag {{
+            tagger {{ date }}
+            target {{
+              oid
+              ... on Commit {{ committedDate }}
+              ... on Tag {{ target {{ oid ... on Commit {{ committedDate }} }} }}
+            }}
+          }}
         }}
       }}
     }}
@@ -2843,9 +2850,10 @@ function Get-UpstreamActivityDates {
 
     $tags = @(foreach ($node in $tagNodes) {
         # Annotated tags carry their own date and point at the commit; lightweight tags
-        # point straight at the commit and have no other date than the commit's.
-        $isAnnotated = $null -ne $node.target.target
-        $commit = if ($isAnnotated) { $node.target.target } else { $node.target }
+        # point straight at the commit and have no other date than the commit's. A tag made
+        # from an annotated tag points at that tag, so follow the chain down to the commit.
+        $commit = $node.target
+        while ($null -ne $commit.target) { $commit = $commit.target }
         $tagDate = ConvertTo-UtcActivityDate -dateValue $node.target.tagger.date
         if ($null -eq $tagDate) {
             $tagDate = ConvertTo-UtcActivityDate -dateValue $commit.committedDate

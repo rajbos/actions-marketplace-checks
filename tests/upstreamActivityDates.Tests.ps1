@@ -58,6 +58,17 @@ Describe "Get-UpstreamActivityDates" {
         $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-20T00:00:00Z")
     }
 
+    It "Recognises an alias that was made from an annotated tag" {
+        # git tag -a v4 v4.2.1, where v4.2.1 is annotated: v4 points at a tag, not at a commit
+        $version = New-AnnotatedTarget "2026-12-20T00:00:00Z" (New-Commit "2026-12-19T00:00:00Z")
+        $tags = @((New-Tag "v4" (New-AnnotatedTarget "2026-12-20T00:05:00Z" $version)), (New-Tag "v4.2.1" $version))
+
+        $dates = Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)
+
+        $dates.latest_tag_name | Should -Be "v4.2.1"
+        $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-20T00:00:00Z")
+    }
+
     It "Ignores a major tag that was moved back to an older version" {
         $old = New-Commit "2026-11-01T00:00:00Z" "old"
         $tags = @(
