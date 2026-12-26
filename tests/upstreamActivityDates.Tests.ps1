@@ -93,6 +93,19 @@ Describe "Get-UpstreamActivityDates" {
         $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-01T00:00:00Z")
     }
 
+    It "Reports the release tag [<name>] tagged later on the commit of an older version" -ForEach @(
+        @{ name = "action-v2.0.0" }
+        @{ name = "release-2026-12" }
+    ) {
+        $commit = New-Commit "2026-11-01T00:00:00Z"
+        $tags = @((New-Tag "v1.0.0" $commit), (New-Tag $name (New-AnnotatedTarget "2026-12-01T00:00:00Z" $commit)))
+
+        $dates = Get-UpstreamActivityDates -repoData (New-RepoData -tags $tags)
+
+        $dates.latest_tag_name | Should -Be $name
+        $dates.latest_tag_at | Should -Be (Get-Utc "2026-12-01T00:00:00Z")
+    }
+
     It "Reports the highest version when the dates are equal" {
         $commit = New-Commit "2026-11-01T00:00:00Z"
         $tags = @((New-Tag "v1.9.0" $commit), (New-Tag "v1.10.0" $commit), (New-Tag "v1" $commit))

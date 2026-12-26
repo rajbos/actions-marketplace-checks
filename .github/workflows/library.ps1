@@ -2872,14 +2872,15 @@ function Get-UpstreamActivityDates {
     }
 
     # Leave out moving tags that only alias a version on the same commit: `v4` next to `v4.2.1`,
-    # or `latest` next to any version. Moving one is not a new version, not even when it moves
-    # back to an older one. The newest of the remaining tags wins, whatever its version.
+    # or a name without digits such as `latest` next to any version. Other names, such as
+    # `action-v2.0.0`, are releases of their own. Moving an alias is not a new version, not even
+    # when it moves back to an older one. The newest of the remaining tags wins.
     $latest = $tags |
         Where-Object {
             $tag = $_
             $aliased = $tags | Where-Object {
                 $null -ne $tag.CommitOid -and $_.CommitOid -eq $tag.CommitOid -and $_.Version -ne "" -and
-                ($tag.Version -eq "" -or $_.Version.StartsWith("$($tag.Version)."))
+                ($tag.Name -notmatch '\d' -or ($tag.Version -ne "" -and $_.Version.StartsWith("$($tag.Version).")))
             }
             $null -eq $aliased
         } |
