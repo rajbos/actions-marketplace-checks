@@ -11,6 +11,8 @@ on:
         type: string
 
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/api-upsert.yml
       - .github/workflows/api-upsert.ps1
