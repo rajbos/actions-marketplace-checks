@@ -162,37 +162,120 @@ Describe "GetRepoInfo REST fallback" {
     }
 }
 
-Describe "Release date from a GraphQL answer" {
+Describe "GetMoreInfo refresh through GraphQL" {
+    # Runs the real GetMoreInfo; only the calls that leave the process are mocked
     BeforeAll {
-        $source = Get-Content "$PSScriptRoot/../.github/workflows/repoInfo.ps1" -Raw
-        $match = [regex]::Match($source, '(?s)if \(\$repoData\.latestRelease\) \{.*?\$releaseLookupFailed = [^\r\n]+')
-        $match.Success | Should -Be $true
-        $script:releaseBlock = [scriptblock]::Create($match.Value)
+        # PSGraphQL is not installed in the test environment
+        function Invoke-GraphQLQuery { Param ($Query, $Variables, $Uri, $Headers, [switch] $Raw) }
+
+        # repoInfo.ps1 runs on load, so take only its functions
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile("$PSScriptRoot/../.github/workflows/repoInfo.ps1", [ref]$null, [ref]$null)
+        foreach ($function in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+            . ([scriptblock]::Create($function.Extent.Text))
+        }
+
+        # An entry with nothing stale, so only the backfill can be a reason to refresh it
+        function New-FreshAction {
+            Param ($extraRepoInfo = @{})
+            $repoInfo = @{
+                archived = $false; disabled = $false; updated_at = "2026-01-01T00:00:00Z"
+                latest_release_published_at = "2026-01-02T00:00:00Z"; lastFetched = (Get-Date -Format 'o')
+            }
+            [PSCustomObject]@{
+                name = "o_r"; owner = "actions-marketplace-validations"; upstreamFound = $true; mirrorFound = $true
+                actionType = [PSCustomObject]@{ actionType = "Node" }
+                repoInfo = [PSCustomObject]($repoInfo + $extraRepoInfo)
+                tagInfo = @("v1"); tagInfoCheckedAt = Get-Date
+                releaseInfo = @("v1"); releaseInfoCheckedAt = Get-Date
+                secretScanningEnabled = $true
+                immutableReleases = @{ enabled = $true }; immutableReleasesCheckedAt = Get-Date
+            }
+        }
+
+        function Invoke-Refresh {
+            Param ($action, $response)
+            $script:graphqlResponse = $response
+            $script:errorCounts = @{ UpstreamRepo404 = 0; ForkRepo404 = 0; ActionFile404 = 0; OtherErrors = 0 }
+            $script:errorDetails = @{ UpstreamRepo404 = @(); ForkRepo404 = @(); ActionFile404 = @(); OtherErrors = @() }
+            $forkOrg = "actions-marketplace-validations"
+            $numberOfReposToDo = 10
+            GetMoreInfo -existingForks @($action) -accessToken "token" -startTime (Get-Date) | Out-Null
+        }
+
+        $script:answer = '"isArchived":false,"isDisabled":false,"updatedAt":"2026-02-01T00:00:00Z","defaultBranchRef":{"name":"main","target":{"oid":"c1","committedDate":"2026-02-02T00:00:00Z"}},"refs":{"nodes":[{"name":"v2","target":{"oid":"c1","committedDate":"2026-02-02T00:00:00Z"}}]}'
+        $script:release = '"latestRelease":{"tagName":"v2","publishedAt":"2026-02-03T00:00:00Z"}'
     }
 
-    It "Reports failed: <failed> when <case>" -ForEach @(
-        @{ case = "the date failed inside a returned release"; release = @{ tagName = "v1"; publishedAt = $null }; path = @("r0", "latestRelease", "publishedAt"); failed = $true }
-        @{ case = "the whole release failed"; release = $null; path = @("r0", "latestRelease"); failed = $true }
-        @{ case = "only the tag name failed"; release = @{ tagName = $null; publishedAt = "2026-01-01" }; path = @("r0", "latestRelease", "tagName"); failed = $false }
-        @{ case = "there is no release"; release = $null; path = $null; failed = $false }
+    BeforeEach {
+        Mock Invoke-GraphQLQuery { if ($null -eq $script:graphqlResponse) { throw "network error" }; $script:graphqlResponse }
+        Mock ApiCall { throw "unexpected REST call to $url" }
+        Mock GetRepoInfo { throw "unexpected REST fallback" }
+        Mock Write-Message { }
+    }
+
+    It "Fills the activity dates of a fresh entry that does not have them" {
+        $action = New-FreshAction
+
+        Invoke-Refresh -action $action -response "{`"data`":{`"r0`":{$answer,$release}}}"
+
+        Should -Invoke Invoke-GraphQLQuery -Times 1 -Exactly
+        $action.repoInfo.last_commit_at | Should -Be (Get-Utc "2026-02-02T00:00:00Z")
+        $action.repoInfo.latest_tag_name | Should -Be "v2"
+        $action.repoInfo.latest_tag_at | Should -Be (Get-Utc "2026-02-02T00:00:00Z")
+        $action.repoInfo.latest_release_published_at | Should -Be (Get-Utc "2026-02-03T00:00:00Z")
+    }
+
+    It "Does not refresh a fresh entry whose activity dates were collected (<case>)" -ForEach @(
+        @{ case = "known"; value = "2026-01-01T00:00:00Z" }
+        @{ case = "confirmed null"; value = $null }
     ) {
-        $latest_release_published_at = $null
-        $repoData = @{ latestRelease = $release }
-        $graphqlEntry = @{ Errors = @(if ($path) { [PSCustomObject]@{ path = $path } }) }
-        . $releaseBlock
-        $releaseLookupFailed | Should -Be $failed
+        $action = New-FreshAction -extraRepoInfo @{ last_commit_at = $value; latest_tag_name = $null; latest_tag_at = $null }
+
+        Invoke-Refresh -action $action
+
+        Should -Invoke Invoke-GraphQLQuery -Times 0
+        $action.repoInfo.updated_at | Should -Be "2026-01-01T00:00:00Z"
     }
-}
 
-Describe "repoInfo.ps1 wiring" {
-    BeforeAll { $script:content = Get-Content "$PSScriptRoot/../.github/workflows/repoInfo.ps1" -Raw }
+    It "Leaves a fresh entry alone, without REST calls, when the GraphQL request fails" {
+        $action = New-FreshAction
+        $before = $action | ConvertTo-Json -Depth 5
 
-    It "Backfills entries without activity dates and applies the GraphQL answer" {
-        $content | Should -Match 'Get-Member -inputobject \$action\.repoInfo -name "last_commit_at"'
-        $content | Should -Match '-or \$graphqlResultsByName\.ContainsKey\(\$action\.name\)\) \{'
-        $content | Should -Match 'Get-UpstreamActivityDates -repoData \$repoData -errors \$graphqlEntry\.Errors'
-        ([regex]::Matches($content, 'Set-RepoInfoActivityDates -repoInfo')).Count | Should -Be 2
-        $content | Should -Match '\$releaseLookupFailed = \$null -eq \$latest_release_published_at -and \(Test-GraphQLFieldFailed -errors \$graphqlEntry\.Errors -field "latestRelease"\)'
-        $content | Should -Match '(?s)if \(!\$releaseLookupFailed\) \{\s+\$action\.repoInfo\.latest_release_published_at'
+        Invoke-Refresh -action $action
+
+        Should -Invoke Invoke-GraphQLQuery -Times 1 -Exactly
+        Should -Invoke GetRepoInfo -Times 0
+        $action | ConvertTo-Json -Depth 5 | Should -Be $before
+    }
+
+    It "Keeps stored activity dates when a stale entry falls back to REST" {
+        Mock GetRepoInfo { return ($false, $false, "2026-03-01T00:00:00Z", $null, $null, "etag", $false, $true) }
+        $action = New-FreshAction -extraRepoInfo @{ last_commit_at = "c"; latest_tag_name = "v1"; latest_tag_at = "t" }
+        $action.repoInfo.lastFetched = (Get-Date).AddDays(-20).ToString("o")
+
+        Invoke-Refresh -action $action
+
+        Should -Invoke GetRepoInfo -Times 1 -Exactly
+        $action.repoInfo.updated_at | Should -Be "2026-03-01T00:00:00Z"
+        $action.repoInfo.last_commit_at, $action.repoInfo.latest_tag_name, $action.repoInfo.latest_tag_at | Should -Be @("c", "v1", "t")
+        $action.repoInfo.latest_release_published_at | Should -Be "2026-01-02T00:00:00Z"
+    }
+
+    It "Stores release date [<expected>] when <case>" -ForEach @(
+        @{ case = "the date failed inside a returned release"; release = '{"tagName":"v2","publishedAt":null}'; path = '"r0","latestRelease","publishedAt"'; expected = "2026-01-02T00:00:00Z" }
+        @{ case = "the whole release failed"; release = 'null'; path = '"r0","latestRelease"'; expected = "2026-01-02T00:00:00Z" }
+        @{ case = "only the tag name failed"; release = '{"tagName":null,"publishedAt":"2026-02-03T00:00:00Z"}'; path = '"r0","latestRelease","tagName"'; expected = "2026-02-03T00:00:00Z" }
+        @{ case = "there is no release"; release = 'null'; path = $null; expected = $null }
+    ) {
+        $action = New-FreshAction
+        $errors = if ($path) { ",`"errors`":[{`"message`":`"failed`",`"path`":[$path]}]" } else { "" }
+
+        Invoke-Refresh -action $action -response "{`"data`":{`"r0`":{$answer,`"latestRelease`":$release}}$errors}"
+
+        # Proves the answer was applied, so a kept date is a decision and not a skipped update
+        $action.repoInfo.last_commit_at | Should -Be (Get-Utc "2026-02-02T00:00:00Z")
+        $stored = $action.repoInfo.latest_release_published_at
+        if ($null -eq $expected) { $stored | Should -BeNullOrEmpty }
+        else { ([datetime]$stored).ToUniversalTime() | Should -Be (Get-Utc $expected) }
     }
 }
