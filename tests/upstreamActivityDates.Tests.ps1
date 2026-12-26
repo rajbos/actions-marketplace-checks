@@ -162,6 +162,28 @@ Describe "GetRepoInfo REST fallback" {
     }
 }
 
+Describe "Release date from a GraphQL answer" {
+    BeforeAll {
+        $source = Get-Content "$PSScriptRoot/../.github/workflows/repoInfo.ps1" -Raw
+        $match = [regex]::Match($source, '(?s)if \(\$repoData\.latestRelease\) \{.*?\$releaseLookupFailed = [^\r\n]+')
+        $match.Success | Should -Be $true
+        $script:releaseBlock = [scriptblock]::Create($match.Value)
+    }
+
+    It "Reports failed: <failed> when <case>" -ForEach @(
+        @{ case = "the date failed inside a returned release"; release = @{ tagName = "v1"; publishedAt = $null }; path = @("r0", "latestRelease", "publishedAt"); failed = $true }
+        @{ case = "the whole release failed"; release = $null; path = @("r0", "latestRelease"); failed = $true }
+        @{ case = "only the tag name failed"; release = @{ tagName = $null; publishedAt = "2026-01-01" }; path = @("r0", "latestRelease", "tagName"); failed = $false }
+        @{ case = "there is no release"; release = $null; path = $null; failed = $false }
+    ) {
+        $latest_release_published_at = $null
+        $repoData = @{ latestRelease = $release }
+        $graphqlEntry = @{ Errors = @(if ($path) { [PSCustomObject]@{ path = $path } }) }
+        . $releaseBlock
+        $releaseLookupFailed | Should -Be $failed
+    }
+}
+
 Describe "repoInfo.ps1 wiring" {
     BeforeAll { $script:content = Get-Content "$PSScriptRoot/../.github/workflows/repoInfo.ps1" -Raw }
 
@@ -170,7 +192,7 @@ Describe "repoInfo.ps1 wiring" {
         $content | Should -Match '-or \$graphqlResultsByName\.ContainsKey\(\$action\.name\)\) \{'
         $content | Should -Match 'Get-UpstreamActivityDates -repoData \$repoData -errors \$graphqlEntry\.Errors'
         ([regex]::Matches($content, 'Set-RepoInfoActivityDates -repoInfo')).Count | Should -Be 2
-        $content | Should -Match '\$releaseLookupFailed = \$null -eq \$repoData\.latestRelease -and \(Test-GraphQLFieldFailed -errors \$graphqlEntry\.Errors -field "latestRelease"\)'
+        $content | Should -Match '\$releaseLookupFailed = \$null -eq \$latest_release_published_at -and \(Test-GraphQLFieldFailed -errors \$graphqlEntry\.Errors -field "latestRelease"\)'
         $content | Should -Match '(?s)if \(!\$releaseLookupFailed\) \{\s+\$action\.repoInfo\.latest_release_published_at'
     }
 }
