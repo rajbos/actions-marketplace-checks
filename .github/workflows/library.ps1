@@ -65,6 +65,43 @@ function Get-GitHubAppTokenManagerInstance {
     return $script:GitHubAppTokenManagerInstance
 }
 
+function Update-GitHubAppToken {
+    <#
+    .SYNOPSIS
+    Returns the given token while it is still valid long enough, otherwise a new one.
+    .DESCRIPTION
+    Installation tokens expire after one hour. Long loops call this before each ApiCall, because
+    ApiCall can only rotate tokens it created itself, not the one that its caller holds.
+    Throws when no new token can be created.
+    .PARAMETER tokenInfo
+    The result of GetTokenForOrganization, or of an earlier call to this function.
+    .PARAMETER force
+    Always create a new token, for example after a 401.
+    #>
+    Param (
+        [Parameter(Mandatory=$true)]
+        $tokenInfo,
+        [string] $organization = $env:APP_ORGANIZATION,
+        [int] $minMinutesUntilExpiration = 15,
+        [bool] $force = $false
+    )
+
+    $expiresSoon = $null -ne $tokenInfo.ExpiresAt -and (Test-TokenExpiration -expirationTime $tokenInfo.ExpiresAt -warningMinutes $minMinutesUntilExpiration)
+    if (-not $force -and -not $expiresSoon) {
+        return $tokenInfo
+    }
+
+    Write-Host "Requesting a new GitHub App token, the current one $(if ($force) { 'was rejected' } else { "expires at [$($tokenInfo.ExpiresAt.ToString('u'))]" })"
+    $manager = Get-GitHubAppTokenManagerInstance
+    if ($null -eq $manager) {
+        throw "No GitHub App is configured to create a new token"
+    }
+    $newToken = $manager.GetTokenForOrganization($organization)
+    # Calls that do not pass a token use this one
+    $env:GITHUB_TOKEN = $newToken.Token
+    return $newToken
+}
+
 <#
 .SYNOPSIS
 Resets the tracking of tried GitHub Apps for rate limiting.

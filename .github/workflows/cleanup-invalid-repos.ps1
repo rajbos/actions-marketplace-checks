@@ -8,6 +8,7 @@ Param (
 . $PSScriptRoot/library.ps1
 
 $resolvedToken = $access_token
+$tokenResult = $null    # Only set for a GitHub App token, which can be renewed
 
 if ([string]::IsNullOrWhiteSpace($resolvedToken)) {
     try {
@@ -34,6 +35,7 @@ $MaxDisplayReposCleaned = 10    # Maximum number of repos to display in "cleaned
 # The job stops after 120 minutes. Deleted repos leave the status file only after the last
 # deletion, so stop deleting (and waiting for rate limits) in time to save the result.
 $deletionDeadline = (Get-Date).AddMinutes(85)
+$MaxConsecutiveUnauthorized = 3 # Stop deleting after this many 401 responses in a row
 
 function Test-RepoExists {
     Param (
@@ -288,12 +290,15 @@ function RemoveRepos {
         $owner,
         $dryRun,
         $maxCount,
-        $deadline
+        $deadline,
+        $tokenInfo = $null, # GitHub App token to renew before it expires. Without it, $access_token is used as is
+        $maxUnauthorized = 3
     )
 
     $i = 1
     $repoCount = $repos.Count
     $deletedCount = 0
+    $unauthorizedCount = 0  # Consecutive 401 responses
     $cleanedRepos = New-Object System.Collections.ArrayList
     
     if ($dryRun) {
@@ -314,6 +319,20 @@ function RemoveRepos {
             Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
             break
         }
+        if (-not $dryRun -and $unauthorizedCount -ge $maxUnauthorized) {
+            Write-Host "::warning::Cleanup stopped after [$unauthorizedCount] unauthorized responses in a row, [$deletedCount] repos were deleted. The next run continues."
+            break
+        }
+        if (-not $dryRun -and $null -ne $tokenInfo) {
+            try {
+                $tokenInfo = Update-GitHubAppToken -tokenInfo $tokenInfo -force ($unauthorizedCount -gt 0)
+                $access_token = $tokenInfo.Token
+            }
+            catch {
+                Write-Host "::warning::Cleanup stopped after [$deletedCount] repos, no new token available: $($_.Exception.Message). The next run continues."
+                break
+            }
+        }
         $repoName = $repo.name
         Write-Host "$($i)/$($repoCount) Would delete repo [$($owner)/$($repoName)]"
         Write-Host "  Reason: $($repo.reason)"
@@ -325,6 +344,7 @@ function RemoveRepos {
                     $script:ApiCallDeadline = $deadline.ToUniversalTime()
                 }
                 $result = ApiCall -method DELETE -url $url -access_token $access_token -returnErrorInfo $true
+                $unauthorizedCount = if ($result.Error -and $result.StatusCode -eq 401) { $unauthorizedCount + 1 } else { 0 }
                 if ($result.DeadlineReached) {
                     # Waiting for the rate limit would take too long, so the next calls would fail as well
                     Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
@@ -544,7 +564,7 @@ $totalCleaned = 0
 $totalRemovedFromStatus = 0
 $cleanedRepos = @()
 if ($reposToCleanup.Count -gt 0) {
-    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo -deadline $deletionDeadline
+    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo -deadline $deletionDeadline -tokenInfo $tokenResult -maxUnauthorized $MaxConsecutiveUnauthorized
     $totalCleaned = $cleanupResult.count
     $cleanedRepos = $cleanupResult.repos
     
