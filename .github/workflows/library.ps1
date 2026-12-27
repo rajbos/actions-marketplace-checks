@@ -6928,7 +6928,10 @@ function Show-ConsolidatedChunkSummary {
 
 # Fields of the status records that hold one measurement. Their values only make sense together, so
 # they are never merged field by field.
-$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents')
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage')
+
+# Lists that are only valid together with the ETag of the response they came from
+$script:statusListEtags = [ordered]@{ tagInfo = 'tagInfoEtag'; releaseInfo = 'releaseInfoEtag' }
 
 function Read-StatusRecords {
     Param (
@@ -6982,7 +6985,16 @@ function Get-StatusFieldChanges {
             # A new object: list its fields, so it does not replace what another run put there
             Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents
         }
-        elseif ($null -eq $baselineProperty -or -not (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+        elseif ($null -ne $baselineProperty -and (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            # An append-only history: save only the new entries, so entries from other runs stay
+            $knownEntries = @($baselineProperty.Value | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+            $appended = @($property.Value | Where-Object { (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+            [PSCustomObject]@{ path = $path; appended = $appended; knownParents = $knownParents }
+        }
+        else {
             [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents; replacesObject = $baselineProperty.Value -is [System.Management.Automation.PSCustomObject] }
         }
     }
@@ -6992,6 +7004,45 @@ function Get-StatusFieldChanges {
             [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; oldValue = $property.Value; knownParents = $knownParents }
         }
     }
+}
+
+<#
+    .SYNOPSIS
+    Keeps the tag and release lists together with their ETag in the changes of a record.
+
+    .DESCRIPTION
+    A list with the ETag of another response would never be corrected: GitHub keeps answering that
+    nothing changed. So when one of the two changed, both are saved. A failed fetch leaves an empty
+    list without a new ETag. That result is dropped, unless there was no list at all yet.
+#>
+function Join-StatusListEtags {
+    Param (
+        $baseline,
+        $updated,
+        [object[]] $changes
+    )
+
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        $pairChanges = @($changes | Where-Object { $_.path[0] -in @($listName, $etagName) })
+        if ($pairChanges.Count -eq 0) {
+            continue
+        }
+        $changes = @($changes | Where-Object { $_.path[0] -notin @($listName, $etagName) })
+
+        $isEmpty = @($updated.$listName | Where-Object { $null -ne $_ }).Count -eq 0
+        $hasNewEtag = $null -ne $updated.$etagName -and $updated.$etagName -cne $baseline.$etagName
+        if ($isEmpty -and -not $hasNewEtag) {
+            if ($null -eq $baseline.$listName) {
+                $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; isNew = $true; knownParents = 0 }
+            }
+            continue
+        }
+
+        $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; knownParents = 0 }
+        $changes += [PSCustomObject]@{ path = @($etagName); value = $updated.$etagName; knownParents = 0 }
+    }
+    return $changes
 }
 
 <#
@@ -7051,6 +7102,7 @@ function Save-StatusChanges {
         }
         elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
             $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
+            $changes = @(Join-StatusListEtags -baseline $baseline -updated $record -changes $changes)
             if ($changes.Count -gt 0) {
                 $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes; baselineFields = @($baseline.PSObject.Properties.Name) })
             }
@@ -7063,6 +7115,43 @@ function Save-StatusChanges {
     Write-Message -message "Saved the changes of [$(DisplayIntWithDots $changedRecords.Count)] records" -logToSummary $true
 }
 
+function Add-ReleaseObservations {
+    Param (
+        $record,
+        $observations
+    )
+
+    $current = @($record.immutableReleaseObservations | Where-Object { $null -ne $_ })
+    $knownEntries = @($current | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+    $appended = @($observations | Where-Object { $null -ne $_ -and (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+    $record | Add-Member -Name immutableReleaseObservations -Value @($current + $appended) -MemberType NoteProperty -Force
+}
+
+<#
+    .SYNOPSIS
+    Recalculates the release coverage and summary, which can depend on results of several runs.
+#>
+function Update-ReleaseCoverageFields {
+    Param (
+        $record
+    )
+
+    if ($null -ne $record.immutableReleaseObservations) {
+        $coverage = Get-ImmutableReleaseCoverage -observations $record.immutableReleaseObservations
+        # The summary text contains all counts
+        if ($record.immutableReleaseCoverage.summary -cne $coverage.summary -or $record.immutableReleaseCoverage.latestReleaseImmutable -cne $coverage.latestReleaseImmutable) {
+            $record | Add-Member -Name immutableReleaseCoverage -Value ([PSCustomObject]$coverage) -MemberType NoteProperty -Force
+        }
+    }
+
+    if ($null -ne $record.immutableReleasePolicy -or $null -ne $record.immutableReleaseCoverage) {
+        $summary = Get-ImmutableReleaseSummary -policyStatus $record.immutableReleasePolicy -coverage $record.immutableReleaseCoverage
+        if ($record.immutableReleaseSummary -cne $summary) {
+            $record | Add-Member -Name immutableReleaseSummary -Value $summary -MemberType NoteProperty -Force
+        }
+    }
+}
+
 function Set-StatusFieldChange {
     Param (
         $record,
@@ -7070,6 +7159,11 @@ function Set-StatusFieldChange {
     )
 
     $path = @($change.path)
+    if ($null -ne $change.appended) {
+        Add-ReleaseObservations -record $record -observations $change.appended
+        return
+    }
+
     $target = $record
     for ($depth = 0; $depth -lt $path.Count - 1; $depth++) {
         $name = $path[$depth]
@@ -7092,7 +7186,7 @@ function Set-StatusFieldChange {
             $target.PSObject.Properties.Remove($path[-1])
         }
     }
-    elseif ($change.isNew -and $null -eq $change.value -and $null -ne $target.PSObject.Properties[$path[-1]]) {
+    elseif ($change.isNew -and @($change.value | Where-Object { $null -ne $_ }).Count -eq 0 -and $null -ne $target.PSObject.Properties[$path[-1]]) {
         # This run only added an empty field, which must not clear a value from another run
         return
     }
@@ -7111,9 +7205,28 @@ function Add-MissingStatusFields {
         $source
     )
 
+    # A list and its ETag have to come from the same run
+    $skippedFields = @()
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        if ($null -ne $target.$etagName) {
+            $skippedFields += $listName, $etagName
+        }
+        elseif ($null -ne $source.$etagName) {
+            $target | Add-Member -Name $listName -Value $source.$listName -MemberType NoteProperty -Force
+            $target | Add-Member -Name $etagName -Value $source.$etagName -MemberType NoteProperty -Force
+        }
+    }
+
     foreach ($property in $source.PSObject.Properties) {
         $existingValue = $target.($property.Name)
-        if ($null -eq $existingValue) {
+        if ($property.Name -in $skippedFields) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            Add-ReleaseObservations -record $target -observations $property.Value
+        }
+        elseif ($null -eq $existingValue) {
             $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
         }
         elseif ($property.Name -notin $script:statusMeasurementFields -and $existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
@@ -7188,6 +7301,7 @@ function Merge-PartialStatusUpdates {
                     if ($null -ne $existing) {
                         # Another run added it as well: only fill in what that run did not know
                         Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
+                        Update-ReleaseCoverageFields -record $existing
                         Clear-StaleContainerScan -action $existing | Out-Null
                     }
                     elseif ($addNewRecords) {
@@ -7210,6 +7324,9 @@ function Merge-PartialStatusUpdates {
                 else {
                     foreach ($change in $changedRecord.changes) {
                         Set-StatusFieldChange -record $existing -change $change
+                    }
+                    if (@($changedRecord.changes | Where-Object { $_.path[0] -like 'immutableRelease*' }).Count -gt 0) {
+                        Update-ReleaseCoverageFields -record $existing
                     }
                     # The scan and the action type can come from different runs
                     Clear-StaleContainerScan -action $existing | Out-Null

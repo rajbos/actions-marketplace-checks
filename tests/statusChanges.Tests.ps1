@@ -98,6 +98,84 @@ Describe "Saving only what a run changed" {
         $scan.scanError | Should -BeNullOrEmpty
     }
 
+    It "Should keep the release observations of both runs and recalculate the coverage" {
+        $observation = { param($id, $day, $status = 'present') @{ releaseId = $id; publishedAt = "2026-01-0$($id)T00:00:00Z"; immutabilityState = 'unknown'; status = $status; observedAt = "2026-02-0$($day)T00:00:00Z" } }
+        $record = { param($observations)
+            $coverage = Get-ImmutableReleaseCoverage -observations $observations
+            @{ name = 'a'; immutableReleasePolicy = 'enabled'; immutableReleaseObservations = @($observations); immutableReleaseCoverage = $coverage; immutableReleaseSummary = "Enabled; $($coverage.summary)" }
+        }
+        $first = & $observation 1 1
+        $second = & $observation 2 1
+
+        Invoke-SaveFlow `
+            -baseline (& $record @($first, $second)) `
+            -updated (& $record @($first, $second, (& $observation 1 2 'deleted'))) `
+            -current (& $record @($first, $second, (& $observation 2 3 'deleted'), (& $observation 3 3)))
+
+        $saved = Get-Record 'a'
+        @($saved.immutableReleaseObservations).Count | Should -Be 5
+        $saved.immutableReleaseCoverage.releasesConsidered | Should -Be 1 -Because 'only release 3 is left'
+        $saved.immutableReleaseCoverage.unknownCount | Should -Be 1
+        $saved.immutableReleaseSummary | Should -Be "Enabled; $($saved.immutableReleaseCoverage.summary)"
+    }
+
+    It "Should keep a single first observation as a list" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -current @{ name = 'a' } `
+            -updated @{ name = 'a'; immutableReleaseObservations = @(@{ releaseId = 1; status = 'present'; immutabilityState = 'unknown' }) }
+
+        , (Get-Record 'a').immutableReleaseObservations | Should -BeOfType [array]
+        (Get-Record 'a').immutableReleaseCoverage.releasesConsidered | Should -Be 1
+    }
+
+    It "Should drop the empty <list> list of a failed fetch" -ForEach @(@{ list = 'tagInfo' }, @{ list = 'releaseInfo' }) {
+        $record = { param($values, $etag) @{ name = 'a'; $list = $values; "$($list)Etag" = $etag } }
+
+        $saved = Invoke-SaveFlow -baseline (& $record @('v1') 'e1') -updated (& $record @() 'e1') -current (& $record @('v1', 'v2') 'e2')
+
+        $saved | Should -BeFalse
+        (Get-Record 'a').$list | Should -Be @('v1', 'v2')
+        (Get-Record 'a')."$($list)Etag" | Should -Be 'e2'
+    }
+
+    It "Should not let a failed first fetch clear a saved list" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -updated @{ name = 'a'; tagInfo = @() } -current @{ name = 'a'; tagInfo = @('v1'); tagInfoEtag = 'e1' }
+
+        (Get-Record 'a').tagInfo | Should -Be @('v1')
+        (Get-Record 'a').tagInfoEtag | Should -Be 'e1'
+    }
+
+    It "Should save a list together with its ETag, also when only the ETag changed" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; tagInfo = @('v1'); tagInfoEtag = 'e1' } `
+            -updated @{ name = 'a'; tagInfo = @('v1'); tagInfoEtag = 'e3' } `
+            -current @{ name = 'a'; tagInfo = @('v1', 'v2'); tagInfoEtag = 'e2' }
+
+        (Get-Record 'a').tagInfo | Should -Be @('v1')
+        (Get-Record 'a').tagInfoEtag | Should -Be 'e3'
+    }
+
+    It "Should save an emptied list when the fetch succeeded" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; tagInfo = @('v1'); tagInfoEtag = 'e1' } `
+            -updated @{ name = 'a'; tagInfo = $null; tagInfoEtag = 'e2' } `
+            -current @{ name = 'a'; tagInfo = @('v1'); tagInfoEtag = 'e1' }
+
+        (Get-Record 'a').tagInfo | Should -BeNullOrEmpty
+        (Get-Record 'a').tagInfoEtag | Should -Be 'e2'
+    }
+
+    It "Should take a list and its ETag from the same run when two runs added the record" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -addNewRecords `
+            -updated @(@{ name = 'a' }, @{ name = 'new'; tagInfo = @('v1'); tagInfoEtag = 'e1'; releaseInfo = @('r1'); releaseInfoEtag = 'e1' }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; tagInfo = @(); releaseInfo = $null; releaseInfoEtag = 'e2' })
+
+        $record = Get-Record 'new'
+        $record.tagInfo | Should -Be @('v1')
+        $record.tagInfoEtag | Should -Be 'e1'
+        $record.releaseInfo | Should -BeNullOrEmpty
+        $record.releaseInfoEtag | Should -Be 'e2'
+    }
+
     It "Should not bring back part of an object that another run removed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; v = 1; repoInfo = @{ archived = $false; extra = @{ x = 1; y = 1 } } } `
