@@ -3,6 +3,8 @@ name: Enable Dependabot
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/dependabot-updates.yml
       - .github/workflows/dependabot-updates.ps1

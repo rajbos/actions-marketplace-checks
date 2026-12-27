@@ -23,6 +23,8 @@ name: AI description generation
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/ai-description-generation.yml
       - .github/workflows/ai-description-generation.ps1

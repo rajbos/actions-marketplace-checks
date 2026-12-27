@@ -17,6 +17,8 @@ name: Description backfill
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/description-backfill.yml
       - .github/workflows/description-backfill.ps1
