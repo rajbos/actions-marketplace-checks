@@ -140,7 +140,7 @@ jobs:
     name: Update mirrors (chunk ${{ matrix.chunk-id }})
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

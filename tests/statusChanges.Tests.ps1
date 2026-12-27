@@ -78,6 +78,26 @@ Describe "Saving only what a run changed" {
         $saved.high | Should -Be 2
     }
 
+    It "Should not bring back a scan that another run removed" {
+        $saved = Invoke-SaveFlow `
+            -baseline @{ name = 'a'; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 1 } } } `
+            -updated @{ name = 'a'; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3 } } } `
+            -current @{ name = 'a'; actionType = @{ actionDockerType = 'Dockerfile' } }
+
+        $saved | Should -BeFalse
+        (Get-Record 'a').actionType.PSObject.Properties['containerScan'] | Should -BeNullOrEmpty
+    }
+
+    It "Should not mix two scans when two runs added the same record" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } `
+            -updated @(@{ name = 'a' }, @{ name = 'new'; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 0; scanError = 'failed' } } }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3; scanError = $null } } }) -addNewRecords
+
+        $scan = (Get-Record 'new').actionType.containerScan
+        $scan.critical | Should -Be 3
+        $scan.scanError | Should -BeNullOrEmpty
+    }
+
     It "Should not bring back part of an object that another run removed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; v = 1; repoInfo = @{ archived = $false; extra = @{ x = 1; y = 1 } } } `
@@ -257,30 +277,5 @@ Describe "Mirror chunk time limit" {
 
         Should -Invoke SyncMirrorWithUpstream -Times 2 -Exactly
         @($result.processedForks).Count | Should -Be 3
-    }
-
-    It "Should record nothing for a mirror whose API calls were cut off" {
-        $global:RateLimitExceeded = $false
-        Mock Write-Host { }
-        Mock Write-Message { }
-        Mock Write-Warning { }
-        function ForkActionRepo { }
-        Mock ForkActionRepo { }
-        Mock SyncMirrorWithUpstream {
-            $script:deadlineDuringSync = $script:ApiCallDeadline
-            Get-ApiDeadlineResult -url 'repos/o/a' | Out-Null
-            @{ success = $false; error_type = 'mirror_not_found'; message = 'not found' }
-        }
-        $forks = 'o_a', 'o_b' | ForEach-Object { [PSCustomObject]@{ name = $_; mirrorFound = $true; upstreamFound = $true } }
-
-        $result = UpdateForkedReposChunk -existingForks $forks -forkNamesToProcess $forks.name -chunkId 0 -deadline (Get-Date).AddMinutes(5)
-
-        Should -Invoke SyncMirrorWithUpstream -Times 1 -Exactly
-        Should -Invoke ForkActionRepo -Times 0 -Exactly
-        $deadlineDuringSync | Should -Not -BeNullOrEmpty
-        $script:ApiCallDeadline | Should -BeNullOrEmpty
-        $forks[0].mirrorFound | Should -BeTrue
-        $forks[0].PSObject.Properties['lastSyncError'] | Should -BeNullOrEmpty
-        @($result.failedRepos).Count | Should -Be 0
     }
 }

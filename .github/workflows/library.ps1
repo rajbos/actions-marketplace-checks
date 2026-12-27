@@ -30,8 +30,6 @@ $script:ProactiveCheckOverviewTtlSeconds = 120  # refresh at most once per 2 min
 # Optional UTC time after which ApiCall stops waiting and retrying. Set by callers that have a time
 # budget; a deadline only fails the calls of that caller, it does not stop the run.
 $script:ApiCallDeadline = $null
-# Set when a call was given up because of that deadline: its empty result says nothing about the repo
-$script:ApiCallDeadlineReached = $false
 
 # default variables
 $forkOrg = "actions-marketplace-validations"
@@ -1041,7 +1039,6 @@ function Get-ApiDeadlineResult {
         [bool] $returnErrorInfo
     )
 
-    $script:ApiCallDeadlineReached = $true
     $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
     Write-Host $message
     if ($returnErrorInfo) {
@@ -6929,6 +6926,10 @@ function Show-ConsolidatedChunkSummary {
     }
 }
 
+# Fields of the status records that hold one measurement. Their values only make sense together, so
+# they are never merged field by field.
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents')
+
 function Read-StatusRecords {
     Param (
         [string] $filePath
@@ -6972,7 +6973,7 @@ function Get-StatusFieldChanges {
     foreach ($property in $updated.PSObject.Properties) {
         $path = @($parentPath) + $property.Name
         $baselineProperty = $baseline.PSObject.Properties[$property.Name]
-        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin @('containerScan', 'vulnerabilityStatus', 'dependents')
+        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin $script:statusMeasurementFields
 
         if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
             Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1)
@@ -6982,7 +6983,7 @@ function Get-StatusFieldChanges {
             Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents
         }
         elseif ($null -eq $baselineProperty -or -not (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
-            [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents }
+            [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents; replacesObject = $baselineProperty.Value -is [System.Management.Automation.PSCustomObject] }
         }
     }
 
@@ -7095,6 +7096,10 @@ function Set-StatusFieldChange {
         # This run only added an empty field, which must not clear a value from another run
         return
     }
+    elseif ($change.replacesObject -and $null -eq $target.($path[-1])) {
+        # Another run removed the object that this run updated, so the update is outdated
+        return
+    }
     else {
         $target | Add-Member -Name $path[-1] -Value $change.value -MemberType NoteProperty -Force
     }
@@ -7111,7 +7116,7 @@ function Add-MissingStatusFields {
         if ($null -eq $existingValue) {
             $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
         }
-        elseif ($existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
+        elseif ($property.Name -notin $script:statusMeasurementFields -and $existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
             Add-MissingStatusFields -target $existingValue -source $property.Value
         }
     }

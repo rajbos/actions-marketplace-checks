@@ -7,8 +7,8 @@ Param (
     [string[]] $appIds = @($env:APP_ID, $env:APP_ID_2, $env:APP_ID_3),
     [string[]] $appPrivateKeys = @($env:APPLICATION_PRIVATE_KEY, $env:APPLICATION_PRIVATE_KEY_2, $env:APPLICATION_PRIVATE_KEY_3),
   [string] $appOrganization = $env:APP_ORGANIZATION,
-  # The job stops after 30 minutes. Results are saved after the last mirror, so stop in time to
-  # finish the running mirror, collect the changes and upload them.
+  # Results are saved after the last mirror, so start no new mirror after this. The job limit of 45
+  # minutes leaves room for a mirror that has to wait for a rate limit (at most 20 minutes).
   [int] $maxRuntimeMinutes = 22
 )
 
@@ -81,8 +81,6 @@ function UpdateForkedReposChunk {
 
     foreach ($existingFork in $forksToProcess) {
 
-        $deadlineMessage = "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results"
-
         # Check if rate limit has been exceeded with long reset time
         if (Test-RateLimitExceeded) {
             Write-Warning "Rate limit exceeded with long reset time, stopping chunk processing"
@@ -92,14 +90,9 @@ function UpdateForkedReposChunk {
         }
 
         if ($deadline -and (Get-Date) -ge $deadline) {
-            Write-Message -message $deadlineMessage -logToSummary $true
+            Write-Message -message "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results" -logToSummary $true
             break
         }
-
-        # Do not wait for a rate limit past the deadline. Set for every mirror, because loading
-        # functions.ps1 below resets it.
-        $script:ApiCallDeadline = if ($deadline) { $deadline.ToUniversalTime() } else { $null }
-        $script:ApiCallDeadlineReached = $false
 
         # Ensure default flags if missing
         if ($null -eq $existingFork.mirrorFound) {
@@ -126,12 +119,6 @@ function UpdateForkedReposChunk {
         
         $storedMirrorSha = $existingFork.mirrorCommitSha
         $result = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $storedMirrorSha
-
-        # A call that was cut off looks like a missing repo or a failed sync, so record nothing
-        if ($script:ApiCallDeadlineReached -and -not $result.success) {
-            Write-Message -message $deadlineMessage -logToSummary $true
-            break
-        }
 
         if ($result.success) {
             # Update the sync timestamp for all successfully checked repos
@@ -193,11 +180,6 @@ function UpdateForkedReposChunk {
                     $createResult = $false
                 }
 
-                if ($script:ApiCallDeadlineReached -and -not $createResult) {
-                    Write-Message -message $deadlineMessage -logToSummary $true
-                    break
-                }
-
                 if ($createResult) {
                     # Mark mirrorFound true and retry one sync
                     $mirrorsCreated++
@@ -205,10 +187,6 @@ function UpdateForkedReposChunk {
                     Write-Host "Created mirror [$forkOrg/$($existingFork.name)], retrying sync"
                     # A freshly created mirror has no cached SHA to trust yet
                     $retry = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $null
-                    if ($script:ApiCallDeadlineReached -and -not $retry.success) {
-                        Write-Message -message $deadlineMessage -logToSummary $true
-                        break
-                    }
                     if ($retry.success) {
                         Write-Host "Successfully synced newly created mirror [$($existingFork.name)]"
                         $synced++
@@ -306,7 +284,6 @@ function UpdateForkedReposChunk {
         
         $i++ | Out-Null
     }
-    $script:ApiCallDeadline = $null
 
     Write-Message -message "" -logToSummary $true
     Write-Message -message "## Chunk [$chunkId] - Mirror Sync Summary" -logToSummary $true
