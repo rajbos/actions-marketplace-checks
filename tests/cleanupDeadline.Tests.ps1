@@ -30,18 +30,18 @@ Describe "RemoveRepos deadline" {
         (RemoveRepos -repos $repos -owner 'o' -dryRun $false -maxCount 10 -deadline (Get-Date).AddHours(1)).count | Should -Be 3
     }
 
-    It "Should bound each call by the deadline and not count a call that hit it" {
+    It "Should bound each call by the deadline and stop at a call that would pass it" {
         $deadline = (Get-Date).AddHours(1)
         $script:seen = @()
         Mock ApiCall {
             $script:seen += $script:ApiCallDeadline
-            if ($url -like '*b_2') { return @{ Error = $true; Message = 'deadline' } }
+            if ($url -like '*b_2') { return @{ Error = $true; StatusCode = 0; DeadlineReached = $true } }
         }
 
         $result = RemoveRepos -repos $repos -owner 'o' -dryRun $false -maxCount 10 -deadline $deadline
 
-        $result.repos.name | Should -Be @('a_1', 'c_3')
-        $seen | Should -Be @($deadline.ToUniversalTime(), $deadline.ToUniversalTime(), $deadline.ToUniversalTime())
+        $result.repos.name | Should -Be 'a_1'
+        $seen | Should -Be @($deadline.ToUniversalTime(), $deadline.ToUniversalTime())
         $script:ApiCallDeadline | Should -BeNullOrEmpty
     }
 
@@ -52,6 +52,14 @@ Describe "RemoveRepos deadline" {
 
         $result.repos.name | Should -Be 'a_1'
         Should -Invoke ApiCall -Times 2 -Exactly
+    }
+
+    It "Should not delete anything when the rate limit was already exceeded" {
+        $global:RateLimitExceeded = $true
+        Mock ApiCall { }
+
+        (RemoveRepos -repos $repos -owner 'o' -dryRun $false -maxCount 10).count | Should -Be 0
+        Should -Invoke ApiCall -Times 0 -Exactly
     }
 
     It "Should count a mirror that is already gone, but not other errors" {

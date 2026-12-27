@@ -1042,7 +1042,7 @@ function Get-ApiDeadlineResult {
     $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
     Write-Host $message
     if ($returnErrorInfo) {
-        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url }
+        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url; DeadlineReached = $true }
     }
     return $null
 }

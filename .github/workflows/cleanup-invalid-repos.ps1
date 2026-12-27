@@ -310,6 +310,10 @@ function RemoveRepos {
             Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
             break
         }
+        if (-not $dryRun -and $global:RateLimitExceeded) {
+            Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
+            break
+        }
         $repoName = $repo.name
         Write-Host "$($i)/$($repoCount) Would delete repo [$($owner)/$($repoName)]"
         Write-Host "  Reason: $($repo.reason)"
@@ -321,16 +325,21 @@ function RemoveRepos {
                     $script:ApiCallDeadline = $deadline.ToUniversalTime()
                 }
                 $result = ApiCall -method DELETE -url $url -access_token $access_token -returnErrorInfo $true
-                # 404 means the mirror is already gone: an earlier run stopped before saving, or
-                # ApiCall repeated a successful delete after waiting for a rate limit
-                if ($result.Error -and $result.StatusCode -ne 404) {
+                if ($result.DeadlineReached) {
+                    # Waiting for the rate limit would take too long, so the next calls would fail as well
+                    Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
+                    break
+                }
+                elseif ($result.Error -and $result.StatusCode -ne 404) {
+                    # A 404 is not an error: it means the mirror is already gone: an earlier run stopped before saving, or
+                    # ApiCall repeated a successful delete after waiting for a rate limit
                     Write-Host "  Error deleting [$owner/$repoName]: $($result.Message)"
                 }
                 elseif ($global:RateLimitExceeded) {
                     # ApiCall returns nothing when it gives up on a rate limit, so it is unknown whether
-                    # this repo was deleted. It stays listed and the next run settles it.
-                    Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
-                    break
+                    # this repo was deleted. It stays listed and the next run settles it. The check at
+                    # the start of the loop stops this run.
+                    Write-Host "  Stopped deleting [$owner/$repoName]: rate limit exceeded"
                 }
                 else {
                     Write-Host "  Successfully deleted [$owner/$repoName]"
