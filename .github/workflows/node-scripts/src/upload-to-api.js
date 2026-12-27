@@ -604,6 +604,53 @@ function buildActionData(action, existingAction = null) {
   return actionData;
 }
 
+const LIST_PAGE_SIZE = 1000;
+const LIST_PAGE_TIMEOUT_MS = 120_000;
+
+/**
+ * Retrieves all stored actions page by page. Asking for everything in one request
+ * makes the API scan the whole table, which exceeds the gateway timeout (HTTP 502).
+ *
+ * Throws when any page fails: callers treat an action that is missing from the list
+ * as new, so a partial list would overwrite stored data.
+ *
+ * @param {string} apiUrl - The function app root, without the /api prefix
+ * @returns {Promise<object[]>} - All stored actions
+ */
+async function listExistingActions(apiUrl) {
+  const baseUrl = apiUrl.replace(/\/+$/, '') + '/api/actions/list?limit=' + LIST_PAGE_SIZE;
+  const actions = [];
+  const seenCursors = new Set();
+  let cursor = null;
+
+  do {
+    const url = cursor ? baseUrl + '&cursor=' + encodeURIComponent(cursor) : baseUrl;
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(LIST_PAGE_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      throw new Error('Listing actions failed with HTTP ' + response.status + ' after [' + actions.length + '] actions');
+    }
+
+    const body = await response.json();
+    if (!Array.isArray(body?.items)) {
+      throw new Error('Listing actions returned an unexpected response after [' + actions.length + '] actions');
+    }
+    for (const item of body.items) {
+      actions.push(item);
+    }
+
+    cursor = body.nextCursor || null;
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('Listing actions returned the same cursor twice after [' + actions.length + '] actions');
+    }
+    seenCursors.add(cursor);
+  } while (cursor);
+
+  return actions;
+}
+
 async function uploadActions() {
   const apiUrl = process.argv[2];
   const functionKey = process.argv[3];
@@ -679,32 +726,28 @@ async function uploadActions() {
   try {
     console.log('Retrieving existing actions from API for comparison...');
     const listStart = Date.now();
-    const existingActions = await client.listActions();
+    const existingActions = await listExistingActions(apiUrl);
     const listDurationMs = Date.now() - listStart;
-    if (Array.isArray(existingActions)) {
-      existingListAvailable = true;
-      for (const existing of existingActions) {
-        if (!existing || !existing.owner || !existing.name) {
-          continue;
-        }
-        const key = existing.owner + '/' + existing.name;
-        existingIndex.set(key, existing);
+    existingListAvailable = true;
+    for (const existing of existingActions) {
+      if (!existing || !existing.owner || !existing.name) {
+        continue;
       }
-      const formattedDuration = formatDuration(listDurationMs);
-      console.log('Indexed [' + existingIndex.size + '] existing actions for comparison in [' + formattedDuration + '].');
-
-      // Emit structured stats so the PowerShell wrapper can surface this
-      // information in the GitHub Actions step summary.
-      console.log('__LIST_STATS_START__');
-      console.log(JSON.stringify({
-        existingCount: existingIndex.size,
-        listDurationMs: listDurationMs,
-        listDurationHuman: formattedDuration
-      }, null, 2));
-      console.log('__LIST_STATS_END__');
-    } else {
-      console.log('Existing actions list was not an array; skipping pre-comparison.');
+      const key = existing.owner + '/' + existing.name;
+      existingIndex.set(key, existing);
     }
+    const formattedDuration = formatDuration(listDurationMs);
+    console.log('Indexed [' + existingIndex.size + '] existing actions for comparison in [' + formattedDuration + '].');
+
+    // Emit structured stats so the PowerShell wrapper can surface this
+    // information in the GitHub Actions step summary.
+    console.log('__LIST_STATS_START__');
+    console.log(JSON.stringify({
+      existingCount: existingIndex.size,
+      listDurationMs: listDurationMs,
+      listDurationHuman: formattedDuration
+    }, null, 2));
+    console.log('__LIST_STATS_END__');
   } catch (error) {
     const summary = formatErrorForSummary(error);
     console.error('Warning: failed to retrieve existing actions for comparison: ' + summary);
@@ -892,6 +935,7 @@ if (require.main === module) {
 
 module.exports = {
   uploadActions,
+  listExistingActions,
   formatDuration,
   formatErrorForSummary,
   parseSemverLike,

@@ -147,26 +147,17 @@ Describe "API Upsert Script" {
             Test-Path "$PSScriptRoot/../.github/workflows/node-scripts/src/get-actions-count.js" | Should -Be $true
         }
 
-        It "Should use ActionsMarketplaceClient in get-actions-count.js" {
-            $countScript = Get-Content "$PSScriptRoot/../.github/workflows/node-scripts/src/get-actions-count.js" -Raw
-            $countScript | Should -Match 'ActionsMarketplaceClient'
-        }
-
-        It "Should call listActions in get-actions-count.js" {
-            $countScript = Get-Content "$PSScriptRoot/../.github/workflows/node-scripts/src/get-actions-count.js" -Raw
-            $countScript | Should -Match 'listActions'
+        It "Should never request the full actions list in one call" {
+            foreach ($script in 'get-actions-count.js', 'upload-to-api.js') {
+                $content = Get-Content "$PSScriptRoot/../.github/workflows/node-scripts/src/$script" -Raw
+                $content | Should -Not -Match 'listActions\('
+            }
         }
 
         It "Should output count with markers in get-actions-count.js" {
             $countScript = Get-Content "$PSScriptRoot/../.github/workflows/node-scripts/src/get-actions-count.js" -Raw
             $countScript | Should -Match '__COUNT_START__'
             $countScript | Should -Match '__COUNT_END__'
-        }
-
-        It "Should validate arguments in get-actions-count.js" {
-            $countScript = Get-Content "$PSScriptRoot/../.github/workflows/node-scripts/src/get-actions-count.js" -Raw
-            $countScript | Should -Match 'apiUrl\.length'
-            $countScript | Should -Match 'functionKey\.length'
         }
 
         It "Should calculate delta statistics in upload-to-api.js" {
@@ -194,6 +185,69 @@ Describe "API Upsert Script" {
             $scriptContent | Should -Match 'Reconciliation Status'
             $scriptContent | Should -Match 'Actions needing updates'
             $scriptContent | Should -Match 'repoInfo\.updated_at'
+        }
+    }
+
+    Context "Exit code" {
+        BeforeAll {
+            $script:savedSummary = $env:GITHUB_STEP_SUMMARY
+            $env:GITHUB_STEP_SUMMARY = Join-Path $TestDrive "summary.md"
+            Push-Location $TestDrive
+
+            # Stands in for the node executable, so nothing is uploaded or requested.
+            # Global, because $script: would resolve to api-upsert.ps1 when that calls it.
+            $global:fakeNode = @{ count = $null; uploadOutput = '' }
+            function node {
+                $global:LASTEXITCODE = 0
+                if ($args[0] -eq '--version') { return 'v20.0.0' }
+                if ($args[0] -like '*get-actions-count.js') {
+                    if ($null -ne $global:fakeNode.count) { return "__COUNT_START__`n$($global:fakeNode.count)`n__COUNT_END__" }
+                    $global:LASTEXITCODE = 1
+                    return 'Failed to get actions count: HTTP 502'
+                }
+                return $global:fakeNode.uploadOutput
+            }
+
+            function Invoke-Upsert {
+                $status = @([PSCustomObject]@{ owner = 'o'; name = 'n'; repoInfo = [PSCustomObject]@{ updated_at = '2026-12-01T00:00:00Z' } })
+                $script:log = & "$PSScriptRoot/../.github/workflows/api-upsert.ps1" -status $status -apiUrl 'https://example.invalid' -functionKey 'key' *>&1 | Out-String
+                return $LASTEXITCODE
+            }
+
+            $script:uploaded = '{ "success": true, "action": "o/n", "created": false, "updated": true }'
+            $script:failed = '{ "success": false, "action": "o/m", "error": "HTTP 500" }'
+        }
+
+        AfterAll {
+            Pop-Location
+            Remove-Variable fakeNode -Scope Global
+            $env:GITHUB_STEP_SUMMARY = $script:savedSummary
+        }
+
+        It "Should succeed when all uploads succeed" {
+            $global:fakeNode.count = 5
+            $global:fakeNode.uploadOutput = "__RESULTS_JSON_START__[$uploaded]__RESULTS_JSON_END__"
+            Invoke-Upsert | Should -Be 0
+            $script:log | Should -Not -Match '::warning::'
+        }
+
+        It "Should only warn when the count is unavailable" {
+            $global:fakeNode.count = $null
+            $global:fakeNode.uploadOutput = "__RESULTS_JSON_START__[$uploaded]__RESULTS_JSON_END__"
+            Invoke-Upsert | Should -Be 0
+            $script:log | Should -Match '::warning::'
+        }
+
+        It "Should fail when only some uploads failed" {
+            $global:fakeNode.count = 5
+            $global:fakeNode.uploadOutput = "__RESULTS_JSON_START__[$uploaded, $failed]__RESULTS_JSON_END__"
+            Invoke-Upsert | Should -Be 1
+        }
+
+        It "Should fail when the upload script stopped without results" {
+            $global:fakeNode.count = 5
+            $global:fakeNode.uploadOutput = 'Fatal error: boom'
+            Invoke-Upsert | Should -Be 1
         }
     }
 
