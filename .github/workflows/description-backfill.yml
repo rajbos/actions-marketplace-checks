@@ -208,7 +208,7 @@ jobs:
           Write-Message -message "" -logToSummary $true
 
       - name: Upload status.json to blob storage
-        if: always()
+        if: always() && steps.merge.outputs.has-changes == 'true'
         shell: pwsh
         env:
           BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"

@@ -280,6 +280,7 @@ jobs:
         continue-on-error: true
 
       - name: Merge changes from processing job
+        id: merge
         shell: pwsh
         run: |
           . ./.github/workflows/library.ps1
@@ -287,7 +288,8 @@ jobs:
           Write-Message -message "# Consolidating Changes from Repo Info Processing" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          $null = Update-StatusFileWithChanges -partialStatusFiles "updated-data/status-changes.json" -addNewRecords
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles "updated-data/status-changes.json" -addNewRecords
+          "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           # Update failedForks if present
           $updatedFailedForksFile = "updated-data/failedForks.json"
@@ -375,7 +377,7 @@ jobs:
           Write-Message -message "" -logToSummary $true
 
       - name: Upload status.json to blob storage
-        if: always()
+        if: always() && steps.merge.outputs.has-changes == 'true'
         shell: pwsh
         env:
           BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"

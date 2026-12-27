@@ -6954,33 +6954,37 @@ function Test-StatusValueEqual {
     .DESCRIPTION
     Nested objects (repoInfo, actionType, ...) are compared field by field, so two workflows that
     change different fields of the same object do not overwrite each other. Arrays count as one value.
-    Returns objects with a path (array of property names) and either a value or removed = $true.
+    Returns objects with a path (array of property names), either a value or removed = $true, and
+    knownParents: how many of the parent objects in that path already existed in the baseline.
 #>
 function Get-StatusFieldChanges {
     Param (
         $baseline,
         $updated,
-        [string[]] $parentPath = @()
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
     )
 
     foreach ($property in $updated.PSObject.Properties) {
         $path = @($parentPath) + $property.Name
         $baselineProperty = $baseline.PSObject.Properties[$property.Name]
+        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and @($property.Value.PSObject.Properties).Count -gt 0
 
-        if ($null -eq $baselineProperty) {
-            [PSCustomObject]@{ path = $path; value = $property.Value }
+        if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
+            Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1)
         }
-        elseif ($baselineProperty.Value -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
-            Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path
+        elseif ($isObject -and $null -eq $baselineProperty.Value) {
+            # A new object: list its fields, so it does not replace what another run put there
+            Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents
         }
-        elseif (-not (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
-            [PSCustomObject]@{ path = $path; value = $property.Value }
+        elseif ($null -eq $baselineProperty -or -not (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+            [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents }
         }
     }
 
     foreach ($property in $baseline.PSObject.Properties) {
         if ($null -eq $updated.PSObject.Properties[$property.Name]) {
-            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true }
+            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; knownParents = $knownParents }
         }
     }
 }
@@ -7021,15 +7025,17 @@ function Save-StatusChanges {
         return
     }
 
+    # The processing scripts rewrite old date formats when they load the file. Do the same here, so
+    # those dates do not count as changes.
     $baselineByName = @{}
-    foreach ($record in (Read-StatusRecords -filePath $baselineFile)) {
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $baselineFile))) {
         if (-not [string]::IsNullOrEmpty($record.name)) {
             $baselineByName[$record.name] = $record
         }
     }
 
     $changedRecords = [System.Collections.Generic.List[object]]::new()
-    foreach ($record in (Read-StatusRecords -filePath $updatedFile)) {
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $updatedFile))) {
         if ([string]::IsNullOrEmpty($record.name)) {
             continue
         }
@@ -7041,7 +7047,7 @@ function Save-StatusChanges {
         elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
             $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
             if ($changes.Count -gt 0) {
-                $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes })
+                $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes; baselineFields = @($baseline.PSObject.Properties.Name) })
             }
         }
     }
@@ -7060,10 +7066,12 @@ function Set-StatusFieldChange {
 
     $path = @($change.path)
     $target = $record
-    foreach ($name in ($path | Select-Object -SkipLast 1)) {
+    for ($depth = 0; $depth -lt $path.Count - 1; $depth++) {
+        $name = $path[$depth]
         $property = $target.PSObject.Properties[$name]
         if ($null -eq $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) {
-            if ($change.removed) {
+            # Another run removed the object that this change belongs to, so the change is outdated
+            if ($change.removed -or $depth -lt $change.knownParents) {
                 return
             }
             $target | Add-Member -Name $name -Value ([PSCustomObject]@{}) -MemberType NoteProperty -Force
@@ -7075,8 +7083,29 @@ function Set-StatusFieldChange {
     if ($change.removed) {
         $target.PSObject.Properties.Remove($path[-1])
     }
+    elseif ($change.isNew -and $null -eq $change.value -and $null -ne $target.PSObject.Properties[$path[-1]]) {
+        # This run only added an empty field, which must not clear a value from another run
+        return
+    }
     else {
         $target | Add-Member -Name $path[-1] -Value $change.value -MemberType NoteProperty -Force
+    }
+}
+
+function Add-MissingStatusFields {
+    Param (
+        $target,
+        $source
+    )
+
+    foreach ($property in $source.PSObject.Properties) {
+        $existingValue = $target.($property.Name)
+        if ($null -eq $existingValue) {
+            $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
+        }
+        elseif ($existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
+            Add-MissingStatusFields -target $existingValue -source $property.Value
+        }
     }
 }
 
@@ -7087,7 +7116,8 @@ function Set-StatusFieldChange {
     .DESCRIPTION
     Takes the current full status and the files written by Save-StatusChanges. Only the changed fields
     are written. Changes for records that were deleted in the meantime are skipped, so a deleted record
-    does not come back.
+    does not come back. The same goes for a record that was deleted and then added again: a new record
+    starts almost empty, so it is recognized by missing fields that the old one had.
 
     .PARAMETER currentStatus
     The current full status array from status.json
@@ -7098,6 +7128,9 @@ function Set-StatusFieldChange {
     .PARAMETER addNewRecords
     Also add records that did not exist when the job started
 
+    .PARAMETER savedCount
+    Receives the number of records that were updated or added
+
     .EXAMPLE
     $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-changes-0.json", "status-changes-1.json")
 #>
@@ -7105,7 +7138,8 @@ function Merge-PartialStatusUpdates {
     Param (
         $currentStatus,
         [string[]] $partialStatusFiles,
-        [switch] $addNewRecords
+        [switch] $addNewRecords,
+        [ref] $savedCount
     )
 
     Write-Message -message "Merging status changes from [$(DisplayIntWithDots $partialStatusFiles.Count)] files" -logToSummary $true
@@ -7139,11 +7173,8 @@ function Merge-PartialStatusUpdates {
                 if ($null -ne $changedRecord.newRecord) {
                     if ($null -ne $existing) {
                         # Another run added it as well: only fill in what that run did not know
-                        foreach ($property in $changedRecord.newRecord.PSObject.Properties) {
-                            if ($null -eq $existing.($property.Name)) {
-                                $existing | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
-                            }
-                        }
+                        Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
+                        Clear-StaleContainerScan -action $existing | Out-Null
                         $updatedCount++
                     }
                     elseif ($addNewRecords) {
@@ -7159,10 +7190,16 @@ function Merge-PartialStatusUpdates {
                     Write-Host "  Skipped [$($changedRecord.name)]: deleted since this run started"
                     $deletedCount++
                 }
+                elseif (@($changedRecord.baselineFields | Where-Object { $null -eq $existing.PSObject.Properties[$_] }).Count -gt 0) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted and added again since this run started"
+                    $deletedCount++
+                }
                 else {
                     foreach ($change in $changedRecord.changes) {
                         Set-StatusFieldChange -record $existing -change $change
                     }
+                    # The scan and the action type can come from different runs
+                    Clear-StaleContainerScan -action $existing | Out-Null
                     $updatedCount++
                 }
             }
@@ -7178,6 +7215,9 @@ function Merge-PartialStatusUpdates {
         Write-Warning "Did not add [$notAddedCount] records that are not in the status file"
     }
 
+    if ($null -ne $savedCount) {
+        $savedCount.Value = $updatedCount + $addedCount
+    }
     return , $mergedStatus.ToArray()
 }
 
@@ -7186,7 +7226,8 @@ function Merge-PartialStatusUpdates {
     Applies status changes files to the status file on disk.
 
     .DESCRIPTION
-    Returns $true when the files held changes and the status file was saved, otherwise $false.
+    Returns $true when there were changes to save, otherwise $false. Only upload the status file after
+    $true: without changes it is just an older copy of what is in blob storage.
 #>
 function Update-StatusFileWithChanges {
     Param (
@@ -7207,7 +7248,11 @@ function Update-StatusFileWithChanges {
 
     $currentStatus = Read-StatusRecords -filePath $statusFile
     Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] records" -logToSummary $true
-    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialStatusFiles -addNewRecords:$addNewRecords
+    $savedCount = 0
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialStatusFiles -addNewRecords:$addNewRecords -savedCount ([ref]$savedCount)
+    if ($savedCount -eq 0) {
+        return $false
+    }
     SaveStatus -existingForks $mergedStatus
     return $true
 }

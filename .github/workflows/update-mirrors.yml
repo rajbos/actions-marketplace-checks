@@ -303,6 +303,7 @@ jobs:
           }
 
       - name: Merge partial updates and save
+        id: merge
         shell: pwsh
         run: |
           . ./.github/workflows/library.ps1
@@ -316,7 +317,8 @@ jobs:
           Write-Message -message "" -logToSummary $true
 
           # Apply the changes of all chunks and save
-          $null = Update-StatusFileWithChanges -partialStatusFiles $partialFiles
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles $partialFiles
+          "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           Write-Message -message "" -logToSummary $true
           Write-Message -message "✓ Consolidation complete" -logToSummary $true
@@ -413,7 +415,7 @@ jobs:
           Write-Message -message "" -logToSummary $true
 
       - name: Upload status.json to blob storage
-        if: always()
+        if: always() && steps.merge.outputs.has-changes == 'true'
         shell: pwsh
         env:
           BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"

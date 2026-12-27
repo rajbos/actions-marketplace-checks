@@ -46,11 +46,66 @@ Describe "Saving only what a run changed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; actionType = @{ actionType = 'Docker'; containerScan = $null } } `
             -updated @{ name = 'a'; actionType = @{ actionType = 'Docker'; containerScan = @{ critical = 3 } } } `
-            -current @{ name = 'a'; actionType = @{ actionType = 'Node'; containerScan = $null } }
+            -current @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; containerScan = $null } }
 
         $record = Get-Record 'a'
-        $record.actionType.actionType | Should -Be 'Node'
+        $record.actionType.actionDockerType | Should -Be 'Dockerfile'
         $record.actionType.containerScan.critical | Should -Be 3
+    }
+
+    It "Should keep a scan from another run when this run fills in a missing actionType" -ForEach @(
+        @{ baseline = @{ name = 'a' } }
+        @{ baseline = @{ name = 'a'; actionType = $null } }
+    ) {
+        Invoke-SaveFlow `
+            -baseline $baseline `
+            -updated @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; containerScan = $null } } `
+            -current @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3 } } }
+
+        (Get-Record 'a').actionType.containerScan.critical | Should -Be 3
+
+        Invoke-SaveFlow -baseline $baseline -updated @{ name = 'a'; actionType = @{ actionType = 'Node' } } -current $baseline
+        (Get-Record 'a').actionType.actionType | Should -Be 'Node'
+    }
+
+    It "Should not bring back part of a scan that another run removed" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; v = 1; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3; lastScanned = 'old' } } } `
+            -updated @{ name = 'a'; v = 2; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3; lastScanned = 'new' } } } `
+            -current @{ name = 'a'; v = 1; actionType = @{ actionDockerType = 'Dockerfile' } }
+
+        $record = Get-Record 'a'
+        $record.v | Should -Be 2
+        $record.actionType.PSObject.Properties.Name | Should -Be 'actionDockerType'
+    }
+
+    It "Should drop a new scan when the action no longer uses a Dockerfile" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile' } } `
+            -updated @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3 } } } `
+            -current @{ name = 'a'; actionType = @{ actionType = 'Node'; actionDockerType = $null } }
+
+        (Get-Record 'a').actionType.PSObject.Properties['containerScan'] | Should -BeNullOrEmpty
+    }
+
+    It "Should not count a rewritten date format as a change" {
+        $saved = Invoke-SaveFlow `
+            -baseline @{ name = 'a'; mirrorLastUpdated = '09/15/2025 22:05:17' } `
+            -updated @{ name = 'a'; mirrorLastUpdated = '2025-09-15T22:05:17' } `
+            -current @{ name = 'a'; mirrorLastUpdated = '2026-01-01T00:00:00Z' }
+
+        $saved | Should -BeFalse
+        Get-Content $statusFile -Raw | Should -Match '2026-01-01T00:00:00Z'
+    }
+
+    It "Should not change a record that was deleted and added again" {
+        $saved = Invoke-SaveFlow `
+            -baseline @{ name = 'a'; owner = 'o'; mirrorFound = $true; description = 'old' } `
+            -updated @{ name = 'a'; owner = 'o'; mirrorFound = $true; description = 'new' } `
+            -current @{ name = 'a'; owner = 'o' }
+
+        $saved | Should -BeFalse
+        (Get-Record 'a').PSObject.Properties['description'] | Should -BeNullOrEmpty
     }
 
     It "Should not bring back a record that was deleted in the meantime" {
@@ -76,13 +131,14 @@ Describe "Saving only what a run changed" {
 
     It "Should not empty fields when another run added the same new record" {
         Invoke-SaveFlow -baseline @{ name = 'a' } `
-            -updated @(@{ name = 'a' }, @{ name = 'new'; description = $null; verified = $true }) `
-            -current @(@{ name = 'a' }, @{ name = 'new'; description = 'text' }) -addNewRecords
+            -updated @(@{ name = 'a' }, @{ name = 'new'; description = $null; verified = $true; actionType = @{ actionDockerType = 'Dockerfile'; containerScan = @{ critical = 3 } } }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; description = 'text'; actionType = @{ actionDockerType = 'Dockerfile' } }) -addNewRecords
 
         $record = Get-Record 'new'
         @($record).Count | Should -Be 1
         $record.description | Should -Be 'text'
         $record.verified | Should -BeTrue
+        $record.actionType.containerScan.critical | Should -Be 3
     }
 
     It "Should remove a field that the run removed" {
@@ -143,6 +199,34 @@ Describe "Workflows that save in a separate job" {
         $yaml | Should -Match 'path: status-changes'
         $yaml | Should -Not -Match 'path: status\.json'
         ($yaml -match 'Update-StatusFileWithChanges .*-addNewRecords') | Should -Be $new
-        $yaml | Should -Match 'Update-StatusFileWithChanges'
+        $yaml | Should -Match '\$hasChanges = Update-StatusFileWithChanges'
+        $yaml | Should -Match 'has-changes=\$\(\$hasChanges'
+        $yaml | Should -Match 'Merge [^\r\n]+\r?\n +id: merge'
+        $yaml | Should -Match "Upload status\.json to blob storage\r?\n +if: always\(\) && steps\.merge\.outputs\.has-changes == 'true'"
+    }
+}
+
+Describe "Mirror chunk time limit" {
+    BeforeAll {
+        # Load only this function: running the script would sync real mirrors
+        $path = Resolve-Path "$PSScriptRoot/../.github/workflows/update-mirrors-chunk.ps1"
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $function = $ast.Find({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'UpdateForkedReposChunk' }, $true)
+        . ([scriptblock]::Create($function.Extent.Text))
+    }
+
+    It "Should stop syncing at the deadline and still return the results" {
+        $global:RateLimitExceeded = $false
+        Mock Write-Host { }
+        Mock Write-Message { }
+        $script:now = [DateTime]'2026-12-27T00:00:00'
+        Mock Get-Date { $script:now }
+        Mock SyncMirrorWithUpstream { $script:now = $script:now.AddMinutes(12); @{ success = $true; merge_type = 'none'; message = 'Already up to date' } }
+        $forks = 'o_a', 'o_b', 'o_c' | ForEach-Object { [PSCustomObject]@{ name = $_; mirrorFound = $true; upstreamFound = $true } }
+
+        $result = UpdateForkedReposChunk -existingForks $forks -forkNamesToProcess $forks.name -chunkId 0 -deadline $script:now.AddMinutes(22)
+
+        Should -Invoke SyncMirrorWithUpstream -Times 2 -Exactly
+        @($result.processedForks).Count | Should -Be 3
     }
 }
