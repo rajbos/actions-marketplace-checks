@@ -5058,7 +5058,9 @@ function GetForkedActionRepos {
         $actions,
         $access_token,
         # Normally takes about 4 minutes, up to 30 when the rate limits are hit
-        [double] $maxLookupMinutes = 15
+        [double] $maxLookupMinutes = 15,
+        # Do not look up the repo of actions without a RepoUrl; those actions stay without a name
+        [switch] $skipRepoLookups
     )
     # if file exists, read it
     $status = $null
@@ -5128,6 +5130,9 @@ function GetForkedActionRepos {
         $lookupCount = 0
         $skippedLookupCount = 0
         $lookupDeadline = [DateTime]::UtcNow.AddMinutes($maxLookupMinutes)
+        if ($skipRepoLookups) {
+            Write-Host "Not looking up the repo of actions without a RepoUrl in this run"
+        }
         foreach ($actionStatus in ($actions | Get-Random -Shuffle)){
             if (($loopTimer.Elapsed - $lastProgressLog).TotalSeconds -ge 30) {
                 $lastProgressLog = $loopTimer.Elapsed
@@ -5141,7 +5146,7 @@ function GetForkedActionRepos {
                             else { $null }
 
             # If RepoUrl is missing but we have a marketplace Url, try to derive the repo from Url + Publisher
-            if ($null -eq $repoUrlValue) {
+            if ($null -eq $repoUrlValue -and -not $skipRepoLookups) {
                 $marketplaceUrl = $null
                 if ($null -ne $actionStatus.Url -and $actionStatus.Url -ne "") {
                     $marketplaceUrl = $actionStatus.Url
