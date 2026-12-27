@@ -102,7 +102,34 @@ Describe "Feed age" {
 }
 
 Describe "Last successful run" {
-    BeforeEach { Mock Write-Host { } }
+    BeforeEach {
+        Mock Write-Host { }
+        Mock Start-Sleep { }
+    }
+
+    It "recovers from a server error" {
+        $script:calls = 0
+        Mock ApiCall {
+            $script:calls++
+            if ($script:calls -eq 1) { return @{ Error = $true; StatusCode = 500 } }
+            return @{ NotModified = $false; Data = [PSCustomObject]@{ workflow_runs = @(@{ run_started_at = "2026-10-30T12:28:02Z" }) } }
+        }
+
+        $lastRun = Get-LastSuccessfulRunStart -repository "a/b" -workflowFileName "api-upsert.yml" -access_token "test"
+
+        $lastRun.UtcDateTime.ToString("s") | Should -Be "2026-10-30T12:28:02"
+    }
+
+    It "calls the API <times> time(s) when <case>" -ForEach @(
+        @{ case = "server errors continue"; response = @{ Error = $true; StatusCode = 502 }; times = 3 }
+        @{ case = "the workflow does not exist"; response = @{ Error = $true; StatusCode = 404 }; times = 1 }
+        @{ case = "ApiCall stopped for a rate limit or token expiration"; response = $null; times = 1 }
+    ) {
+        Mock ApiCall { $response }
+
+        { Get-LastSuccessfulRunStart -repository "a/b" -workflowFileName "x.yml" -access_token "test" } | Should -Throw "could not read the workflow runs*"
+        Should -Invoke ApiCall -Times $times -Exactly
+    }
 
     It "uses the latest start and only loads the first page" {
         Mock Invoke-WebRequest {
@@ -148,6 +175,7 @@ Describe "Issue action" {
 
 Describe "Issue sync" {
     BeforeEach {
+        Mock Start-Sleep { }
         Mock Write-Host { }
         $script:openIssues = @()
         Mock ApiCall {
@@ -201,7 +229,7 @@ Describe "Issue sync" {
     It "does not open an issue when the open issues cannot be listed" {
         Mock ApiCall { @{ Error = $true; StatusCode = 500 } }
 
-        { Set-FreshnessIssue -results @(New-Result "Stale") -repository "a/b" -access_token "test" } | Should -Throw "*list the open issues*"
+        { Set-FreshnessIssue -results @(New-Result "Stale") -repository "a/b" -access_token "test" } | Should -Throw "could not read the open issues*"
         Should -Invoke ApiCall -Times 0 -Exactly -ParameterFilter { $method -eq "POST" }
     }
 

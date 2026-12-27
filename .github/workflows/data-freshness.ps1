@@ -151,6 +151,40 @@ function Get-FeedGeneratedAt {
     return ConvertTo-FreshnessTime -value $Matches[1]
 }
 
+function Get-FreshnessApiData {
+    <#
+    .SYNOPSIS
+    Reads from the GitHub API with ApiCall and throws when that fails. ApiCall handles timeouts, rate
+    limits and token expiration itself, but returns server errors right away. Only those are retried
+    here, so a stop decided by ApiCall stays a stop.
+    #>
+    Param (
+        [Parameter(Mandatory=$true)][string] $url,
+        [Parameter(Mandatory=$true)][string] $description,
+        [string] $access_token,
+        [hashtable] $paging = @{}
+    )
+
+    try {
+        # -returnETag wraps a successful response, so a failed call cannot be mistaken for an empty list
+        $result = Invoke-FreshnessRead -read {
+            $response = ApiCall -method GET -url $url -access_token $access_token @paging `
+                -hideFailedCall $true -returnErrorInfo $true -returnETag $true | Select-Object -First 1
+            if ($response.Error -and $response.StatusCode -ge 500) {
+                throw [System.Net.Http.HttpRequestException]::new("server error", $null, [System.Net.HttpStatusCode]$response.StatusCode)
+            }
+            $response
+        }
+    }
+    catch {
+        throw "could not read the $description ($($_.Exception.Message))"
+    }
+    if ($null -eq $result -or $result.Error) {
+        throw "could not read the $description (HTTP $($result.StatusCode))"
+    }
+    return $result.Data
+}
+
 function Get-LastSuccessfulRunStart {
     Param (
         [Parameter(Mandatory=$true)][string] $repository,
@@ -159,17 +193,13 @@ function Get-LastSuccessfulRunStart {
     )
 
     # ApiCall follows every page by default. Starting at the maximum makes it emit the first page
-    # before loading more, and Select-Object stops it there. -returnETag wraps a successful response,
-    # so a failed call cannot be mistaken for an empty list.
+    # before loading more, and the Select-Object in Get-FreshnessApiData stops it there.
     $url = "repos/$repository/actions/workflows/$workflowFileName/runs?branch=main&status=success&per_page=20"
-    $result = ApiCall -method GET -url $url -access_token $access_token -currentResultCount 1 -maxResultCount 1 `
-        -hideFailedCall $true -returnErrorInfo $true -returnETag $true | Select-Object -First 1
-    if ($null -eq $result -or $result.Error) {
-        throw "could not read the workflow runs (HTTP $($result.StatusCode))"
-    }
+    $data = Get-FreshnessApiData -url $url -description "workflow runs" -access_token $access_token `
+        -paging @{ currentResultCount = 1; maxResultCount = 1 }
 
     # The list is ordered by creation, a re-run can have started later
-    $lastStart = $result.Data.workflow_runs.run_started_at | Sort-Object -Descending | Select-Object -First 1
+    $lastStart = $data.workflow_runs.run_started_at | Sort-Object -Descending | Select-Object -First 1
     if ($null -eq $lastStart) {
         throw "no successful run found"
     }
@@ -269,15 +299,12 @@ function Get-OpenFreshnessIssue {
     )
 
     $creator = [uri]::EscapeDataString($script:freshnessIssueAuthor)
-    $result = ApiCall -method GET -url "repos/$repository/issues?state=open&creator=$creator&per_page=100" -access_token $access_token `
-        -hideFailedCall $true -returnErrorInfo $true -returnETag $true
-    if ($null -eq $result -or $result.Error) {
-        # Continuing would open a second issue
-        throw "Could not list the open issues (HTTP $($result.StatusCode))"
-    }
+    # Throws when the list cannot be read, because continuing could open a second issue
+    $issues = Get-FreshnessApiData -url "repos/$repository/issues?state=open&creator=$creator&per_page=100" `
+        -description "open issues" -access_token $access_token
 
     # Anyone can put the marker in an issue, so the author has to match as well
-    return $result.Data | Where-Object {
+    return $issues | Where-Object {
         $null -ne $_ -and -not $_.pull_request -and
         $_.user.login -eq $script:freshnessIssueAuthor -and
         "$($_.body)".Contains($script:freshnessIssueMarker)
