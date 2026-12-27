@@ -210,8 +210,14 @@ Describe "API Upsert Script" {
 
             function Invoke-Upsert {
                 $status = @([PSCustomObject]@{ owner = 'o'; name = 'n'; repoInfo = [PSCustomObject]@{ updated_at = '2026-12-01T00:00:00Z' } })
-                $script:log = & "$PSScriptRoot/../.github/workflows/api-upsert.ps1" -status $status -apiUrl 'https://example.invalid' -functionKey 'key' *>&1 | Out-String
-                return $LASTEXITCODE
+                # Same as the pwsh shell in a workflow, where an error record also ends the step with exit code 1
+                $ErrorActionPreference = 'Stop'
+                try {
+                    $script:log = & "$PSScriptRoot/../.github/workflows/api-upsert.ps1" -status $status -apiUrl 'https://example.invalid' -functionKey 'key' *>&1 | Out-String
+                    return $LASTEXITCODE
+                } catch {
+                    return 1
+                }
             }
 
             $script:uploaded = '{ "success": true, "action": "o/n", "created": false, "updated": true }'
