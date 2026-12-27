@@ -194,11 +194,12 @@ function Get-LastSuccessfulRunStart {
 
     # ApiCall follows every page by default. Starting at the maximum makes it emit the first page
     # before loading more, and the Select-Object in Get-FreshnessApiData stops it there.
-    $url = "repos/$repository/actions/workflows/$workflowFileName/runs?branch=main&status=success&per_page=20"
+    $url = "repos/$repository/actions/workflows/$workflowFileName/runs?branch=main&status=success&per_page=100"
     $data = Get-FreshnessApiData -url $url -description "workflow runs" -access_token $access_token `
         -paging @{ currentResultCount = 1; maxResultCount = 1 }
 
-    # The list is ordered by creation, a re-run can have started later
+    # The list is ordered by creation, so a re-run of an older run can have started last. 100 runs is
+    # about 25 days of uploads, and GitHub does not allow re-runs after 30 days.
     $lastStart = $data.workflow_runs.run_started_at | Sort-Object -Descending | Select-Object -First 1
     if ($null -eq $lastStart) {
         throw "no successful run found"
@@ -368,6 +369,10 @@ function Invoke-FreshnessCheck {
         [string] $access_token,
         [bool] $dryRun
     )
+
+    # ApiCall can wait up to 20 minutes for a rate limit. Stop before the job timeout of 15 minutes,
+    # so the run still ends with a report and a clear error.
+    $script:ApiCallDeadline = [DateTime]::UtcNow.AddMinutes(10)
 
     $results = @($script:freshnessSources | ForEach-Object {
         Get-FreshnessResult -source $_ -repository $repository -sasToken $sasToken -access_token $access_token

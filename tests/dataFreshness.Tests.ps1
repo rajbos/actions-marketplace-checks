@@ -158,6 +158,23 @@ Describe "Last successful run" {
     }
 }
 
+Describe "Freshness check" {
+    AfterEach { $script:ApiCallDeadline = $null }
+
+    It "gives ApiCall a deadline before the job timeout" {
+        Mock Write-Host { }
+        Mock Get-FreshnessResult { $script:seenDeadline = $script:ApiCallDeadline; New-Result "Fresh" }
+        Mock Set-FreshnessIssue { }
+        $workflow = Get-Content "$PSScriptRoot/../.github/workflows/data-freshness.yml" -Raw
+        $jobMinutes = [int][regex]::Match($workflow, 'timeout-minutes: (\d+)').Groups[1].Value
+
+        Invoke-FreshnessCheck -repository "a/b" | Out-Null
+
+        $script:seenDeadline | Should -BeGreaterThan ([DateTime]::UtcNow)
+        $script:seenDeadline | Should -BeLessThan ([DateTime]::UtcNow.AddMinutes($jobMinutes - 3))
+    }
+}
+
 Describe "Issue action" {
     It "is <expected> for [<statuses>] with open issue <hasOpenIssue>" -ForEach @(
         @{ statuses = @("Fresh", "Stale"); hasOpenIssue = $false; expected = "Create" }
