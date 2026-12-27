@@ -81,6 +81,8 @@ function UpdateForkedReposChunk {
 
     foreach ($existingFork in $forksToProcess) {
 
+        $deadlineMessage = "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results"
+
         # Check if rate limit has been exceeded with long reset time
         if (Test-RateLimitExceeded) {
             Write-Warning "Rate limit exceeded with long reset time, stopping chunk processing"
@@ -90,9 +92,14 @@ function UpdateForkedReposChunk {
         }
 
         if ($deadline -and (Get-Date) -ge $deadline) {
-            Write-Message -message "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results" -logToSummary $true
+            Write-Message -message $deadlineMessage -logToSummary $true
             break
         }
+
+        # Do not wait for a rate limit past the deadline. Set for every mirror, because loading
+        # functions.ps1 below resets it.
+        $script:ApiCallDeadline = if ($deadline) { $deadline.ToUniversalTime() } else { $null }
+        $script:ApiCallDeadlineReached = $false
 
         # Ensure default flags if missing
         if ($null -eq $existingFork.mirrorFound) {
@@ -119,6 +126,12 @@ function UpdateForkedReposChunk {
         
         $storedMirrorSha = $existingFork.mirrorCommitSha
         $result = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $storedMirrorSha
+
+        # A call that was cut off looks like a missing repo or a failed sync, so record nothing
+        if ($script:ApiCallDeadlineReached -and -not $result.success) {
+            Write-Message -message $deadlineMessage -logToSummary $true
+            break
+        }
 
         if ($result.success) {
             # Update the sync timestamp for all successfully checked repos
@@ -180,6 +193,11 @@ function UpdateForkedReposChunk {
                     $createResult = $false
                 }
 
+                if ($script:ApiCallDeadlineReached -and -not $createResult) {
+                    Write-Message -message $deadlineMessage -logToSummary $true
+                    break
+                }
+
                 if ($createResult) {
                     # Mark mirrorFound true and retry one sync
                     $mirrorsCreated++
@@ -187,6 +205,10 @@ function UpdateForkedReposChunk {
                     Write-Host "Created mirror [$forkOrg/$($existingFork.name)], retrying sync"
                     # A freshly created mirror has no cached SHA to trust yet
                     $retry = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $null
+                    if ($script:ApiCallDeadlineReached -and -not $retry.success) {
+                        Write-Message -message $deadlineMessage -logToSummary $true
+                        break
+                    }
                     if ($retry.success) {
                         Write-Host "Successfully synced newly created mirror [$($existingFork.name)]"
                         $synced++
@@ -284,6 +306,7 @@ function UpdateForkedReposChunk {
         
         $i++ | Out-Null
     }
+    $script:ApiCallDeadline = $null
 
     Write-Message -message "" -logToSummary $true
     Write-Message -message "## Chunk [$chunkId] - Mirror Sync Summary" -logToSummary $true

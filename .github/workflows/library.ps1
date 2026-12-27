@@ -30,6 +30,8 @@ $script:ProactiveCheckOverviewTtlSeconds = 120  # refresh at most once per 2 min
 # Optional UTC time after which ApiCall stops waiting and retrying. Set by callers that have a time
 # budget; a deadline only fails the calls of that caller, it does not stop the run.
 $script:ApiCallDeadline = $null
+# Set when a call was given up because of that deadline: its empty result says nothing about the repo
+$script:ApiCallDeadlineReached = $false
 
 # default variables
 $forkOrg = "actions-marketplace-validations"
@@ -1039,6 +1041,7 @@ function Get-ApiDeadlineResult {
         [bool] $returnErrorInfo
     )
 
+    $script:ApiCallDeadlineReached = $true
     $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
     Write-Host $message
     if ($returnErrorInfo) {
@@ -6953,7 +6956,8 @@ function Test-StatusValueEqual {
 
     .DESCRIPTION
     Nested objects (repoInfo, actionType, ...) are compared field by field, so two workflows that
-    change different fields of the same object do not overwrite each other. Arrays count as one value.
+    change different fields of the same object do not overwrite each other. Arrays count as one value,
+    and so do measurements such as a container scan: their fields only make sense together.
     Returns objects with a path (array of property names), either a value or removed = $true, and
     knownParents: how many of the parent objects in that path already existed in the baseline.
 #>
@@ -6968,12 +6972,12 @@ function Get-StatusFieldChanges {
     foreach ($property in $updated.PSObject.Properties) {
         $path = @($parentPath) + $property.Name
         $baselineProperty = $baseline.PSObject.Properties[$property.Name]
-        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and @($property.Value.PSObject.Properties).Count -gt 0
+        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin @('containerScan', 'vulnerabilityStatus', 'dependents')
 
         if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
             Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1)
         }
-        elseif ($isObject -and $null -eq $baselineProperty.Value) {
+        elseif ($isObject -and $null -eq $baselineProperty.Value -and @($property.Value.PSObject.Properties).Count -gt 0) {
             # A new object: list its fields, so it does not replace what another run put there
             Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents
         }
@@ -6984,7 +6988,7 @@ function Get-StatusFieldChanges {
 
     foreach ($property in $baseline.PSObject.Properties) {
         if ($null -eq $updated.PSObject.Properties[$property.Name]) {
-            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; knownParents = $knownParents }
+            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; oldValue = $property.Value; knownParents = $knownParents }
         }
     }
 }
@@ -7081,7 +7085,11 @@ function Set-StatusFieldChange {
     }
 
     if ($change.removed) {
-        $target.PSObject.Properties.Remove($path[-1])
+        # Keep a value that another run saved after this run started
+        $property = $target.PSObject.Properties[$path[-1]]
+        if ($null -ne $property -and (Test-StatusValueEqual -first $property.Value -second $change.oldValue)) {
+            $target.PSObject.Properties.Remove($path[-1])
+        }
     }
     elseif ($change.isNew -and $null -eq $change.value -and $null -ne $target.PSObject.Properties[$path[-1]]) {
         # This run only added an empty field, which must not clear a value from another run
@@ -7169,13 +7177,13 @@ function Merge-PartialStatusUpdates {
         try {
             foreach ($changedRecord in (Read-StatusRecords -filePath $partialFile)) {
                 $existing = $statusByName[$changedRecord.name]
+                $before = ConvertTo-Json -InputObject $existing -Depth 20 -Compress
 
                 if ($null -ne $changedRecord.newRecord) {
                     if ($null -ne $existing) {
                         # Another run added it as well: only fill in what that run did not know
                         Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
                         Clear-StaleContainerScan -action $existing | Out-Null
-                        $updatedCount++
                     }
                     elseif ($addNewRecords) {
                         $mergedStatus.Add($changedRecord.newRecord)
@@ -7200,6 +7208,9 @@ function Merge-PartialStatusUpdates {
                     }
                     # The scan and the action type can come from different runs
                     Clear-StaleContainerScan -action $existing | Out-Null
+                }
+
+                if ($null -ne $existing -and $before -cne (ConvertTo-Json -InputObject $existing -Depth 20 -Compress)) {
                     $updatedCount++
                 }
             }
