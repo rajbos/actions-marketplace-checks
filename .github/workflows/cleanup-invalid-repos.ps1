@@ -32,7 +32,7 @@ Test-AccessTokens -accessToken $access_token -numberOfReposToDo $numberOfReposTo
 $MaxDisplayReposToCleanup = 15  # Maximum number of repos to display in "to cleanup" list
 $MaxDisplayReposCleaned = 10    # Maximum number of repos to display in "cleaned" and "invalid" lists
 # The job stops after 120 minutes. Deleted repos leave the status file only after the last
-# deletion, so stop in time for one more API call (up to 20 minutes of waiting) and the save.
+# deletion, so stop deleting (and waiting for rate limits) in time to save the result.
 $deletionDeadline = (Get-Date).AddMinutes(85)
 
 function Test-RepoExists {
@@ -317,13 +317,32 @@ function RemoveRepos {
         if (-not $dryRun) {
             $url = "/repos/$owner/$repoName"
             try {
-                ApiCall -method DELETE -url $url -access_token $access_token
-                Write-Host "  Successfully deleted [$owner/$repoName]"
-                $cleanedRepos.Add($repo) | Out-Null
-                $deletedCount++
+                if ($deadline) {
+                    $script:ApiCallDeadline = $deadline.ToUniversalTime()
+                }
+                $result = ApiCall -method DELETE -url $url -access_token $access_token -returnErrorInfo $true
+                # 404 means the mirror is already gone: an earlier run stopped before saving, or
+                # ApiCall repeated a successful delete after waiting for a rate limit
+                if ($result.Error -and $result.StatusCode -ne 404) {
+                    Write-Host "  Error deleting [$owner/$repoName]: $($result.Message)"
+                }
+                elseif ($global:RateLimitExceeded) {
+                    # ApiCall returns nothing when it gives up on a rate limit, so it is unknown whether
+                    # this repo was deleted. It stays listed and the next run settles it.
+                    Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
+                    break
+                }
+                else {
+                    Write-Host "  Successfully deleted [$owner/$repoName]"
+                    $cleanedRepos.Add($repo) | Out-Null
+                    $deletedCount++
+                }
             }
             catch {
                 Write-Host "  Error deleting [$owner/$repoName]: $($_.Exception.Message)"
+            }
+            finally {
+                $script:ApiCallDeadline = $null
             }
         }
         else {
