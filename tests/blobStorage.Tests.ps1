@@ -36,6 +36,8 @@ Describe "Blob Storage Wrapper Functions" {
     BeforeAll {
         # Prevent real HTTP calls to Azure Blob Storage during tests
         Mock Invoke-WebRequest { throw [System.Net.WebException]::new("No connection available") }
+        # Failed downloads are retried; skip the real backoff delays
+        Mock Start-Sleep { }
     }
     Context "Get-ActionsJsonFromBlobStorage function" {
         It "Should have function defined" {
