@@ -35,6 +35,8 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
+    # Normally about 65 minutes. Every other job that writes status.json waits for this one.
+    timeout-minutes: 120
     permissions:
       contents: write  # Required to commit and push changes to status.json
     steps:
