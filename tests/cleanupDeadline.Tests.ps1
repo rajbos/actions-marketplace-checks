@@ -62,12 +62,39 @@ Describe "RemoveRepos deadline" {
         Should -Invoke ApiCall -Times 0 -Exactly
     }
 
-    It "Should count a mirror that is already gone, but not other errors" {
-        Mock ApiCall {
-            if ($url -like '*a_1') { return @{ Error = $true; StatusCode = 404; Message = 'Not Found' } }
-            if ($url -like '*b_2') { return @{ Error = $true; StatusCode = 403; Message = 'Forbidden' } }
+    It "Should keep the entry when the delete fails, also for a 404" {
+        Mock ApiCall { if ($url -like '*a_1') { return @{ Error = $true; StatusCode = 404; Message = 'Not Found' } } }
+
+        (RemoveRepos -repos $repos -owner 'o' -dryRun $false -maxCount 10).repos.name | Should -Be @('b_2', 'c_3')
+    }
+
+    It "Should never overwrite the configured owner" {
+        $assignments = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $args[0].Left.Extent.Text -eq '$owner' }, $true)
+        $assignments | Should -BeNullOrEmpty
+    }
+}
+
+Describe "ApiCall DELETE with a deadline" {
+    BeforeAll { . $PSScriptRoot/../.github/workflows/library.ps1 }
+    AfterEach {
+        $script:ApiCallDeadline = $null
+        $global:RateLimitExceeded = $false
+    }
+
+    It "Should report success when <remaining> requests remain" -ForEach @(@{ remaining = 0 }, @{ remaining = 10 }) {
+        $env:APP_ORGANIZATION = ""
+        $global:RateLimitExceeded = $false
+        $script:ApiCallDeadline = [DateTime]::UtcNow.AddMinutes(1)
+        $script:reset = [DateTimeOffset]::UtcNow.AddMinutes(10).ToUnixTimeSeconds()
+        Mock Start-Sleep { }
+        Mock Invoke-WebRequest {
+            @{ StatusCode = 204; Content = ''; Headers = @{ 'X-RateLimit-Remaining' = @("$remaining"); 'X-RateLimit-Reset' = @("$reset"); 'X-RateLimit-Used' = @('1') } }
         }
 
-        (RemoveRepos -repos $repos -owner 'o' -dryRun $false -maxCount 10).repos.name | Should -Be @('a_1', 'c_3')
+        $result = ApiCall -method DELETE -url "/repos/o/a_1" -access_token "test" -returnErrorInfo $true
+
+        $result | Should -BeNullOrEmpty
+        $global:RateLimitExceeded | Should -BeFalse
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
     }
 }

@@ -1280,6 +1280,13 @@ function ApiCall {
             }
         }
 
+        # A caller with a deadline has to know that its DELETE succeeded. The rate limit handling below
+        # would wait and send it again (404), or give up and lose the result. If the limit is really
+        # reached, the next call fails and handles that.
+        if ($method -eq "DELETE" -and $null -eq $expected -and $null -ne $script:ApiCallDeadline) {
+            return (Get-ApiCallSuccessResult -response $response -newEtag $newEtag -returnETag $returnETag)
+        }
+
         $rateLimitRemaining = $result.Headers["X-RateLimit-Remaining"]
         $rateLimitReset = $result.Headers["X-RateLimit-Reset"]
         $rateLimitUsed = $result.Headers["X-Ratelimit-Used"]

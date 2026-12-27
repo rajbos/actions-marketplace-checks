@@ -330,15 +330,12 @@ function RemoveRepos {
                     Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
                     break
                 }
-                elseif ($result.Error -and $result.StatusCode -ne 404) {
-                    # A 404 is not an error: it means the mirror is already gone: an earlier run stopped before saving, or
-                    # ApiCall repeated a successful delete after waiting for a rate limit
+                elseif ($result.Error) {
                     Write-Host "  Error deleting [$owner/$repoName]: $($result.Message)"
                 }
                 elseif ($global:RateLimitExceeded) {
-                    # ApiCall returns nothing when it gives up on a rate limit, so it is unknown whether
-                    # this repo was deleted. It stays listed and the next run settles it. The check at
-                    # the start of the loop stops this run.
+                    # ApiCall returns nothing when it gives up on a rate limit, so this repo was not
+                    # deleted. The check at the start of the loop stops this run.
                     Write-Host "  Stopped deleting [$owner/$repoName]: rate limit exceeded"
                 }
                 else {
@@ -487,7 +484,7 @@ if ($invalidEntries.Count -gt 0) {
     $index = 1
     foreach ($entry in ($invalidEntries | Select-Object -First $MaxDisplayReposCleaned)) {
         $name = if ([string]::IsNullOrEmpty($entry.name)) { "(empty)" } else { $entry.name }
-        $owner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
+        $displayOwner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
         $reason = ""
         if ($null -eq $entry) {
             $reason = "Null entry"
@@ -509,7 +506,7 @@ if ($invalidEntries.Count -gt 0) {
             $link = "[$($entry.owner)/$($entry.name)]($repoUrl)"
         }
         
-        Write-Message -message "| $index | $name | $owner | $reason | $link |" -logToSummary $true
+        Write-Message -message "| $index | $name | $displayOwner | $reason | $link |" -logToSummary $true
         $index++
     }
     Write-Message -message "" -logToSummary $true
