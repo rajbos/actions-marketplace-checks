@@ -223,7 +223,23 @@ jobs:
 
           "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Upload status.json to blob storage
+        if: always()
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to upload status.json to blob storage"
+            exit 1
+          }
+
+      # The API update comes after the saves and cannot fail the job: api-upsert.yml
+      # sends anything that is missed here.
       - name: Setup Node.js for API updates
+        continue-on-error: true
         if: steps.merge.outputs.has-changes == 'true'
         uses: actions/setup-node@v7
         with:
@@ -232,14 +248,21 @@ jobs:
           scope: '@devops-actions'
 
       - name: Install npm package for API updates
+        id: api-client
+        continue-on-error: true
         if: steps.merge.outputs.has-changes == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
         run: |
-          npm install @devops-actions/actions-marketplace-client
+          if ! npm install @devops-actions/actions-marketplace-client; then
+            echo "::warning title=API update skipped::Could not install the API client package. The data of this run is saved, but not sent to the API."
+            echo "⚠️ API update skipped: could not install the API client package" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Update API storage with consolidated data
-        if: always() && steps.merge.outputs.has-changes == 'true'
+        if: always() && steps.api-client.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
         env:
           AZ_FUNCTION_URL: ${{ vars.AZ_FUNCTION_URL }}
@@ -289,16 +312,3 @@ jobs:
           }
 
           Write-Message -message "" -logToSummary $true
-
-      - name: Upload status.json to blob storage
-        if: always()
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Error "Failed to upload status.json to blob storage"
-            exit 1
-          }

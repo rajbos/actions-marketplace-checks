@@ -391,6 +391,12 @@ Watch for these patterns in logs:
 **Root Cause:**
 The `DEVOPS_ACTIONS_PACKAGE_DOWNLOAD` secret — a GitHub PAT used to install the private `@devops-actions/actions-marketplace-client` npm package from GitHub Packages — has expired, been revoked, or lost its `read:packages` scope for the `devops-actions` org.
 
+**Impact:**
+Only `api-upsert.yml` fails. The other workflows save their data first, show the warning `API update skipped` and stay green.
+
+**Why not `GITHUB_TOKEN`:**
+Tested on 2026-12-27 with `packages: read`: npm returns 403 `permission_denied: The requested installation does not exist`, because the package belongs to another organization and does not grant this repository access.
+
 **Where the package lives:**
 - **Source repo**: `devops-actions/alternative-github-actions-marketplace`
 - **Package location**: `src/backend/package.json` — the `@devops-actions/actions-marketplace-client` package
