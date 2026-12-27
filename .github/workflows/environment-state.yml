@@ -5,7 +5,9 @@ name: Environment State Documentation
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
     branches:
+      - main
     paths:
       - .github/workflows/environment-state.yml
       - .github/workflows/environment-state.ps1

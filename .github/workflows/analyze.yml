@@ -6,6 +6,9 @@ name: Analyze
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
+    branches:
+      - main
     paths:
       - .github/workflows/analyze.yml
       - .github/workflows/functions.ps1
@@ -71,6 +74,7 @@ jobs:
   prepare:
     name: Prepare work distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -245,6 +249,9 @@ jobs:
     # job succeeded. Skipping the job instead keeps a "nothing to do" run green.
     if: needs.prepare.outputs.has-repoinfo-work == 'true'
     runs-on: ubuntu-latest
+    # Chunks normally finish within 51 minutes. Without this a hung chunk holds up the consolidate
+    # job, and with that every later run, for the 6 hours GitHub allows by default.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -360,6 +367,7 @@ jobs:
     needs: [prepare, repo-info]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read

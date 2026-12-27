@@ -11,6 +11,9 @@ name: Refresh release/tag version info
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
+    branches:
+      - main
     paths:
       - .github/workflows/releaseInfo-refresh.yml
       - .github/workflows/releaseInfo-refresh.ps1

@@ -130,7 +130,7 @@ function Get-GitHubAppInstallationId {
 
     $requestUri = "https://api.github.com/app/installations?per_page=100"
     while ($requestUri) {
-        $response = Invoke-WebRequest -Uri $requestUri -Headers $headers -Method Get -ErrorAction Stop
+        $response = Invoke-WebRequest -Uri $requestUri -Headers $headers -Method Get -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
         $installations = $response.Content | ConvertFrom-Json
 
         foreach ($installation in $installations) {
@@ -191,7 +191,7 @@ function Get-GitHubAppInstallationToken {
 
     $tokenUri = "https://api.github.com/app/installations/$resolvedInstallationId/access_tokens"
     try {
-        $tokenResponse = Invoke-RestMethod -Uri $tokenUri -Headers $headers -Method Post -Body $bodyJson -ErrorAction Stop
+        $tokenResponse = Invoke-RestMethod -Uri $tokenUri -Headers $headers -Method Post -Body $bodyJson -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
     }
     catch {
         throw "Error requesting GitHub App installation token: $($_.Exception.Message)"

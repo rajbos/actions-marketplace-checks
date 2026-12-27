@@ -3,6 +3,9 @@ name: Update Mirrors
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
+    branches:
+      - main
     paths:
       - .github/workflows/update-mirrors.yml
       - .github/workflows/update-mirrors.ps1
