@@ -407,6 +407,61 @@ function Normalize-ActionDates {
 
 <#
     .SYNOPSIS
+    Downloads a blob to a local file, retrying transient failures with exponential backoff.
+
+    .DESCRIPTION
+    Retries on HTTP 408, 429 and 5xx responses (e.g. 503 "The server is busy") and on failures
+    without an HTTP response (network errors). Other responses, such as 404 or 403, and the last
+    failure after all retries are thrown to the caller unchanged.
+
+    .PARAMETER blobUrl
+    The full blob URL including the SAS query. Never logged.
+
+    .PARAMETER localFilePath
+    The local file path where the downloaded file should be saved.
+
+    .PARAMETER maxRetries
+    The number of retries after the first attempt. Defaults to 5.
+
+    .PARAMETER initialDelaySeconds
+    The delay before the first retry; doubles for each next retry (2, 4, 8, 16, 32 seconds).
+#>
+function Invoke-BlobDownloadWithRetry {
+    Param (
+        [Parameter(Mandatory=$true)]
+        [string] $blobUrl,
+
+        [Parameter(Mandatory=$true)]
+        [string] $localFilePath,
+
+        [int] $maxRetries = 5,
+
+        [int] $initialDelaySeconds = 2
+    )
+
+    $delay = $initialDelaySeconds
+    for ($retry = 0; ; $retry++) {
+        try {
+            Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing -ErrorAction Stop | Out-Null
+            return
+        }
+        catch {
+            $response = $_.Exception.Response
+            $statusCode = if ($null -ne $response) { [int]$response.StatusCode } else { 0 }
+            $isTransient = $statusCode -in @(0, 408, 429) -or $statusCode -ge 500
+            if (-not $isTransient -or $retry -ge $maxRetries) {
+                throw
+            }
+
+            Write-Host "Blob download failed: $($_.Exception.Message) Retry $($retry + 1) of $maxRetries in $delay seconds..."
+            Start-Sleep -Seconds $delay
+            $delay *= 2
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
     Downloads actions.json from Azure Blob Storage.
 
     .DESCRIPTION
@@ -448,7 +503,7 @@ function Get-ActionsJsonFromBlobStorage {
     Write-Host "Blob URL: ${baseUrl}/${script:actionsBlobFileName} (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
@@ -533,7 +588,7 @@ function Get-JsonFromBlobStorage {
     Write-Host "Blob URL: ${baseUrl}/status/$blobFileName (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
@@ -898,7 +953,7 @@ function Get-JsonFromBlobStorageFolder {
     Write-Host "Blob URL: ${baseUrl}/${folderPath}/$blobFileName (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
