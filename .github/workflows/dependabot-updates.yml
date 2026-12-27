@@ -26,6 +26,7 @@ jobs:
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -374,6 +374,7 @@ jobs:
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
 
