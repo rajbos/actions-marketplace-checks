@@ -15,7 +15,8 @@ const {
   activityFieldsChanged,
   canUploadWithoutDependentLoss,
   canUploadWithoutActivityLoss,
-  buildActionData
+  buildActionData,
+  listExistingActions
 } = require('../src/upload-to-api');
 
 test('dependent observations trigger uploads without a repository update, but unknown values do not', () => {
@@ -568,11 +569,12 @@ test('the reconciliation summary agrees with the upload decision', async t => {
     if (request !== '@devops-actions/actions-marketplace-client') return load.call(this, request, ...rest);
     return {
       ActionsMarketplaceClient: class {
-        async listActions() { return [stored]; }
         async upsertAction(action) { uploads.push(action); return { updated: true }; }
       }
     };
   });
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [stored], nextCursor: null }));
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-test-'));
   const file = path.join(dir, 'actions.json');
@@ -593,4 +595,54 @@ test('the reconciliation summary agrees with the upload decision', async t => {
   assert.strictEqual(uploads.length, 0);
   assert.strictEqual(delta.actionsNeedingUpdates, 0);
   assert.strictEqual(delta.actionsUpToDate, 1);
+});
+
+test('listExistingActions follows the cursor until the last page', async t => {
+  const urls = [];
+  const pages = [
+    { items: [{ owner: 'a', name: '1' }], nextCursor: 'x+/=' },
+    { items: [{ owner: 'b', name: '2' }], nextCursor: null }
+  ];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    return Response.json(pages[urls.length - 1]);
+  });
+
+  const actions = await listExistingActions('https://example.invalid/');
+
+  assert.deepStrictEqual(actions.map(a => a.name), ['1', '2']);
+  assert.deepStrictEqual(urls, [
+    'https://example.invalid/api/actions/list?limit=1000',
+    'https://example.invalid/api/actions/list?limit=1000&cursor=x%2B%2F%3D'
+  ]);
+});
+
+test('listExistingActions never returns a partial list', async t => {
+  const first = () => Response.json({ items: [{ owner: 'a', name: '1' }], nextCursor: 'next' });
+  const cases = [
+    [() => new Response('', { status: 502 }), /HTTP 502 after \[1\]/],
+    [() => Response.json({ error: 'x' }), /unexpected response/],
+    [first, /same cursor twice/]
+  ];
+  for (const [second, expected] of cases) {
+    let calls = 0;
+    const mock = t.mock.method(globalThis, 'fetch', async () => (calls++ === 0 ? first() : second()));
+    await assert.rejects(listExistingActions('https://example.invalid'), expected);
+    mock.mock.restore();
+  }
+});
+
+test('getActionsCount reads the total from the stats endpoint', async t => {
+  const { getActionsCount } = require('../src/get-actions-count.js');
+  const replies = [
+    Response.json({ total: 40157 }),
+    Response.json({}),
+    new Response('', { status: 500 })
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => replies.shift());
+
+  assert.strictEqual(await getActionsCount('https://example.invalid/'), 40157);
+  assert.strictEqual(fetchMock.mock.calls[0].arguments[0], 'https://example.invalid/api/actions/stats');
+  await assert.rejects(getActionsCount('https://example.invalid'), /no usable total/);
+  await assert.rejects(getActionsCount('https://example.invalid'), /HTTP 500/);
 });

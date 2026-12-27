@@ -1,59 +1,49 @@
-const { ActionsMarketplaceClient } = require('@devops-actions/actions-marketplace-client');
+const STATS_TIMEOUT_MS = 30_000;
 
-async function getActionsCount() {
+/**
+ * Reads the number of stored actions from the public stats endpoint. That
+ * endpoint serves a cached aggregate, where listing every action is a full
+ * table scan that runs into the gateway timeout.
+ *
+ * @param {string} apiUrl - The function app root, without the /api prefix
+ * @returns {Promise<number>} - The number of stored actions
+ */
+async function getActionsCount(apiUrl) {
+  const url = apiUrl.replace(/\/+$/, '') + '/api/actions/stats';
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(STATS_TIMEOUT_MS)
+  });
+  if (!response.ok) {
+    throw new Error('GET /api/actions/stats returned HTTP ' + response.status);
+  }
+
+  const total = (await response.json())?.total;
+  if (!Number.isInteger(total) || total < 0) {
+    throw new Error('GET /api/actions/stats returned no usable total');
+  }
+  return total;
+}
+
+async function main() {
   const apiUrl = process.argv[2];
-  const functionKey = process.argv[3];
-  
-  // Validate arguments
   if (!apiUrl) {
-    console.error('API URL is required');
-    process.exit(1);
+    throw new Error('API URL is required');
   }
 
-  if (!functionKey) {
-    console.error('Function key is required');
-    process.exit(1);
-  }
+  console.log('Getting actions count from API...');
+  const count = await getActionsCount(apiUrl);
 
-  // Validate URL format
-  if (apiUrl.length === 0) {
-    console.error('API URL cannot be empty (length: 0)');
-    process.exit(1);
-  }
-
-  // Validate function key format
-  if (functionKey.length === 0) {
-    console.error('Function key cannot be empty (length: 0)');
-    process.exit(1);
-  }
-
-  console.log('Initializing Actions Marketplace Client...');
-  const client = new ActionsMarketplaceClient({ apiUrl, functionKey });
-  
-  try {
-    console.log('Getting actions count from API...');
-    const actions = await client.listActions();
-    const count = actions ? actions.length : 0;
-    
-    console.log('Successfully retrieved actions list');
-    console.log('Actions count:', count);
-    
-    // Output count for PowerShell to parse
-    console.log('__COUNT_START__');
-    console.log(count);
-    console.log('__COUNT_END__');
-  } catch (error) {
-    console.error('Failed to get actions count:', error.message);
-    console.error('Error details:', error);
-    console.error('Stack trace:', error.stack);
-    process.exit(1);
-  }
+  // Output count for PowerShell to parse
+  console.log('__COUNT_START__');
+  console.log(count);
+  console.log('__COUNT_END__');
 }
 
 if (require.main === module) {
-  getActionsCount().catch(error => {
-    console.error('Fatal error:', error);
-    process.exit(1);
+  main().catch(error => {
+    console.error('Failed to get actions count: ' + error.message);
+    process.exitCode = 1;
   });
 }
 
