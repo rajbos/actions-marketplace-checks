@@ -31,6 +31,9 @@ Test-AccessTokens -accessToken $access_token -numberOfReposToDo $numberOfReposTo
 # Constants
 $MaxDisplayReposToCleanup = 15  # Maximum number of repos to display in "to cleanup" list
 $MaxDisplayReposCleaned = 10    # Maximum number of repos to display in "cleaned" and "invalid" lists
+# The job stops after 120 minutes. Deleted repos leave the status file only after the last
+# deletion, so stop in time for one more API call (up to 20 minutes of waiting) and the save.
+$deletionDeadline = (Get-Date).AddMinutes(85)
 
 function Test-RepoExists {
     Param (
@@ -284,7 +287,8 @@ function RemoveRepos {
         $repos,
         $owner,
         $dryRun,
-        $maxCount
+        $maxCount,
+        $deadline
     )
 
     $i = 1
@@ -300,6 +304,10 @@ function RemoveRepos {
     foreach ($repo in $repos) 
     {
         if ($maxCount -and $deletedCount -ge $maxCount) {
+            break
+        }
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
             break
         }
         $repoName = $repo.name
@@ -511,7 +519,7 @@ $totalCleaned = 0
 $totalRemovedFromStatus = 0
 $cleanedRepos = @()
 if ($reposToCleanup.Count -gt 0) {
-    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo
+    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo -deadline $deletionDeadline
     $totalCleaned = $cleanupResult.count
     $cleanedRepos = $cleanupResult.repos
     
