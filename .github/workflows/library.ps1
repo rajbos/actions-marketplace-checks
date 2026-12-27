@@ -27,6 +27,10 @@ $script:ProactiveCheckOverview = $null
 $script:ProactiveCheckOverviewTime = [DateTime]::MinValue
 $script:ProactiveCheckOverviewTtlSeconds = 120  # refresh at most once per 2 minutes
 
+# Optional UTC time after which ApiCall stops waiting and retrying. Set by callers that have a time
+# budget; a deadline only fails the calls of that caller, it does not stop the run.
+$script:ApiCallDeadline = $null
+
 # default variables
 $forkOrg = "actions-marketplace-validations"
 $tempDir = "$((Get-Item $PSScriptRoot).parent.parent.FullName)/mirroredRepos"
@@ -1004,6 +1008,45 @@ function Get-ApiCallSuccessResult {
     return $response
 }
 
+function Wait-ForApiRetry {
+    <#
+    .SYNOPSIS
+    Sleeps before an API retry. Returns $false without sleeping when the wait would end after
+    $script:ApiCallDeadline, so the caller can give up instead.
+    #>
+    Param (
+        [double] $Seconds,
+        [double] $Milliseconds
+    )
+
+    $waitSeconds = $Seconds + ($Milliseconds / 1000)
+    if ($null -ne $script:ApiCallDeadline -and [DateTime]::UtcNow.AddSeconds($waitSeconds) -ge $script:ApiCallDeadline) {
+        return $false
+    }
+
+    if ($PSBoundParameters.ContainsKey('Milliseconds')) {
+        Start-Sleep -Milliseconds $Milliseconds
+    }
+    else {
+        Start-Sleep -Seconds $Seconds
+    }
+    return $true
+}
+
+function Get-ApiDeadlineResult {
+    Param (
+        [string] $url,
+        [bool] $returnErrorInfo
+    )
+
+    $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
+    Write-Host $message
+    if ($returnErrorInfo) {
+        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url }
+    }
+    return $null
+}
+
 function ApiCall {
     Param (
         $method,
@@ -1046,6 +1089,11 @@ function ApiCall {
     # they were given - forwarding the advanced value would count this page twice and
     # stop pagination early when maxResultCount is set.
     $currentResultCountAtEntry = $currentResultCount
+
+    # Stop retrying once the caller's deadline has passed
+    if ($null -ne $script:ApiCallDeadline -and [DateTime]::UtcNow -ge $script:ApiCallDeadline) {
+        return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo)
+    }
 
     # Check if we've exceeded the maximum number of retries
     if ($retryCount -gt $maxRetries) {
@@ -1322,7 +1370,7 @@ function ApiCall {
                                     $waitDisplay = Format-WaitTime -totalSeconds $shortestWaitAllApps
                                     Format-RateLimitErrorTable -remaining $rateLimitRemaining[0] -used $rateLimitUsed[0] -waitSeconds $shortestWaitAllApps -continueAt $appWithShortestWait.ContinueAt -errorType "Exceeded"
                                     Write-Host "All [$totalApps] configured GitHub Apps are out of calls. Waiting for [$shortestWaitAllApps] seconds ($waitDisplay) (earliest reset at [$($appWithShortestWait.ContinueAt)]) before re-checking."
-                                    Start-Sleep -Seconds $shortestWaitAllApps
+                                    if (-not (Wait-ForApiRetry -Seconds $shortestWaitAllApps)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                                     # Clear tried apps after waiting - give all apps a fresh chance after reset
                                     $triedAppIds.Clear()
                                     $script:LastAttemptedAppId = $null
@@ -1371,7 +1419,7 @@ function ApiCall {
                                 if ($waitSecondsAllApps -gt 0) {
                                     Format-RateLimitErrorTable -remaining $rateLimitRemaining[0] -used $rateLimitUsed[0] -waitSeconds $waitSecondsAllApps -continueAt $bestBeforeWait.ContinueAt -errorType "Exceeded"
                                     Write-Host "All untried GitHub Apps are out of rate limit. Waiting for [$waitSecondsAllApps] seconds (earliest reset at [$($bestBeforeWait.ContinueAt)]) before re-checking."
-                                    Start-Sleep -Seconds $waitSecondsAllApps
+                                    if (-not (Wait-ForApiRetry -Seconds $waitSecondsAllApps)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                                     # Clear tried apps after waiting - give all apps a fresh chance after reset
                                     $triedAppIds.Clear()
                                     $script:LastAttemptedAppId = $null
@@ -1451,7 +1499,7 @@ function ApiCall {
                 Write-Host ""
                 # Only wait for rate limit if requested
                 if ($waitForRateLimit) {
-                    Start-Sleep -Milliseconds $rateLimitReset.TotalMilliseconds
+                    if (-not (Wait-ForApiRetry -Milliseconds $rateLimitReset.TotalMilliseconds)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                 }
             }
             # prevent hitting max interval too fast
@@ -1524,7 +1572,7 @@ function ApiCall {
 
         if ($messageData.message -eq "was submitted too quickly") {
             Write-Host "Rate limit exceeded, waiting for [$backOff] seconds before continuing"
-            Start-Sleep -Seconds $backOff
+            if (-not (Wait-ForApiRetry -Seconds $backOff)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
             GetRateLimitInfo -access_token $access_token -access_token_destination $access_token
             return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff ($backOff*2) -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
         }
@@ -1548,7 +1596,7 @@ function ApiCall {
                 }
             }
             Write-Host "Secondary rate limit exceeded, waiting for [$backOff] seconds before continuing"
-            Start-Sleep -Seconds $backOff
+            if (-not (Wait-ForApiRetry -Seconds $backOff)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
 
             return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
         }
@@ -1613,7 +1661,7 @@ function ApiCall {
                             $message = "Cycled through all [$totalApps] GitHub Apps. Waiting [$shortestWait] seconds ($waitDisplay) for rate limit reset."
                             Write-Message -message $message -logToSummary $true
                             Write-Host $message
-                            Start-Sleep -Seconds $shortestWait
+                            if (-not (Wait-ForApiRetry -Seconds $shortestWait)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                             # Clear tried apps after waiting - give all apps a fresh chance after reset
                             $triedAppIds.Clear()
                             $script:LastAttemptedAppId = $null
@@ -1816,7 +1864,7 @@ function ApiCall {
                 else {
                     Write-Host "Rate limit hit, waiting for [$waitSeconds] seconds before continuing"
                 }
-                Start-Sleep -Milliseconds ($waitSeconds * 1000)
+                if (-not (Wait-ForApiRetry -Milliseconds ($waitSeconds * 1000))) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
 
                 # After waiting, clear tried apps to give all apps a fresh chance
                 $triedAppIds.Clear()
@@ -1862,7 +1910,7 @@ function ApiCall {
                                 return $null
                             }
                             # Wait additional time
-                            Start-Sleep -Milliseconds ($additionalWait * 1000)
+                            if (-not (Wait-ForApiRetry -Milliseconds ($additionalWait * 1000))) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                             # After additional wait, use the best available token
                             if (-not [string]::IsNullOrWhiteSpace($bestAfterWait.Token)) {
                                 $access_token = $bestAfterWait.Token
@@ -5071,14 +5119,16 @@ function GetForkedActionRepos {
         $counter = 0
 
         # Actions without a RepoUrl each need a live API call below. Log progress and cap the time
-        # spent, so that slow lookups cannot use up the job before the real work starts. Actions
-        # that are not looked up are picked up again by a later run.
+        # spent, so that slow lookups cannot use up the job before the real work starts. The
+        # order is random because nothing about a lookup is stored: with a fixed order, the same
+        # actions at the end of the list would be skipped every time the limit is reached.
         $loopTimer = [System.Diagnostics.Stopwatch]::StartNew()
         $lastProgressLog = [TimeSpan]::Zero
         $processedCount = 0
         $lookupCount = 0
         $skippedLookupCount = 0
-        foreach ($actionStatus in $actions){
+        $lookupDeadline = [DateTime]::UtcNow.AddMinutes($maxLookupMinutes)
+        foreach ($actionStatus in ($actions | Get-Random -Shuffle)){
             if (($loopTimer.Elapsed - $lastProgressLog).TotalSeconds -ge 30) {
                 $lastProgressLog = $loopTimer.Elapsed
                 Write-Host "Progress: [$processedCount/$($actions.Count)] actions, [$lookupCount] repo lookups, [$($derivedRepoUrlActions.Count)] derived, elapsed [$($loopTimer.Elapsed.ToString('hh\:mm\:ss'))]"
@@ -5117,7 +5167,7 @@ function GetForkedActionRepos {
                             }
                         }
 
-                        if (-not [string]::IsNullOrWhiteSpace($slug) -and ($global:RateLimitExceeded -or $loopTimer.Elapsed.TotalMinutes -ge $maxLookupMinutes)) {
+                        if (-not [string]::IsNullOrWhiteSpace($slug) -and ($global:RateLimitExceeded -or [DateTime]::UtcNow -ge $lookupDeadline)) {
                             if ($skippedLookupCount -eq 0) {
                                 $reason = if ($global:RateLimitExceeded) { "the rate limit is exceeded" } else { "the [$maxLookupMinutes] minute limit is reached" }
                                 Write-Warning "Skipping the remaining repo lookups at action [$processedCount/$($actions.Count)]: $reason"
@@ -5128,7 +5178,13 @@ function GetForkedActionRepos {
                             $lookupCount++
                             $candidateRepo = "$publisher/$slug"
                             $contextInfo = "Checking derived repoUrl [$candidateRepo] for marketplace action [$marketplaceUrl]"
-                            $repoCheck = ApiCall -method GET -url "repos/$candidateRepo" -body $null -expected $null -currentResultCount 0 -backOff 5 -maxResultCount 0 -hideFailedCall $true -returnErrorInfo $true -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $true
+                            $script:ApiCallDeadline = $lookupDeadline
+                            try {
+                                $repoCheck = ApiCall -method GET -url "repos/$candidateRepo" -body $null -expected $null -currentResultCount 0 -backOff 5 -maxResultCount 0 -hideFailedCall $true -returnErrorInfo $true -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $true
+                            }
+                            finally {
+                                $script:ApiCallDeadline = $null
+                            }
 
                             # When returnErrorInfo is enabled, ApiCall returns a hashtable with Error=$true on failures
                             $isErrorResult = ($repoCheck -is [hashtable] -and $repoCheck.ContainsKey('Error') -and $repoCheck.Error)

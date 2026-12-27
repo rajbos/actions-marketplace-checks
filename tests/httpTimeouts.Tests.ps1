@@ -59,6 +59,48 @@ Describe "ApiCall timeouts" {
     }
 }
 
+Describe "ApiCall deadline" {
+    BeforeEach {
+        $env:APP_ORGANIZATION = ""
+        $global:RateLimitExceeded = $false
+        Mock Write-Host { }
+        Mock Start-Sleep { }
+        Mock GetRateLimitInfo { }
+        Mock Invoke-WebRequest {
+            $errorRecord = [System.Management.Automation.ErrorRecord]::new([Exception]::new("limited"), "x", "InvalidOperation", $null)
+            $errorRecord.ErrorDetails = [System.Management.Automation.ErrorDetails]::new('{"message":"You have exceeded a secondary rate limit"}')
+            throw $errorRecord
+        }
+    }
+
+    AfterEach {
+        $script:ApiCallDeadline = $null
+    }
+
+    It "gives up instead of waiting past the deadline, without stopping the run" {
+        $script:ApiCallDeadline = [DateTime]::UtcNow.AddSeconds(60)
+        $result = ApiCall -method GET -url "repos/a/b" -access_token "test" -returnErrorInfo $true
+
+        $result.Error | Should -BeTrue
+        $global:RateLimitExceeded | Should -BeFalse
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+        Should -Invoke Invoke-WebRequest -Times 1 -Exactly
+    }
+
+    It "still waits when the wait fits before the deadline" {
+        $script:ApiCallDeadline = [DateTime]::UtcNow.AddSeconds(200)
+        $null = ApiCall -method GET -url "repos/a/b" -access_token "test" -returnErrorInfo $true
+
+        Should -Invoke Start-Sleep -Times 1 -Exactly -ParameterFilter { $Seconds -eq 120 }
+    }
+
+    It "makes no request once the deadline has passed" {
+        $script:ApiCallDeadline = [DateTime]::UtcNow.AddSeconds(-1)
+        ApiCall -method GET -url "repos/a/b" -access_token "test" | Should -BeNullOrEmpty
+        Should -Invoke Invoke-WebRequest -Times 0 -Exactly
+    }
+}
+
 Describe "GetForkedActionRepos repo lookups" {
     BeforeEach {
         $global:RateLimitExceeded = $false
@@ -84,6 +126,7 @@ Describe "GetForkedActionRepos repo lookups" {
 
         Should -Invoke ApiCall -Times 2 -Exactly
         $actions[0].name | Should -Be "pub_one"
+        $script:ApiCallDeadline | Should -BeNullOrEmpty
         Should -Invoke Write-Host -Times 1 -Exactly -ParameterFilter { "$Object" -like "Did ?2? repo lookups*skipped ?0?" }
     }
 
@@ -93,6 +136,22 @@ Describe "GetForkedActionRepos repo lookups" {
         Should -Invoke ApiCall -Times 0 -Exactly
         $actions[2].name | Should -Be "known_repo"
         Should -Invoke Write-Warning -Times 1 -Exactly
+    }
+
+    It "does all lookups with a deadline and in random order" {
+        $script:deadlines = @()
+        $script:lookedUp = @()
+        Mock ApiCall { $script:deadlines += $script:ApiCallDeadline; $script:lookedUp += $url; return $null }
+        $many = 1..30 | ForEach-Object {
+            [PSCustomObject]@{ Url = "https://github.com/marketplace/actions/a$_"; Publisher = "pub"; RepoUrl = $null; Verified = $false }
+        }
+        $null = GetForkedActionRepos -actions $many -access_token "test" -maxLookupMinutes 5
+
+        $inOrder = 1..30 | ForEach-Object { "repos/pub/a$_" }
+        $script:lookedUp | Sort-Object | Should -Be ($inOrder | Sort-Object)
+        ($script:lookedUp -join ",") | Should -Not -Be ($inOrder -join ",")
+        $script:deadlines.Count | Should -Be 30
+        $script:deadlines | ForEach-Object { $_ | Should -BeGreaterThan ([DateTime]::UtcNow.AddMinutes(4)) }
     }
 
     It "stops looking up once the rate limit is exceeded" {
