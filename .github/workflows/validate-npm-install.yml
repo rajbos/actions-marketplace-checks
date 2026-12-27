@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -22,7 +23,7 @@ jobs:
 
       - name: Install npm package
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npm install @devops-actions/actions-marketplace-client
           echo "✅ npm install succeeded"
