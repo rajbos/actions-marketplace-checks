@@ -6926,92 +6926,290 @@ function Show-ConsolidatedChunkSummary {
     }
 }
 
+function Read-StatusRecords {
+    Param (
+        [string] $filePath
+    )
+
+    $jsonContent = (Get-Content $filePath -Raw) -replace '^\uFEFF', ''  # Remove UTF-8 BOM
+    return , @($jsonContent | ConvertFrom-Json)
+}
+
+function Test-StatusValueEqual {
+    Param (
+        $first,
+        $second
+    )
+
+    if ($first -is [DateTime] -and $second -is [DateTime]) {
+        return $first.ToUniversalTime() -eq $second.ToUniversalTime()
+    }
+    return (ConvertTo-Json -InputObject $first -Depth 20 -Compress) -ceq (ConvertTo-Json -InputObject $second -Depth 20 -Compress)
+}
+
 <#
     .SYNOPSIS
-    Merges partial status updates from multiple chunks into the main status file.
-    
+    Lists the fields that differ between two versions of the same status record.
+
     .DESCRIPTION
-    Takes the current full status.json and applies updates from all partial status files.
-    Updates are merged by name - if a fork exists in a partial update, its data is merged into the main status.
-    
+    Nested objects (repoInfo, actionType, ...) are compared field by field, so two workflows that
+    change different fields of the same object do not overwrite each other. Arrays count as one value.
+    Returns objects with a path (array of property names) and either a value or removed = $true.
+#>
+function Get-StatusFieldChanges {
+    Param (
+        $baseline,
+        $updated,
+        [string[]] $parentPath = @()
+    )
+
+    foreach ($property in $updated.PSObject.Properties) {
+        $path = @($parentPath) + $property.Name
+        $baselineProperty = $baseline.PSObject.Properties[$property.Name]
+
+        if ($null -eq $baselineProperty) {
+            [PSCustomObject]@{ path = $path; value = $property.Value }
+        }
+        elseif ($baselineProperty.Value -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
+            Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path
+        }
+        elseif (-not (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+            [PSCustomObject]@{ path = $path; value = $property.Value }
+        }
+    }
+
+    foreach ($property in $baseline.PSObject.Properties) {
+        if ($null -eq $updated.PSObject.Properties[$property.Name]) {
+            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true }
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
+    Saves only what a processing job changed in the status data.
+
+    .DESCRIPTION
+    A processing job can run for hours while other workflows save their own changes. Handing over its
+    whole copy would undo those changes and bring back records that were deleted in the meantime, so
+    this compares the result with the version the job started with and saves only the differences.
+    Merge-PartialStatusUpdates applies them to the then current status.
+
+    Records that are missing from the updated file are not treated as deleted.
+
+    .PARAMETER baselineFile
+    The status file as the job downloaded it, before any processing
+
+    .PARAMETER updatedFile
+    The processed records: the full status file, or only the records of one chunk
+
+    .PARAMETER outputFile
+    The file to write the changes to
+
+    .EXAMPLE
+    Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+#>
+function Save-StatusChanges {
+    Param (
+        [string] $baselineFile,
+        [string] $updatedFile,
+        [string] $outputFile
+    )
+
+    if (-not (Test-Path $updatedFile)) {
+        Write-Warning "No processed status found in [$updatedFile], so there are no changes to save"
+        return
+    }
+
+    $baselineByName = @{}
+    foreach ($record in (Read-StatusRecords -filePath $baselineFile)) {
+        if (-not [string]::IsNullOrEmpty($record.name)) {
+            $baselineByName[$record.name] = $record
+        }
+    }
+
+    $changedRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($record in (Read-StatusRecords -filePath $updatedFile)) {
+        if ([string]::IsNullOrEmpty($record.name)) {
+            continue
+        }
+
+        $baseline = $baselineByName[$record.name]
+        if ($null -eq $baseline) {
+            $changedRecords.Add([PSCustomObject]@{ name = $record.name; newRecord = $record })
+        }
+        elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
+            $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
+            if ($changes.Count -gt 0) {
+                $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes })
+            }
+        }
+    }
+
+    $json = ConvertTo-Json -InputObject $changedRecords.ToArray() -Depth 20
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outputFile)
+    [System.IO.File]::WriteAllText($outputPath, $json, [System.Text.Encoding]::UTF8)
+    Write-Message -message "Saved the changes of [$(DisplayIntWithDots $changedRecords.Count)] records" -logToSummary $true
+}
+
+function Set-StatusFieldChange {
+    Param (
+        $record,
+        $change
+    )
+
+    $path = @($change.path)
+    $target = $record
+    foreach ($name in ($path | Select-Object -SkipLast 1)) {
+        $property = $target.PSObject.Properties[$name]
+        if ($null -eq $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) {
+            if ($change.removed) {
+                return
+            }
+            $target | Add-Member -Name $name -Value ([PSCustomObject]@{}) -MemberType NoteProperty -Force
+            $property = $target.PSObject.Properties[$name]
+        }
+        $target = $property.Value
+    }
+
+    if ($change.removed) {
+        $target.PSObject.Properties.Remove($path[-1])
+    }
+    else {
+        $target | Add-Member -Name $path[-1] -Value $change.value -MemberType NoteProperty -Force
+    }
+}
+
+<#
+    .SYNOPSIS
+    Applies the changes of one or more processing jobs to the current status.
+
+    .DESCRIPTION
+    Takes the current full status and the files written by Save-StatusChanges. Only the changed fields
+    are written. Changes for records that were deleted in the meantime are skipped, so a deleted record
+    does not come back.
+
     .PARAMETER currentStatus
     The current full status array from status.json
-    
+
     .PARAMETER partialStatusFiles
-    Array of file paths to partial status files from each chunk
-    
+    Array of file paths to the changes from each job or chunk
+
+    .PARAMETER addNewRecords
+    Also add records that did not exist when the job started
+
     .EXAMPLE
-    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-partial-0.json", "status-partial-1.json")
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-changes-0.json", "status-changes-1.json")
 #>
 function Merge-PartialStatusUpdates {
     Param (
         $currentStatus,
-        [string[]] $partialStatusFiles
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords
     )
-    
-    Write-Message -message "Merging partial status updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks" -logToSummary $true
-    
-    # Create a hashtable for fast lookup by name
+
+    Write-Message -message "Merging status changes from [$(DisplayIntWithDots $partialStatusFiles.Count)] files" -logToSummary $true
+
+    $mergedStatus = [System.Collections.Generic.List[object]]::new()
     $statusByName = @{}
     foreach ($item in $currentStatus) {
-        $statusByName[$item.name] = $item
+        $mergedStatus.Add($item)
+        if (-not [string]::IsNullOrEmpty($item.name)) {
+            $statusByName[$item.name] = $item
+        }
     }
-    
-    $totalUpdates = 0
-    
+
+    $updatedCount = 0
+    $addedCount = 0
+    $deletedCount = 0
+    $notAddedCount = 0
+
     foreach ($partialFile in $partialStatusFiles) {
         if (-not (Test-Path $partialFile)) {
-            Write-Warning "Partial status file not found: [$partialFile]"
+            Write-Warning "Status changes file not found: [$partialFile]"
             continue
         }
-        
-        Write-Host "Processing partial status file: [$partialFile]"
-        
+
+        Write-Host "Processing status changes file: [$partialFile]"
+
         try {
-            $jsonContent = Get-Content $partialFile -Raw
-            $jsonContent = $jsonContent -replace '^\uFEFF', ''  # Remove UTF-8 BOM
-            $partialStatus = $jsonContent | ConvertFrom-Json
-            
-            if ($null -eq $partialStatus -or $partialStatus.Count -eq 0) {
-                Write-Host "  No updates in this chunk"
-                continue
-            }
-            
-            Write-Host "  Found [$($partialStatus.Count)] updates in this chunk"
-            
-            # Merge each updated fork from the partial status into the current status
-            foreach ($updatedFork in $partialStatus) {
-                if ($statusByName.ContainsKey($updatedFork.name)) {
-                    # Update existing entry by copying properties from the updated fork
-                    $existing = $statusByName[$updatedFork.name]
-                    
-                    $updatedFork.PSObject.Properties | ForEach-Object {
-                        $propName = $_.Name
-                        $propValue = $_.Value
-                        
-                        if (Get-Member -InputObject $existing -Name $propName -MemberType Properties) {
-                            $existing.$propName = $propValue
-                        } else {
-                            $existing | Add-Member -Name $propName -Value $propValue -MemberType NoteProperty -Force
+            foreach ($changedRecord in (Read-StatusRecords -filePath $partialFile)) {
+                $existing = $statusByName[$changedRecord.name]
+
+                if ($null -ne $changedRecord.newRecord) {
+                    if ($null -ne $existing) {
+                        # Another run added it as well: only fill in what that run did not know
+                        foreach ($property in $changedRecord.newRecord.PSObject.Properties) {
+                            if ($null -eq $existing.($property.Name)) {
+                                $existing | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
+                            }
                         }
+                        $updatedCount++
                     }
-                    
-                    $totalUpdates++
-                } else {
-                    Write-Warning "Fork [$($updatedFork.name)] from partial status not found in current status"
+                    elseif ($addNewRecords) {
+                        $mergedStatus.Add($changedRecord.newRecord)
+                        $statusByName[$changedRecord.name] = $changedRecord.newRecord
+                        $addedCount++
+                    }
+                    else {
+                        $notAddedCount++
+                    }
+                }
+                elseif ($null -eq $existing) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted since this run started"
+                    $deletedCount++
+                }
+                else {
+                    foreach ($change in $changedRecord.changes) {
+                        Set-StatusFieldChange -record $existing -change $change
+                    }
+                    $updatedCount++
                 }
             }
         }
         catch {
-            Write-Error "Failed to process partial status file [$partialFile]: $($_.Exception.Message)"
+            Write-Error "Failed to process status changes file [$partialFile]: $($_.Exception.Message)"
             continue
         }
     }
-    
-    Write-Message -message "✓ Merged [$(DisplayIntWithDots $totalUpdates)] fork updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks into main status" -logToSummary $true
-    
-    # Convert hashtable back to array
-    return $statusByName.Values
+
+    Write-Message -message "✓ Updated [$(DisplayIntWithDots $updatedCount)] and added [$(DisplayIntWithDots $addedCount)] records. Skipped [$(DisplayIntWithDots $deletedCount)] that were deleted since the run started" -logToSummary $true
+    if ($notAddedCount -gt 0) {
+        Write-Warning "Did not add [$notAddedCount] records that are not in the status file"
+    }
+
+    return , $mergedStatus.ToArray()
+}
+
+<#
+    .SYNOPSIS
+    Applies status changes files to the status file on disk.
+
+    .DESCRIPTION
+    Returns $true when the files held changes and the status file was saved, otherwise $false.
+#>
+function Update-StatusFileWithChanges {
+    Param (
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords
+    )
+
+    $hasChanges = $false
+    foreach ($partialFile in $partialStatusFiles) {
+        if ((Test-Path $partialFile) -and (Read-StatusRecords -filePath $partialFile).Count -gt 0) {
+            $hasChanges = $true
+        }
+    }
+    if (-not $hasChanges) {
+        Write-Message -message "No status changes to save" -logToSummary $true
+        return $false
+    }
+
+    $currentStatus = Read-StatusRecords -filePath $statusFile
+    Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] records" -logToSummary $true
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialStatusFiles -addNewRecords:$addNewRecords
+    SaveStatus -existingForks $mergedStatus
+    return $true
 }
 
 <#
