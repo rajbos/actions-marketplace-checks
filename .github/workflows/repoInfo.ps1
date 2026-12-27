@@ -3145,14 +3145,18 @@ function Run {
     Write-Host "Got $(DisplayIntWithDots($actions.Length)) actions to get the repo information for"
     GetRateLimitInfo -access_token $accessToken -access_token_destination $accessTokenDestination
 
-    ($existingForks, $failedForks) = GetForkedActionRepos -actions $actions -access_token $accessTokenDestination
+    # A chunk only saves the entries in its own name list, which all come from status.json already,
+    # so newly derived repos would be thrown away. Leave those live lookups to the un-chunked
+    # repoInfo.yml path, which saves every entry (including a missing "verified" field).
+    $isChunk = $null -ne $filterActionNames -and $filterActionNames.Count -gt 0
+    ($existingForks, $failedForks) = GetForkedActionRepos -actions $actions -access_token $accessTokenDestination -skipRepoLookups:$isChunk
 
     # When Run is invoked without an explicit chunk selection (i.e. directly from repoInfo.yml,
     # not via repoInfo-chunk.ps1), pick which repos to process by staleness/missing-data score
     # instead of iterating $existingForks in whatever order it happens to hold. Chunk callers
     # already receive a pre-selected, staleness-sorted name list from analyze.yml's "prepare"
     # job, so this only changes the direct, un-chunked repoInfo.yml path.
-    if ($null -eq $filterActionNames -or $filterActionNames.Count -eq 0) {
+    if (-not $isChunk) {
         $prioritizedRepos = Get-PrioritizedReposToProcess -existingForks $existingForks -numberOfReposToDo $numberOfReposToDo
         if ($prioritizedRepos.Count -gt 0) {
             $filterActionNames = $prioritizedRepos | ForEach-Object { $_.name }
