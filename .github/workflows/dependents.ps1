@@ -14,7 +14,7 @@ function GetDependentsForRepo {
 
     try {
         $url = "https://github.com/$owner/$repo/network/dependents"
-        $response = Invoke-WebRequest -Uri $url -UseBasicParsing
+        $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100
         if ($response.StatusCode -ne 200) {
             if ($response.StatusCode -eq 403 -or $response.StatusCode -eq 429) {
                 $script:dependentsLookupStopped = $true

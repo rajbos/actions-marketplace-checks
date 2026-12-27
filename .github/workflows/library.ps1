@@ -442,7 +442,7 @@ function Invoke-BlobDownloadWithRetry {
     $delay = $initialDelaySeconds
     for ($retry = 0; ; $retry++) {
         try {
-            Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing -ErrorAction Stop | Out-Null
+            Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop | Out-Null
             return
         }
         catch {
@@ -695,7 +695,7 @@ function Set-JsonToBlobStorage {
     $tempCompareFile = [System.IO.Path]::GetTempFileName()
     try {
         Write-Host "Downloading current version of $blobFileName from blob storage for comparison..."
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $tempCompareFile -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
+        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $tempCompareFile -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction SilentlyContinue | Out-Null
         
         if (Test-Path $tempCompareFile) {
             $remoteContent = [System.IO.File]::ReadAllBytes($tempCompareFile)
@@ -752,7 +752,8 @@ function Set-JsonToBlobStorage {
             "Content-Type" = "application/json"
         }
         
-        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing
+        # Sending the body counts towards TimeoutSec, so leave room for the large status file
+        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing -TimeoutSec 600 -OperationTimeoutSeconds 100
         
         if ($response.StatusCode -eq 201 -or $response.StatusCode -eq 200) {
             $message = "✓ Successfully uploaded $blobFileName ($fileSizeFormatted) to blob storage"
@@ -877,7 +878,8 @@ function Set-JsonToBlobStorageFolder {
             "Content-Type" = "application/json"
         }
         
-        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing
+        # Sending the body counts towards TimeoutSec, so leave room for the large status file
+        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing -TimeoutSec 600 -OperationTimeoutSeconds 100
         
         if ($response.StatusCode -eq 201 -or $response.StatusCode -eq 200) {
             $message = "✓ Successfully uploaded $blobFileName ($fileSizeFormatted) to blob storage folder '$folderPath'"
@@ -1149,12 +1151,15 @@ function ApiCall {
     }
     try
     {
+        # Always pass timeouts: PowerShell waits forever by default, so one stalled connection
+        # hangs the whole job without logging anything. TimeoutSec covers the wait for the
+        # response headers, OperationTimeoutSeconds a response body that stops arriving.
         #$response = Invoke-RestMethod -Method $method -Uri $url -Headers $headers -Body $body -ContentType 'application/json'
         if ($method -eq "GET" -or $method -eq "DELETE") {
-            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -ErrorVariable $errvar -ErrorAction Continue
+            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
         }
         else {
-            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -Body $body -ContentType 'application/json' -ErrorVariable $errvar -ErrorAction Continue
+            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -Body $body -ContentType 'application/json' -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
         }
 
         if (!$url.StartsWith('https://raw.githubusercontent.com')) {
@@ -1486,6 +1491,18 @@ function ApiCall {
         if ($returnETag -and $caughtStatusCode -eq 304) {
             Write-Debug "ApiCall received 304 Not Modified for [$url] - resource unchanged, not counted against rate limit"
             return @{ NotModified = $true; ETag = $etag; Data = $null }
+        }
+
+        # Timeouts are logged even when hideFailedCall is set, otherwise a slow API looks like a hang.
+        # Only GET is retried: a timed-out write may still have been applied on the server.
+        $isTimeout = $_.Exception -is [System.TimeoutException] -or $_.Exception -is [System.Threading.Tasks.TaskCanceledException]
+        if ($isTimeout) {
+            $maxTimeoutRetries = [math]::Min(2, $maxRetries)
+            $willRetry = $method -eq "GET" -and $retryCount -lt $maxTimeoutRetries
+            Write-Host "API call [$method $url] timed out: $($_.Exception.Message)$(if ($willRetry) { " Retry $($retryCount + 1) of $maxTimeoutRetries" })"
+            if ($willRetry) {
+                return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
+            }
         }
 
         try {
@@ -3408,7 +3425,7 @@ function Get-GitHubAppRateLimitOverview {
 
             try {
                 $rateUrl = "https://api.github.com/rate_limit"
-                $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -ErrorAction Stop
+                $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
                 $rateResponse = $result.Content | ConvertFrom-Json
                 $rateData = $rateResponse.rate
 
@@ -4991,7 +5008,9 @@ function Write-ChunkSummary {
 function GetForkedActionRepos {
     Param (
         $actions,
-        $access_token
+        $access_token,
+        # Normally takes about 4 minutes, up to 30 when the rate limits are hit
+        [double] $maxLookupMinutes = 15
     )
     # if file exists, read it
     $status = $null
@@ -5050,7 +5069,22 @@ function GetForkedActionRepos {
 
         # prep the actions file so that we only have to split the RepoUrl once
         $counter = 0
+
+        # Actions without a RepoUrl each need a live API call below. Log progress and cap the time
+        # spent, so that slow lookups cannot use up the job before the real work starts. Actions
+        # that are not looked up are picked up again by a later run.
+        $loopTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastProgressLog = [TimeSpan]::Zero
+        $processedCount = 0
+        $lookupCount = 0
+        $skippedLookupCount = 0
         foreach ($actionStatus in $actions){
+            if (($loopTimer.Elapsed - $lastProgressLog).TotalSeconds -ge 30) {
+                $lastProgressLog = $loopTimer.Elapsed
+                Write-Host "Progress: [$processedCount/$($actions.Count)] actions, [$lookupCount] repo lookups, [$($derivedRepoUrlActions.Count)] derived, elapsed [$($loopTimer.Elapsed.ToString('hh\:mm\:ss'))]"
+            }
+            $processedCount++
+
             # Support both RepoUrl (marketplace data) and repoUrl (internal data)
             $repoUrlValue = if ($null -ne $actionStatus.RepoUrl -and $actionStatus.RepoUrl -ne "") { $actionStatus.RepoUrl }
                             elseif ($null -ne $actionStatus.repoUrl -and $actionStatus.repoUrl -ne "") { $actionStatus.repoUrl }
@@ -5083,7 +5117,15 @@ function GetForkedActionRepos {
                             }
                         }
 
-                        if (-not [string]::IsNullOrWhiteSpace($slug)) {
+                        if (-not [string]::IsNullOrWhiteSpace($slug) -and ($global:RateLimitExceeded -or $loopTimer.Elapsed.TotalMinutes -ge $maxLookupMinutes)) {
+                            if ($skippedLookupCount -eq 0) {
+                                $reason = if ($global:RateLimitExceeded) { "the rate limit is exceeded" } else { "the [$maxLookupMinutes] minute limit is reached" }
+                                Write-Warning "Skipping the remaining repo lookups at action [$processedCount/$($actions.Count)]: $reason"
+                            }
+                            $skippedLookupCount++
+                        }
+                        elseif (-not [string]::IsNullOrWhiteSpace($slug)) {
+                            $lookupCount++
                             $candidateRepo = "$publisher/$slug"
                             $contextInfo = "Checking derived repoUrl [$candidateRepo] for marketplace action [$marketplaceUrl]"
                             $repoCheck = ApiCall -method GET -url "repos/$candidateRepo" -body $null -expected $null -currentResultCount 0 -backOff 5 -maxResultCount 0 -hideFailedCall $true -returnErrorInfo $true -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $true
@@ -5134,6 +5176,7 @@ function GetForkedActionRepos {
             $counter++
         }
         Write-Host "Updated [$($counter)] actions with split RepoUrl"
+        Write-Host "Did [$lookupCount] repo lookups in [$($loopTimer.Elapsed.ToString('hh\:mm\:ss'))], skipped [$skippedLookupCount]"
 
         # Log summary of actions where we successfully derived a RepoUrl from the marketplace Url
         if ($derivedRepoUrlActions.Count -gt 0) {
@@ -7097,7 +7140,7 @@ function Write-DetailedRateLimitInfo {
         }
         
         $rateUrl = "https://api.github.com/rate_limit"
-        $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -ErrorAction Stop
+        $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
         $rateResponse = $result.Content | ConvertFrom-Json
         
         Write-Message -message "**${title}:**" -logToSummary $true

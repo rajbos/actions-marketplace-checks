@@ -6,6 +6,9 @@ name: Get repo info
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
+    branches:
+      - main
     paths:
       - .github/workflows/repoInfo.yml
       - .github/workflows/repoInfo.ps1
@@ -65,6 +68,8 @@ env:
 jobs:
   process-repo-info:
     runs-on: ubuntu-latest
+    # Normally finishes within 65 minutes
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -219,6 +224,7 @@ jobs:
     needs: process-repo-info
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
