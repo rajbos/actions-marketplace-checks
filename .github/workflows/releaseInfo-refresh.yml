@@ -45,10 +45,11 @@ env:
   APP_ORGANIZATION: actions-marketplace-validations
 
 jobs:
-  # Fail fast: the consolidate job needs this PAT to install the API client, and
-  # refresh-release-info takes ~50 minutes, so find out a bad PAT now, not then.
+  # Reports which PAT is in use and why it is rejected. Nothing waits for it: a bad
+  # PAT only costs the API update, not the release data.
   validate-pat:
     name: Validate package PAT
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -58,7 +59,6 @@ jobs:
           token: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
 
   refresh-release-info:
-    needs: validate-pat
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -106,8 +106,8 @@ jobs:
 
   upload-changes:
     name: Consolidate and upload changes to blob storage
-    needs: [validate-pat, refresh-release-info]
-    if: always() && needs.validate-pat.result == 'success'
+    needs: refresh-release-info
+    if: always()
     runs-on: ubuntu-latest
     # Shared with every other workflow that writes status.json to blob storage
     # (analyze, repoInfo, update-mirrors, dependabot-updates, ossf-scan) so
@@ -152,7 +152,23 @@ jobs:
           Write-Message -message "" -logToSummary $true
           Write-Message -message "✓ Consolidation complete" -logToSummary $true
 
+      - name: Upload status.json to blob storage
+        if: always() && steps.merge.outputs.has-changes == 'true'
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to upload status.json to blob storage"
+            exit 1
+          }
+
+      # The API update comes after the saves and cannot fail the job: api-upsert.yml
+      # sends anything that is missed here.
       - name: Setup Node.js for API updates
+        continue-on-error: true
         uses: actions/setup-node@v7
         with:
           node-version: '20'
@@ -160,17 +176,24 @@ jobs:
           scope: '@devops-actions'
 
       - name: Install npm package for API updates
+        id: api-client
+        continue-on-error: true
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
         run: |
-          npm install @devops-actions/actions-marketplace-client
+          if ! npm install @devops-actions/actions-marketplace-client; then
+            echo "::warning title=API update skipped::Could not install the API client package. The data of this run is saved, but not sent to the API."
+            echo "⚠️ API update skipped: could not install the API client package" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       # Push this run's changes to the API directly, the same way repoInfo.yml
       # does, instead of waiting on api-upsert.yml's 6-hourly fallback sweep.
       # numberOfRepos matches the refresh batch size so everything this run
       # actually changed gets uploaded in the same run.
       - name: Update API storage with consolidated data
-        if: always()
+        if: always() && steps.api-client.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
         env:
           AZ_FUNCTION_URL: ${{ vars.AZ_FUNCTION_URL }}
@@ -217,16 +240,3 @@ jobs:
           }
 
           Write-Message -message "" -logToSummary $true
-
-      - name: Upload status.json to blob storage
-        if: always() && steps.merge.outputs.has-changes == 'true'
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Error "Failed to upload status.json to blob storage"
-            exit 1
-          }

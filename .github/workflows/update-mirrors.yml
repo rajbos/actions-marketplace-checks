@@ -347,7 +347,40 @@ jobs:
 
           Invoke-GitHubAppRateLimitCheckForConfiguredApps
 
+      - name: Upload status.json to blob storage
+        if: always() && steps.merge.outputs.has-changes == 'true'
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Warning "Failed to upload status.json to blob storage"
+            # Don't exit 1 here - we want to continue to upload failedForks.json
+          } else {
+            Write-Host "Successfully uploaded status.json to blob storage"
+          }
+
+      - name: Upload failedForks.json to blob storage
+        if: always()
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-FailedForksToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Warning "Failed to upload failedForks.json to blob storage"
+            # Don't exit 1 here - we still want the workflow to complete
+          } else {
+            Write-Host "Successfully uploaded failedForks.json to blob storage"
+          }
+
+      # The API update comes after the saves and cannot fail the job: api-upsert.yml
+      # sends anything that is missed here.
       - name: Setup Node.js for API updates
+        continue-on-error: true
         if: always()
         uses: actions/setup-node@v7
         with:
@@ -356,14 +389,21 @@ jobs:
           scope: '@devops-actions'
 
       - name: Install npm package for API updates
+        id: api-client
+        continue-on-error: true
         if: always()
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
         run: |
-          npm install @devops-actions/actions-marketplace-client
+          if ! npm install @devops-actions/actions-marketplace-client; then
+            echo "::warning title=API update skipped::Could not install the API client package. The data of this run is saved, but not sent to the API."
+            echo "⚠️ API update skipped: could not install the API client package" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Update API storage with consolidated data
-        if: always()
+        if: always() && steps.api-client.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
         env:
           AZ_FUNCTION_URL: ${{ vars.AZ_FUNCTION_URL }}
@@ -414,33 +454,3 @@ jobs:
           }
 
           Write-Message -message "" -logToSummary $true
-
-      - name: Upload status.json to blob storage
-        if: always() && steps.merge.outputs.has-changes == 'true'
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Warning "Failed to upload status.json to blob storage"
-            # Don't exit 1 here - we want to continue to upload failedForks.json
-          } else {
-            Write-Host "Successfully uploaded status.json to blob storage"
-          }
-
-      - name: Upload failedForks.json to blob storage
-        if: always()
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-FailedForksToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Warning "Failed to upload failedForks.json to blob storage"
-            # Don't exit 1 here - we still want the workflow to complete
-          } else {
-            Write-Host "Successfully uploaded failedForks.json to blob storage"
-          }
