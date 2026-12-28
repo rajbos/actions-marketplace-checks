@@ -19,13 +19,12 @@ $script:LastAttemptedAppId = $null
 # Track consecutive rate limit reset detections to prevent infinite loops
 $script:ConsecutiveResetDetections = 0
 
-# Cache for the proactive token expiration check inside ApiCall.
-# Without this, Get-GitHubAppRateLimitOverview creates 3 new installation tokens on every
-# single ApiCall invocation, rapidly exhausting the ~1000/hour installation token creation
-# rate limit and causing the cycling loop seen in failing workflow runs.
-$script:ProactiveCheckOverview = $null
-$script:ProactiveCheckOverviewTime = [DateTime]::MinValue
-$script:ProactiveCheckOverviewTtlSeconds = 120  # refresh at most once per 2 minutes
+# GitHub App tokens created in this process, with their expiry and the token that replaced them.
+# ApiCall uses this to renew the token its caller holds. Global, because repoInfo-chunk.ps1 passes
+# its token to repoInfo.ps1, which loads this file again in its own script scope.
+if ($null -eq $global:GitHubAppTokens) {
+    $global:GitHubAppTokens = @{}
+}
 
 # Optional UTC time after which ApiCall stops waiting and retrying. Set by callers that have a time
 # budget; a deadline only fails the calls of that caller, it does not stop the run.
@@ -63,6 +62,74 @@ function Get-GitHubAppTokenManagerInstance {
     }
 
     return $script:GitHubAppTokenManagerInstance
+}
+
+function Update-GitHubAppToken {
+    <#
+    .SYNOPSIS
+    Returns the given token while it is still valid long enough, otherwise a new one.
+    .DESCRIPTION
+    Installation tokens expire after one hour. ApiCall does this for its caller, see
+    Resolve-GitHubAppToken. Call it directly to get a new token after a 401 (-force).
+    Throws when no new token can be created.
+    .PARAMETER tokenInfo
+    The result of GetTokenForOrganization, or of an earlier call to this function.
+    .PARAMETER force
+    Always create a new token, for example after a 401.
+    #>
+    Param (
+        [Parameter(Mandatory=$true)]
+        $tokenInfo,
+        [string] $organization = $env:APP_ORGANIZATION,
+        [int] $minMinutesUntilExpiration = 15,
+        [bool] $force = $false
+    )
+
+    $expiresSoon = $null -ne $tokenInfo.ExpiresAt -and (Test-TokenExpiration -expirationTime $tokenInfo.ExpiresAt -warningMinutes $minMinutesUntilExpiration)
+    if (-not $force -and -not $expiresSoon) {
+        return $tokenInfo
+    }
+
+    Write-Host "Requesting a new GitHub App token, the current one $(if ($force) { 'was rejected' } else { "expires at [$($tokenInfo.ExpiresAt.ToString('u'))]" })"
+    $manager = Get-GitHubAppTokenManagerInstance
+    if ($null -eq $manager) {
+        throw "No GitHub App is configured to create a new token"
+    }
+    $newToken = $manager.GetTokenForOrganization($organization)
+    # Calls that do not pass a token use this one
+    $env:GITHUB_TOKEN = $newToken.Token
+    return $newToken
+}
+
+function Resolve-GitHubAppToken {
+    <#
+    .SYNOPSIS
+    Returns the token to use for a call: the given one, or its replacement when it expires soon.
+    .DESCRIPTION
+    Callers keep passing the token they started with, so the replacement is remembered and reused
+    until that one expires soon as well. Tokens not created by Get-TokenFromApp are returned as is.
+    Throws when no new token can be created.
+    #>
+    Param (
+        [string] $access_token
+    )
+
+    $token = $access_token
+    while ($global:GitHubAppTokens.ContainsKey($token) -and $global:GitHubAppTokens[$token].ReplacedBy) {
+        $token = $global:GitHubAppTokens[$token].ReplacedBy
+    }
+
+    $tokenInfo = $global:GitHubAppTokens[$token]
+    if ($null -eq $tokenInfo) {
+        return $token
+    }
+
+    $organization = if ($tokenInfo.Organization) { $tokenInfo.Organization } else { $env:APP_ORGANIZATION }
+    $currentToken = (Update-GitHubAppToken -tokenInfo $tokenInfo -organization $organization).Token
+    if ($currentToken -ne $token) {
+        $tokenInfo.ReplacedBy = $currentToken
+    }
+    return $currentToken
 }
 
 <#
@@ -1112,59 +1179,18 @@ function ApiCall {
     }
     
     # PROACTIVE TOKEN EXPIRATION CHECK
-    # Check if current token will expire soon and proactively rotate to a fresh one
-    # This prevents failures when tokens expire during long rate limit waits
-    $organization = $env:APP_ORGANIZATION
-    if (-not [string]::IsNullOrWhiteSpace($organization)) {
-        # Use a cached overview to avoid creating new installation tokens on every ApiCall invocation.
-        # Calling Get-GitHubAppRateLimitOverview uncached would create 3 new tokens per call, rapidly
-        # exhausting the installation token creation rate limit (~1000/hour) during long runs.
-        $proactiveCheckNow = [DateTime]::UtcNow
-        if ($null -eq $script:ProactiveCheckOverview -or ($proactiveCheckNow - $script:ProactiveCheckOverviewTime).TotalSeconds -ge $script:ProactiveCheckOverviewTtlSeconds) {
-            $script:ProactiveCheckOverview = Get-GitHubAppRateLimitOverview -organization $organization
-            $script:ProactiveCheckOverviewTime = $proactiveCheckNow
-        }
-        $overview = $script:ProactiveCheckOverview
-        if ($null -ne $overview -and $overview.Count -gt 0) {
-            # Find the token that matches our current access_token (if it's a GitHub App token)
-            $currentTokenInfo = $overview | Where-Object { $_.Token -eq $access_token } | Select-Object -First 1
-            
-            if ($null -ne $currentTokenInfo -and $null -ne $currentTokenInfo.MinutesUntilExpiration) {
-                $minMinutes = $currentTokenInfo.MinutesUntilExpiration
-                
-                # If current token will expire within 15 minutes, proactively switch to a fresher token
-                if ($minMinutes -le 15) {
-                    Write-Host "⚠️ Current token (app $($currentTokenInfo.AppId)) will expire in $minMinutes minutes - proactively rotating to fresh token"
-                    
-                    # Try to find a better token with more time remaining
-                    $betterToken = Select-BestGitHubAppTokenForOrganization -organization $organization -minMinutesUntilExpiration 15 -triedAppIds $triedAppIds
-                    
-                    if ($null -ne $betterToken -and $betterToken.Token -ne $access_token) {
-                        # Mark the current token as tried so we don't come back to it
-                        if ($null -ne $currentTokenInfo.AppId) {
-                            $triedAppIds.Add($currentTokenInfo.AppId) | Out-Null
-                        }
-                        
-                        Write-Host "✓ Switched to GitHub App id [$($betterToken.AppId)] with $($betterToken.MinutesUntilExpiration) minutes until expiration"
-                        $env:GITHUB_TOKEN = $betterToken.Token
-                        # Invalidate cache so the next call sees the new token
-                        $script:ProactiveCheckOverview = $null
-                        $script:ProactiveCheckOverviewTime = [DateTime]::MinValue
-                        # Retry the API call with the fresh token
-                        return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $betterToken.Token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount $retryCount -maxRetries $maxRetries -appSwitchCount ($appSwitchCount + 1) -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
-                    } elseif ($null -eq $betterToken) {
-                        # All tokens are expiring soon or exhausted - stop gracefully
-                        $message = "⚠️ All available GitHub App tokens will expire within 15 minutes. Stopping gracefully to prevent mid-execution failures."
-                        Write-Message -message $message -logToSummary $true
-                        Write-Warning $message
-                        $global:RateLimitExceeded = $true
-                        return $null
-                    }
-                }
-            }
-        }
+    # Installation tokens expire after one hour, which long runs and rate limit waits can pass
+    try {
+        $access_token = Resolve-GitHubAppToken -access_token $access_token
     }
-    
+    catch {
+        $message = "⚠️ The GitHub App token expires within 15 minutes and no new token is available: $($_.Exception.Message). Stopping gracefully to prevent mid-execution failures."
+        Write-Message -message $message -logToSummary $true
+        Write-Warning $message
+        $global:RateLimitExceeded = $true
+        return $null
+    }
+
     $headers = @{
         Authorization = GetBasicAuthenticationHeader -access_token $access_token
     }
@@ -5369,7 +5395,16 @@ function Get-TokenFromApp {
     }
 
     $tokenInfo = Get-GitHubAppInstallationToken -AppId $appId -AppPrivateKey $pemKey -InstallationId $installationId -Organization $targetAccountLogin
-    
+
+    if ($tokenInfo.token -and $tokenInfo.expiresAt) {
+        $global:GitHubAppTokens[$tokenInfo.token] = @{
+            Token = $tokenInfo.token
+            ExpiresAt = ([DateTimeOffset]$tokenInfo.expiresAt).UtcDateTime
+            Organization = $targetAccountLogin
+            ReplacedBy = $null
+        }
+    }
+
     if ($returnFullInfo) {
         return $tokenInfo
     }
