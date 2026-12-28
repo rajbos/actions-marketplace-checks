@@ -190,7 +190,6 @@ function UpdateForkedRepos {
                     $createErrorMessage = if ($createErrorMessage) { $createErrorMessage } else { $resultMessage }
                     Write-Warning "Could not create mirror for [$upstreamOwner/$upstreamRepo]; marking mirrorFound as false. Error: $createErrorMessage"
                     if ($existingFork -is [hashtable]) { $existingFork["mirrorFound"] = $false } else { $existingFork.mirrorFound = $false }
-                    Add-MirrorRequestFailure -action $existingFork
                     # Persist failure details so the summary can show why creation failed
                     if ($existingFork -is [hashtable]) {
                         $existingFork["lastSyncError"] = $createErrorMessage
@@ -224,6 +223,12 @@ function UpdateForkedRepos {
                 $failed++
             }
             
+            # Every failure counts, or a request that keeps failing would stay forever. A missing upstream
+            # has its own counter, and stopping for a rate limit says nothing about the mirror.
+            if ($errorType -ne "upstream_not_found" -and -not (Test-RateLimitExceeded)) {
+                Add-MirrorRequestFailure -action $existingFork
+            }
+
             # Track failed sync with error details
             if ($existingFork -is [hashtable]) {
                 $existingFork["lastSyncError"] = $resultMessage

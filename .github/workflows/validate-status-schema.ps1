@@ -97,8 +97,9 @@ class StatusJsonSchema {
     [object] $upstreamMissCount  # Can be int or null (null after a successful lookup)
     [object] $upstreamLastMissAt  # Can be string (datetime) or null
     [object] $upstreamRecheckedAt  # Last lookup of a repo marked as gone, by upstream-recheck.ps1 (optional)
-    [object] $mirrorRequestedAt  # Set while a recovered repo waits for its mirror, null when it is there (optional)
+    [object] $mirrorRequestedAt  # Set while a repo waits for its mirror, null when it is there (optional)
     [object] $mirrorRequestFailures  # Can be int or null: failed attempts to create that mirror (optional)
+    [object] $mirrorRequestCheckedAt  # Last lookup by request-missing-mirrors.ps1 that found no upstream to mirror (optional)
 
     [object] $upstreamStatusResetAt  # When a missing upstream was reset once, after lookups under a wrong name (optional)
 
