@@ -42,6 +42,64 @@ Describe "GetOrgActionInfo" {
     }
 }
 
+Describe "Repos with the owner name as prefix" {
+    It "Should keep the repo name of [<url>]" -ForEach @(
+        @{ url = 'https://github.com/actions/actions-runner-controller'; repo = 'actions-runner-controller' }
+        @{ url = 'https://github.com/actions/actions-runner-controller/sub/action'; repo = 'actions-runner-controller' }
+        @{ url = 'https://github.com/actions/actions_tool'; repo = 'actions_tool' }
+        @{ url = 'actions/actions-runner-controller'; repo = 'actions-runner-controller' }
+        @{ url = 'actions/actions_tool'; repo = 'actions_tool' }
+        @{ url = 'actions/actions'; repo = 'actions' }
+        @{ url = 'https://:bad/actions/actions-tool'; repo = 'actions-tool' }   # Not a valid Uri
+        @{ url = 'https://:bad/actions/actions_tool'; repo = 'actions_tool' }
+    ) {
+        ($resultOwner, $resultRepo) = SplitUrl -url $url
+        $name = GetForkedRepoName -owner $resultOwner -repo $resultRepo
+
+        $resultOwner | Should -BeExactly 'actions'
+        $resultRepo | Should -BeExactly $repo
+        $name | Should -BeExactly "actions_$repo"
+        (GetOrgActionInfo -forkedOwnerRepo $name) -join '/' | Should -BeExactly "actions/$repo"
+    }
+
+    It "Should use the full repo name in every list of actions" {
+        Mock Write-Message { }
+        $actions = @(
+            [pscustomobject]@{ RepoUrl = 'https://github.com/actions/actions-runner-controller' }
+            [pscustomobject]@{ RepoUrl = 'https://github.com/actions/actions_tool' }
+        )
+        $expected = @('actions_actions-runner-controller', 'actions_actions_tool')
+
+        @(FlattenActionsList -actions $actions).forkedRepoName | Should -Be $expected
+        (Split-ActionsIntoChunks -actions $actions -numberOfChunks 1)[0] | Should -Be $expected
+    }
+
+    It "Should add a record with the right name, and leave the records in the status file as they are" {
+        Mock Write-Host { }
+        Mock ApiCall { throw "No API calls expected" }
+        $statusFile = "TestDrive:/status.json"
+        $failedStatusFile = "TestDrive:/failedForks.json"
+        @(
+            @{ name = 'actions_runner-controller'; owner = 'actions'; mirrorFound = $true; upstreamFound = $false }
+            @{ name = 'actions_actions_tool'; owner = 'actions'; mirrorFound = $true; upstreamFound = $true; repoSize = 42 }
+        ) | ConvertTo-Json | Out-File $statusFile
+        $actions = @(
+            [pscustomobject]@{ RepoUrl = 'https://github.com/actions/actions-runner-controller'; owner = 'actions'; Verified = $true }
+            [pscustomobject]@{ RepoUrl = 'https://github.com/actions/actions_tool'; owner = 'actions'; Verified = $true }
+        )
+
+        ($status, $null) = GetForkedActionRepos -actions $actions -access_token "test"
+
+        @($status.name | Sort-Object) | Should -Be @('actions_actions_tool', 'actions_actions-runner-controller', 'actions_runner-controller')
+        ($status | Where-Object { $_.name -eq 'actions_actions_tool' }).repoSize | Should -Be 42
+        $added = $status | Where-Object { $_.name -eq 'actions_actions-runner-controller' }
+        $added.owner | Should -Be 'actions'
+        # The results of the wrong repo must not end up in the new record
+        $added.upstreamFound | Should -BeNullOrEmpty
+        ($status | Where-Object { $_.name -eq 'actions_runner-controller' }).upstreamFound | Should -BeFalse
+    }
+}
+
 Describe "Reset-WrongUpstreamStatus" {
     BeforeEach {
         Mock Write-Message { }

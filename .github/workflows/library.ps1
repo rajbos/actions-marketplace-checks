@@ -2082,6 +2082,8 @@ function SplitUrl {
     # Parse URL to extract owner and repo (first 2 path segments)
     # For URLs like https://github.com/owner/repo or https://github.com/owner/repo/path
     # we want to extract: owner, repo (ignoring any additional path components)
+    # Keep the repo name as it is: it can start with the owner name, like actions/actions-runner-controller.
+    # Use GetOrgActionInfo for the name of a mirror.
     try {
         # Handle both full URLs and simple owner/repo strings
         if ($url -match '^https?://') {
@@ -2090,14 +2092,6 @@ function SplitUrl {
             if ($segments.Length -ge 2) {
                 $owner = $segments[0]
                 $repo = $segments[1]
-                
-                # Clean up duplicate owner prefix in repo name (e.g., "github_safe-settings" -> "safe-settings")
-                if ($repo.StartsWith("$($owner)_")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                } elseif ($repo.StartsWith("$($owner)-")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                }
-                
                 return $owner, $repo
             }
         } else {
@@ -2106,14 +2100,6 @@ function SplitUrl {
             if ($urlParts.Length -ge 2) {
                 $owner = $urlParts[0]
                 $repo = $urlParts[1]
-                
-                # Clean up duplicate owner prefix in repo name (e.g., "github_safe-settings" -> "safe-settings")
-                if ($repo.StartsWith("$($owner)_")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                } elseif ($repo.StartsWith("$($owner)-")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                }
-                
                 return $owner, $repo
             }
         }
@@ -2123,14 +2109,6 @@ function SplitUrl {
         if ($urlParts.Length -ge 2) {
             $repo = $urlParts[-1]
             $owner = $urlParts[-2]
-            
-            # Clean up duplicate owner prefix in repo name
-            if ($repo.StartsWith("$($owner)_")) {
-                $repo = $repo.Substring($owner.Length + 1)
-            } elseif ($repo.StartsWith("$($owner)-")) {
-                $repo = $repo.Substring($owner.Length + 1)
-            }
-            
             return $owner, $repo
         }
     }
