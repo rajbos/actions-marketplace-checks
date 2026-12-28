@@ -44,12 +44,22 @@ Describe "semver-check action name parsing" {
         $upstreamRepo | Should -Be "some_complex_action"
     }
     
-    It "should handle edge case with hyphen separator duplicate prefix" {
+    It "should keep a name that is not a mirror name" {
         $action = @{ owner = "github"; name = "github-command" }
         $upstreamOwner, $upstreamRepo = Get-UpstreamRepoName -action $action
         
         $upstreamOwner | Should -Be "github"
-        $upstreamRepo | Should -Be "command"
+        $upstreamRepo | Should -Be "github-command"
+    }
+
+    It "should keep the owner prefix of the upstream repo in [<name>]" -ForEach @(
+        @{ name = "actions_actions-runner-controller"; repo = "actions-runner-controller" }
+        @{ name = "actions_actions_tool"; repo = "actions_tool" }
+    ) {
+        $upstreamOwner, $upstreamRepo = Get-UpstreamRepoName -action @{ owner = "actions"; name = $name }
+
+        $upstreamOwner | Should -BeExactly "actions"
+        $upstreamRepo | Should -BeExactly $repo
     }
 }
 

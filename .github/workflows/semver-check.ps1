@@ -72,12 +72,8 @@ function Get-UpstreamRepoName {
         $action
     )
     
-    # Parse the mirror repo name to get the actual upstream repo name
-    # The action.name field contains the mirror name (e.g., "github_docs")
-    # Construct the full path and use SplitUrl to parse it correctly
-    # SplitUrl handles duplicate prefixes like "github/github_docs" -> "github/docs"
-    $fullPath = "$($action.owner)/$($action.name)"
-    $upstreamOwner, $upstreamRepo = SplitUrl -url $fullPath
+    # The action.name field contains the mirror name (e.g., "github_docs" for "github/docs")
+    $upstreamOwner, $upstreamRepo = GetOrgActionInfo -forkedOwnerRepo $action.name
     
     # If parsing failed, fall back to original values
     if ([string]::IsNullOrEmpty($upstreamOwner) -or [string]::IsNullOrEmpty($upstreamRepo)) {
