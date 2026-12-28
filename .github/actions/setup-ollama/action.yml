@@ -16,6 +16,14 @@ inputs:
 runs:
   using: "composite"
   steps:
+    # The service container runs as root and has already created this folder, so the
+    # cache could not be unpacked into it. Root in the container can still write to it.
+    - name: Make the model folder writable for the cache
+      shell: bash
+      run: |
+        sudo mkdir -p ~/.ollama/models
+        sudo chown -R "$(id -u):$(id -g)" ~/.ollama
+
     - name: Cache Ollama models
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
