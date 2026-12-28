@@ -1042,7 +1042,7 @@ function Get-ApiDeadlineResult {
     $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
     Write-Host $message
     if ($returnErrorInfo) {
-        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url }
+        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url; DeadlineReached = $true }
     }
     return $null
 }
@@ -1278,6 +1278,13 @@ function ApiCall {
             if ($null -ne $pageErrorResult) {
                 return $pageErrorResult
             }
+        }
+
+        # A caller with a deadline has to know that its DELETE succeeded. The rate limit handling below
+        # would wait and send it again (404), or give up and lose the result. If the limit is really
+        # reached, the next call fails and handles that.
+        if ($method -eq "DELETE" -and $null -eq $expected -and $null -ne $script:ApiCallDeadline) {
+            return (Get-ApiCallSuccessResult -response $response -newEtag $newEtag -returnETag $returnETag)
         }
 
         $rateLimitRemaining = $result.Headers["X-RateLimit-Remaining"]

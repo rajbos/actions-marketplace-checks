@@ -31,6 +31,9 @@ Test-AccessTokens -accessToken $access_token -numberOfReposToDo $numberOfReposTo
 # Constants
 $MaxDisplayReposToCleanup = 15  # Maximum number of repos to display in "to cleanup" list
 $MaxDisplayReposCleaned = 10    # Maximum number of repos to display in "cleaned" and "invalid" lists
+# The job stops after 120 minutes. Deleted repos leave the status file only after the last
+# deletion, so stop deleting (and waiting for rate limits) in time to save the result.
+$deletionDeadline = (Get-Date).AddMinutes(85)
 
 function Test-RepoExists {
     Param (
@@ -284,7 +287,8 @@ function RemoveRepos {
         $repos,
         $owner,
         $dryRun,
-        $maxCount
+        $maxCount,
+        $deadline
     )
 
     $i = 1
@@ -302,6 +306,14 @@ function RemoveRepos {
         if ($maxCount -and $deletedCount -ge $maxCount) {
             break
         }
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
+            break
+        }
+        if (-not $dryRun -and $global:RateLimitExceeded) {
+            Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
+            break
+        }
         $repoName = $repo.name
         Write-Host "$($i)/$($repoCount) Would delete repo [$($owner)/$($repoName)]"
         Write-Host "  Reason: $($repo.reason)"
@@ -309,13 +321,34 @@ function RemoveRepos {
         if (-not $dryRun) {
             $url = "/repos/$owner/$repoName"
             try {
-                ApiCall -method DELETE -url $url -access_token $access_token
-                Write-Host "  Successfully deleted [$owner/$repoName]"
-                $cleanedRepos.Add($repo) | Out-Null
-                $deletedCount++
+                if ($deadline) {
+                    $script:ApiCallDeadline = $deadline.ToUniversalTime()
+                }
+                $result = ApiCall -method DELETE -url $url -access_token $access_token -returnErrorInfo $true
+                if ($result.DeadlineReached) {
+                    # Waiting for the rate limit would take too long, so the next calls would fail as well
+                    Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
+                    break
+                }
+                elseif ($result.Error) {
+                    Write-Host "  Error deleting [$owner/$repoName]: $($result.Message)"
+                }
+                elseif ($global:RateLimitExceeded) {
+                    # ApiCall returns nothing when it gives up on a rate limit, so this repo was not
+                    # deleted. The check at the start of the loop stops this run.
+                    Write-Host "  Stopped deleting [$owner/$repoName]: rate limit exceeded"
+                }
+                else {
+                    Write-Host "  Successfully deleted [$owner/$repoName]"
+                    $cleanedRepos.Add($repo) | Out-Null
+                    $deletedCount++
+                }
             }
             catch {
                 Write-Host "  Error deleting [$owner/$repoName]: $($_.Exception.Message)"
+            }
+            finally {
+                $script:ApiCallDeadline = $null
             }
         }
         else {
@@ -451,7 +484,7 @@ if ($invalidEntries.Count -gt 0) {
     $index = 1
     foreach ($entry in ($invalidEntries | Select-Object -First $MaxDisplayReposCleaned)) {
         $name = if ([string]::IsNullOrEmpty($entry.name)) { "(empty)" } else { $entry.name }
-        $owner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
+        $displayOwner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
         $reason = ""
         if ($null -eq $entry) {
             $reason = "Null entry"
@@ -473,7 +506,7 @@ if ($invalidEntries.Count -gt 0) {
             $link = "[$($entry.owner)/$($entry.name)]($repoUrl)"
         }
         
-        Write-Message -message "| $index | $name | $owner | $reason | $link |" -logToSummary $true
+        Write-Message -message "| $index | $name | $displayOwner | $reason | $link |" -logToSummary $true
         $index++
     }
     Write-Message -message "" -logToSummary $true
@@ -511,7 +544,7 @@ $totalCleaned = 0
 $totalRemovedFromStatus = 0
 $cleanedRepos = @()
 if ($reposToCleanup.Count -gt 0) {
-    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo
+    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo -deadline $deletionDeadline
     $totalCleaned = $cleanupResult.count
     $cleanedRepos = $cleanupResult.repos
     
