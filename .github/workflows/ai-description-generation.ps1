@@ -20,7 +20,10 @@ Param (
     # The run fails when nothing was generated and at least this many records
     # failed. Below that it is only a warning: with an empty backlog, one bad
     # record can be the whole run.
-    $minErrorsToFailRun = 10
+    $minErrorsToFailRun = 10,
+    # Minutes between two saves of status.json during the run. One save of the
+    # full file takes about 20 seconds.
+    $checkpointMinutes = 10
 )
 
 # Generates an AI description (`aiDescription`) for every action record, using a
@@ -45,6 +48,11 @@ Param (
 #   runs rather than requiring one run to cover everything
 # - a record that fails gets `aiDescriptionFailedAt` instead, and is only
 #   selected again after $failedRetryDays days
+# - a record without any content to generate from gets `aiDescriptionGeneratedAt`
+#   with an empty `aiDescriptionModel`. Older records without a description do
+#   have a model: they were marked by a version that could not read READMEs and
+#   took a reached rate limit for missing content. They are checked once more,
+#   after the records that were never checked
 #
 # The Ollama model itself is loaded ONCE per job (as a service container,
 # started by the workflow before this script runs) - this script only makes
@@ -212,11 +220,43 @@ function CallOllamaForDescription {
     }
 }
 
+# Gets a file or its metadata from GitHub. Returns $null only when it does not exist (404), or when
+# the rate limit is reached: the caller has to check that. Throws on every other failure, so that
+# is never taken for a repo without content.
+function Get-RepoContent {
+    Param ( $url )
+
+    $response = ApiCall -method GET -url $url -hideFailedCall $true -returnErrorInfo $true -access_token $accessToken
+    if (Test-RateLimitExceeded) {
+        return $null
+    }
+    if ($null -eq $response) {
+        throw "GitHub API call gave no response"
+    }
+    if (($response -is [hashtable]) -and $response.ContainsKey('Error')) {
+        if ($response.StatusCode -eq 404) {
+            return $null
+        }
+        throw "GitHub API call failed with status code [$($response.StatusCode)]: $($response.Message)"
+    }
+    return $response
+}
+
+function Test-AiDescriptionChecked {
+    Param ( $action )
+
+    return -not [string]::IsNullOrWhiteSpace("$($action.aiDescriptionGeneratedAt)")
+}
+
 function Test-AiDescriptionDue {
     Param ( $action )
 
-    if (-not [string]::IsNullOrWhiteSpace("$($action.aiDescriptionGeneratedAt)")) {
-        return $false
+    if (Test-AiDescriptionChecked -action $action) {
+        # Done, unless an older version marked it (see the top of this file)
+        $needsRecheck = [string]::IsNullOrWhiteSpace($action.aiDescription) -and -not [string]::IsNullOrWhiteSpace($action.aiDescriptionModel)
+        if (-not $needsRecheck) {
+            return $false
+        }
     }
     if ([string]::IsNullOrWhiteSpace("$($action.aiDescriptionFailedAt)")) {
         return $true
@@ -233,12 +273,14 @@ function Test-AiDescriptionDue {
 # (or was checked without finding any content) and did not fail recently,
 # regardless of whether the real `description` field is populated - this is intentionally NOT limited to
 # missing-description records, unlike description-backfill.ps1.
-$candidates = @($existingForks | Where-Object { Test-AiDescriptionDue -action $_ })
+$dueRecords = @($existingForks | Where-Object { Test-AiDescriptionDue -action $_ })
+$recheckRecords = @($dueRecords | Where-Object { Test-AiDescriptionChecked -action $_ })
+$candidates = @($dueRecords | Where-Object { -not (Test-AiDescriptionChecked -action $_) }) + $recheckRecords
 
 Write-Message -message "# AI Description Generation" -logToSummary $true
 Write-Message -message "" -logToSummary $true
 Write-Message -message "Using Ollama model [$ollamaModel]" -logToSummary $true
-Write-Message -message "Found [$(DisplayIntWithDots $candidates.Count)] candidates without an AI description yet (out of [$(DisplayIntWithDots $existingForks.Count)] total records)" -logToSummary $true
+Write-Message -message "Found [$(DisplayIntWithDots $candidates.Count)] candidates without an AI description yet (out of [$(DisplayIntWithDots $existingForks.Count)] total records), [$(DisplayIntWithDots $recheckRecords.Count)] of them were checked by an older version and are checked once more" -logToSummary $true
 
 $processed = 0
 $generated = 0
@@ -249,6 +291,7 @@ $errorReasons = @{}
 $stoppedEarly = $false
 $stopReason = ""
 $lastProgressLog = Get-Date
+$lastCheckpoint = Get-Date
 
 Write-Host "Starting processing loop..."
 
@@ -274,12 +317,10 @@ foreach ($action in $candidates) {
     }
 
     try {
-        # README content - the main signal for the AI description. A missing file
-        # gives no response here. Other errors go to the catch below, so they
-        # end up in the error reasons.
+        # README content - the main signal for the AI description.
         $readmeContent = ""
         $readmeUrl = "/repos/$owner/$repo/readme"
-        $readmeResponse = ApiCall -method GET -url $readmeUrl -hideFailedCall $true -access_token $accessToken
+        $readmeResponse = Get-RepoContent -url $readmeUrl
         if ($null -ne $readmeResponse -and -not [string]::IsNullOrWhiteSpace($readmeResponse.content)) {
             # FromBase64String ignores the line breaks in the response
             $readmeContent = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($readmeResponse.content))
@@ -292,13 +333,19 @@ foreach ($action in $candidates) {
         $fileFound = $action.actionType.fileFound
         if ($null -ne $fileFound -and ($eligibleFileNames -contains $fileFound)) {
             $fileUrl = "/repos/$owner/$repo/contents/$fileFound"
-            $fileResponse = ApiCall -method GET -url $fileUrl -hideFailedCall $true -access_token $accessToken
+            $fileResponse = Get-RepoContent -url $fileUrl
             if ($null -ne $fileResponse -and -not [string]::IsNullOrWhiteSpace($fileResponse.download_url)) {
-                $downloaded = ApiCall -method GET -url $fileResponse.download_url -returnErrorInfo $true -access_token $accessToken
-                if (-not (($downloaded -is [hashtable]) -and $downloaded.ContainsKey('Error'))) {
-                    $actionYmlContent = "$downloaded"
-                }
+                $actionYmlContent = "$(Get-RepoContent -url $fileResponse.download_url)"
             }
+        }
+
+        if (Test-RateLimitExceeded) {
+            # The content is unknown now, so leave this record as it is
+            $processed--
+            $stoppedEarly = $true
+            $stopReason = "Rate limit reached"
+            Write-Host "Stopping: $stopReason"
+            break
         }
 
         if ([string]::IsNullOrWhiteSpace($readmeContent) -and [string]::IsNullOrWhiteSpace($actionYmlContent)) {
@@ -306,6 +353,7 @@ foreach ($action in $candidates) {
             # record is not re-selected as a candidate on every future run.
             $noSignal++
             $aiDescription = $null
+            $usedModel = $null
         }
         else {
             # Truncate to stay well within the model's context window and
@@ -318,6 +366,7 @@ foreach ($action in $candidates) {
             }
 
             $aiDescription = CallOllamaForDescription -readmeContent $readmeContent -actionYmlContent $actionYmlContent
+            $usedModel = $ollamaModel
             $generated++
         }
 
@@ -346,10 +395,10 @@ foreach ($action in $candidates) {
 
         $hasModelField = Get-Member -InputObject $action -Name "aiDescriptionModel" -MemberType Properties
         if (-not $hasModelField) {
-            $action | Add-Member -Name aiDescriptionModel -Value $ollamaModel -MemberType NoteProperty
+            $action | Add-Member -Name aiDescriptionModel -Value $usedModel -MemberType NoteProperty
         }
         else {
-            $action.aiDescriptionModel = $ollamaModel
+            $action.aiDescriptionModel = $usedModel
         }
         $action.PSObject.Properties.Remove("aiDescriptionFailedAt")
     }
@@ -373,10 +422,13 @@ foreach ($action in $candidates) {
         $elapsed = [math]::Round(((Get-Date) - $startTime).TotalMinutes, 1)
         Write-Host "Progress: processed [$processed] of [$($candidates.Count)] candidates ([$generated] generated, [$noSignal] no signal, [$errors] errors) - elapsed [$elapsed] min"
         $lastProgressLog = Get-Date
+    }
+    if (((Get-Date) - $lastCheckpoint).TotalMinutes -ge $checkpointMinutes) {
         # Checkpoint periodically so a crash or an unexpected kill doesn't
         # lose several hours of API calls and inference time we already paid
         # for.
         SaveStatus -existingForks $existingForks
+        $lastCheckpoint = Get-Date
     }
 }
 
