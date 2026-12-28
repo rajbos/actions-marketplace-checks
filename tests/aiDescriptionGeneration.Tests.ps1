@@ -57,17 +57,29 @@ Describe "AI description generation" {
         # Repos named *noreadme* have no README, repos named *empty* have no content at all
         Mock Invoke-WebRequest {
             $requestedUrls.Add("$Uri")
+            $statusCode = if ("$Uri" -like "*servererror*") { 502 } else { 404 }
             $content = switch -Wildcard ("$Uri") {
                 "https://raw.githubusercontent.com/*" { "name: Test action"; break }
                 "*empty*" { $null; break }
+                "*servererror*" { $null; break }
                 "*noreadme*/readme" { $null; break }
                 "*badreadme*/readme" { '{"content":"not base64!"}'; break }
                 "*/readme" { @{ content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("The readme text. " * 10), "InsertLineBreaks") } | ConvertTo-Json; break }
                 "*/contents/action.yml" { @{ download_url = "https://raw.githubusercontent.com/owner/repo/main/action.yml" } | ConvertTo-Json; break }
                 "*/rate_limit" { '{"rate":{"limit":5000,"used":1,"remaining":4999,"reset":0}}'; break }
             }
-            if ($null -eq $content) { throw '{"message":"Not Found"}' }
-            return [PSCustomObject]@{ StatusCode = 200; Content = $content; Headers = @{} }
+            if ($null -eq $content) {
+                $exception = [Microsoft.PowerShell.Commands.HttpResponseException]::new("Status $statusCode", [System.Net.Http.HttpResponseMessage]::new($statusCode))
+                $errorRecord = [System.Management.Automation.ErrorRecord]::new($exception, "HttpError", "InvalidOperation", $null)
+                $errorRecord.ErrorDetails = '{"message":"Request failed"}'
+                throw $errorRecord
+            }
+            $headers = @{}
+            if ("$Uri" -like "*ratelimited*") {
+                $reset = [DateTimeOffset]::UtcNow.AddMinutes(50).ToUnixTimeSeconds()
+                $headers = @{ "X-RateLimit-Remaining" = @("0"); "X-RateLimit-Used" = @("5000"); "X-RateLimit-Reset" = @("$reset") }
+            }
+            return [PSCustomObject]@{ StatusCode = 200; Content = $content; Headers = $headers }
         }
     }
 
@@ -152,6 +164,58 @@ Describe "AI description generation" {
         $result.Records[1].aiDescription | Should -Be "A generated summary."
         $result.Records[1].PSObject.Properties.Name | Should -Not -Contain "aiDescriptionFailedAt"
         $result.Records[2].aiDescription | Should -Be "Existing"
+    }
+
+    It "Checks a record that an older version marked without a description once more, after the new ones" {
+        $old = @{ aiDescription = $null; aiDescriptionGeneratedAt = "2026-09-01T00:00:00Z"; aiDescriptionModel = "test-model" }
+        $result = Invoke-Generation @(
+            (New-TestRecord "owner_oldrepo" $old),
+            (New-TestRecord "owner_oldempty" $old),
+            (New-TestRecord "owner_newrepo")
+        )
+
+        $result.Output | Should -Match "\[2\] of them were checked by an older version"
+        $script:requestedUrls[0] | Should -Match "owner/newrepo/readme"
+        $result.Records[0].aiDescription | Should -Be "A generated summary."
+        $result.Records[1].aiDescription | Should -BeNullOrEmpty
+        $result.Records[1].aiDescriptionModel | Should -BeNullOrEmpty
+
+        # Nothing is left to do for the next run, also not for the repo without content
+        $script:requestedUrls.Clear()
+        $second = Invoke-Generation $result.Records
+        $second.Output | Should -Match "Found \[0\] candidates"
+        $script:requestedUrls | Where-Object { $_ -like "*/repos/*" } | Should -BeNullOrEmpty
+    }
+
+    It "Waits before it retries a failed second check" {
+        $result = Invoke-Generation @(New-TestRecord "owner_repo" @{
+            aiDescription = $null; aiDescriptionGeneratedAt = "2026-09-01T00:00:00Z"; aiDescriptionModel = "test-model"
+            aiDescriptionFailedAt = [DateTime]::UtcNow.AddDays(-1).ToString("o")
+        })
+
+        $result.Output | Should -Match "Found \[0\] candidates"
+    }
+
+    It "Stops at the rate limit and leaves the remaining records unmarked" {
+        $result = Invoke-Generation @(
+            (New-TestRecord "owner_ratelimited"),
+            (New-TestRecord "owner_repo")
+        )
+
+        $result.Output | Should -Match "Stopped early: Rate limit reached"
+        $result.ExitCode | Should -Be 0
+        foreach ($record in $result.Records) {
+            $record.PSObject.Properties.Name | Should -Not -Contain "aiDescriptionGeneratedAt"
+            $record.PSObject.Properties.Name | Should -Not -Contain "aiDescriptionFailedAt"
+        }
+    }
+
+    It "Counts a server error as a failure and not as a repo without content" {
+        $result = Invoke-Generation @(New-TestRecord "owner_servererror")
+
+        $result.Output | Should -Match "status code \[502\]"
+        $result.Records[0].aiDescriptionFailedAt | Should -Not -BeNullOrEmpty
+        $result.Records[0].PSObject.Properties.Name | Should -Not -Contain "aiDescriptionGeneratedAt"
     }
 
     It "Saves a success after a failure as one group, so the failure date is removed" {
