@@ -2154,6 +2154,204 @@ function GetOrgActionInfo {
     return "", ""
 }
 
+# A repo counts as gone after this many lookups on different days found nothing
+$script:UpstreamMissesNeeded = 3
+
+function Set-ActionField {
+    Param (
+        $action,
+        [string] $name,
+        $value
+    )
+
+    if ($action -is [hashtable]) {
+        $action[$name] = $value
+    }
+    else {
+        $action | Add-Member -Name $name -Value $value -MemberType NoteProperty -Force
+    }
+}
+
+function Test-UpstreamMissIsRecent {
+    <#
+    .SYNOPSIS
+    Tells if the last miss is too recent for a new lookup to count as a miss on another day.
+    #>
+    Param (
+        $action
+    )
+
+    if (-not $action.upstreamMissCount -or $null -eq $action.upstreamLastMissAt) {
+        return $false
+    }
+    try {
+        $lastMiss = ConvertTo-SafeUtcDateTime $action.upstreamLastMissAt
+    }
+    catch {
+        return $false
+    }
+    $now = [DateTime]::UtcNow
+    # The hours prevent that a lookup just before and one just after midnight both count
+    return $lastMiss.Date -eq $now.Date -or ($now - $lastMiss).TotalHours -lt 12
+}
+
+function Add-UpstreamMiss {
+    <#
+    .SYNOPSIS
+    Records that the upstream was not found. Returns $true once that happened on enough different days.
+    .DESCRIPTION
+    Only call this for a clear answer (404 or blocked), never for a rate limit or a server error.
+    #>
+    Param (
+        $action
+    )
+
+    if (-not (Test-UpstreamMissIsRecent -action $action)) {
+        Set-ActionField -action $action -name "upstreamMissCount" -value ([int]$action.upstreamMissCount + 1)
+        Set-ActionField -action $action -name "upstreamLastMissAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
+    }
+    return $action.upstreamMissCount -ge $script:UpstreamMissesNeeded
+}
+
+function Clear-UpstreamMisses {
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.upstreamMissCount) {
+        Set-ActionField -action $action -name "upstreamMissCount" -value $null
+        Set-ActionField -action $action -name "upstreamLastMissAt" -value $null
+    }
+}
+
+function Test-UpstreamNotFoundResponse {
+    <#
+    .SYNOPSIS
+    Tells if ApiCall (with -returnErrorInfo) clearly answered that a repo is gone or blocked.
+    #>
+    Param (
+        $response
+    )
+
+    if ($response -isnot [hashtable] -or -not $response.Error) {
+        return $false
+    }
+    # GitHub answers 403 or 451 for a repo that it has blocked
+    return $response.StatusCode -in 404, 451 -or ($response.StatusCode -eq 403 -and $response.Message -eq 'Repository access blocked')
+}
+
+function Get-UpstreamState {
+    <#
+    .SYNOPSIS
+    Looks up a repo and returns its state: available, renamed, gone or unknown (no clear answer).
+    #>
+    Param (
+        [string] $fullName,
+        $access_token
+    )
+
+    $response = $null
+    if ($fullName -and -not $global:RateLimitExceeded) {
+        try {
+            $response = ApiCall -method GET -url "/repos/$fullName" -access_token $access_token -hideFailedCall $true -returnErrorInfo $true
+        }
+        catch {
+            Write-Host "  Error looking up [$fullName]: $($_.Exception.Message)"
+        }
+    }
+
+    $state = "unknown"
+    if ($response.full_name) {
+        $state = if ($response.full_name -eq $fullName) { "available" } else { "renamed" }
+    }
+    elseif (Test-UpstreamNotFoundResponse -response $response) {
+        $state = "gone"
+    }
+    return @{ state = $state; fullName = $response.full_name; message = $response.Message }
+}
+
+function Clear-MissingUpstreamStatus {
+    <#
+    .SYNOPSIS
+    Clears everything that was stored because the upstream was not found.
+    #>
+    Param (
+        $action
+    )
+
+    # GetMoreInfo skips repos without upstreamFound
+    Set-ActionField -action $action -name "upstreamFound" -value $true
+    if ($action.upstreamAvailable -eq $false) {
+        $action.upstreamAvailable = $null
+    }
+    if ($action.dependentsRetry.statusCode -eq 404) {
+        $action.dependentsRetry = $null
+    }
+    # Without any content found, the AI description was marked as done
+    if ($null -ne $action.aiDescriptionGeneratedAt -and [string]::IsNullOrWhiteSpace($action.aiDescription)) {
+        $action.aiDescriptionGeneratedAt = $null
+    }
+    Clear-UpstreamMisses -action $action
+}
+
+function Restore-UpstreamRecord {
+    <#
+    .SYNOPSIS
+    Puts a repo that was marked as gone, but still exists, back into the normal runs.
+    .DESCRIPTION
+    Clearing the mark is not enough: without mirrorFound no workflow selects the repo, and with the old
+    sync results a deleted mirror counts as up to date. mirrorRequestedAt makes Update Mirrors select it.
+    mirrorFound stays as it is until the mirror is there, or Analyze would look for it too early.
+    #>
+    Param (
+        $action
+    )
+
+    Clear-MissingUpstreamStatus -action $action
+    foreach ($field in "mirrorCommitSha", "lastSynced", "lastSyncError", "lastSyncErrorType") {
+        if ($null -ne $action.$field) {
+            $action.$field = $null
+        }
+    }
+    Set-ActionField -action $action -name "mirrorRequestedAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
+    Set-ActionField -action $action -name "mirrorRequestFailures" -value $null
+}
+
+function Complete-MirrorRequest {
+    <#
+    .SYNOPSIS
+    Records that the requested mirror exists.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.mirrorRequestedAt) {
+        Set-ActionField -action $action -name "mirrorFound" -value $true
+        Set-ActionField -action $action -name "mirrorRequestedAt" -value $null
+        Set-ActionField -action $action -name "mirrorRequestFailures" -value $null
+    }
+}
+
+function Add-MirrorRequestFailure {
+    <#
+    .SYNOPSIS
+    Counts a failed attempt to create a requested mirror, and gives up after three.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -eq $action.mirrorRequestedAt) {
+        return
+    }
+    Set-ActionField -action $action -name "mirrorRequestFailures" -value ([int]$action.mirrorRequestFailures + 1)
+    if ($action.mirrorRequestFailures -ge 3) {
+        Write-Warning "Giving up on the requested mirror [$($action.name)] after [$($action.mirrorRequestFailures)] attempts"
+        Set-ActionField -action $action -name "mirrorRequestedAt" -value $null
+    }
+}
+
 function Test-UpstreamRecheckNeeded {
     <#
     .SYNOPSIS
@@ -2193,18 +2391,7 @@ function Reset-WrongUpstreamStatus {
             continue
         }
 
-        # GetMoreInfo skips repos without upstreamFound, and sets it to false again after a real 404
-        $action | Add-Member -Name upstreamFound -Value $true -MemberType NoteProperty -Force
-        if ($action.upstreamAvailable -eq $false) {
-            $action.upstreamAvailable = $null
-        }
-        if ($action.dependentsRetry.statusCode -eq 404) {
-            $action.dependentsRetry = $null
-        }
-        # Without any content found, the AI description was marked as done
-        if ($null -ne $action.aiDescriptionGeneratedAt -and [string]::IsNullOrWhiteSpace($action.aiDescription)) {
-            $action.aiDescriptionGeneratedAt = $null
-        }
+        Clear-MissingUpstreamStatus -action $action
         $action | Add-Member -Name upstreamStatusResetAt -Value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'")) -MemberType NoteProperty -Force
         $resetCount++
     }
@@ -4348,8 +4535,8 @@ function Get-RepoPriorityScore {
     $mirrorMissing = $hasMirrorFound -and !$action.mirrorFound
     # GetInfo skips repos without an owner and a mirror
     $getInfoRuns = $hasOwner -or !$mirrorMissing
-    # GetMoreInfo skips repos without a known upstream
-    $getMoreInfoRuns = [bool]$action.upstreamFound
+    # GetMoreInfo skips repos without a known upstream, or not found earlier today
+    $getMoreInfoRuns = [bool]$action.upstreamFound -and -not (Test-UpstreamMissIsRecent -action $action)
 
     # Critical missing fields (highest priority)
     if (!$hasOwner -and $getInfoRuns) {
@@ -5548,15 +5735,16 @@ function Get-RepositoryDefaultBranchCommit {
             # First get the repository info to find the default branch (this same call also
             # proves existence and returns pushed_at, so no separate exists check is needed)
             $repoUrl = "repos/$owner/$repo"
-            $repoInfo = ApiCall -method GET -url $repoUrl -access_token $access_token -hideFailedCall $true
+            $repoInfo = ApiCall -method GET -url $repoUrl -access_token $access_token -hideFailedCall $true -returnErrorInfo $true
 
-            if ($null -eq $repoInfo -or $repoInfo -eq $false) {
+            # No answer (a rate limit) or another error does not mean that the repo is gone
+            if ($null -eq $repoInfo -or $repoInfo -eq $false -or ($repoInfo -is [hashtable] -and $repoInfo.Error)) {
                 return @{
                     success = $false
                     sha = $null
                     branch = $null
                     pushed_at = $null
-                    error = "Repository not found"
+                    error = if (Test-UpstreamNotFoundResponse -response $repoInfo) { "Repository not found" } else { "Repository lookup failed: $($repoInfo.Message)" }
                 }
             }
 
@@ -6525,7 +6713,9 @@ function Select-ForksToProcess {
     Param (
         $existingForks,
         [int] $numberOfRepos = 300,
-        [int] $coolOffHoursForFailedSync = 24
+        [int] $coolOffHoursForFailedSync = 24,
+        # Creating a mirror takes about 30 seconds and 5 API calls, so leave room for the normal syncs
+        [int] $maxRequestedMirrors = 40
     )
 
     $now = [DateTime]::UtcNow
@@ -6545,8 +6735,8 @@ function Select-ForksToProcess {
     # Use generic List for better performance and type safety with large datasets
     $eligibleForks = [System.Collections.Generic.List[PSObject]]::new()
     foreach ($fork in $existingForks) {
-        # Must have a mirror
-        if ($fork.mirrorFound -ne $true) {
+        # Must have a mirror, or be waiting for one
+        if ($fork.mirrorFound -ne $true -and $null -eq $fork.mirrorRequestedAt) {
             $filteredNoMirror++
             continue
         }
@@ -6680,6 +6870,24 @@ function Select-ForksToProcess {
     # Final sorted list: forks without penalty first, then forks with penalty
     $sortedForks = $forksNoPenalty + $forksWithPenalty
     
+    # Limit the requested mirrors and spread them over the list, so every chunk gets a part of them
+    $requestedForks = @($sortedForks | Where-Object { $null -ne $_.mirrorRequestedAt } | Select-Object -First ([Math]::Min($maxRequestedMirrors, $numberOfRepos)))
+    if ($requestedForks.Count -gt 0) {
+        $otherForks = @($sortedForks | Where-Object { $null -eq $_.mirrorRequestedAt } | Select-Object -First ($numberOfRepos - $requestedForks.Count))
+        $total = $requestedForks.Count + $otherForks.Count
+        $requestedIndex = 0
+        $otherIndex = 0
+        $sortedForks = @(for ($position = 0; $position -lt $total; $position++) {
+            if ($requestedIndex * $total -le $position * $requestedForks.Count -and $requestedIndex -lt $requestedForks.Count) {
+                $requestedForks[$requestedIndex++]
+            }
+            else {
+                $otherForks[$otherIndex++]
+            }
+        })
+        Write-Message -message "Requested mirrors to create or check: [$(DisplayIntWithDots $requestedForks.Count)] (limit: [$(DisplayIntWithDots $maxRequestedMirrors)])" -logToSummary $true
+    }
+
     $actualSelectCount = [Math]::Min($numberOfRepos, $sortedForks.Count)
     $selectedForks = $sortedForks | Select-Object -First $actualSelectCount
     
@@ -6724,8 +6932,8 @@ function Split-ForksIntoChunks {
     
     Write-Message -message "Splitting forks into [$(DisplayIntWithDots $numberOfChunks)] chunks for parallel processing" -logToSummary $true
     
-    # Filter to only forks that should be processed (mirrorFound = true)
-    $forksToProcess = $existingForks | Where-Object { $_.mirrorFound -eq $true }
+    # Filter to only forks that should be processed (mirrorFound = true, or waiting for a mirror)
+    $forksToProcess = @($existingForks | Where-Object { $_.mirrorFound -eq $true -or $null -ne $_.mirrorRequestedAt })
     
     if ($forksToProcess.Count -eq 0) {
         Write-Message -message "No forks to process (all have mirrorFound = false)" -logToSummary $true

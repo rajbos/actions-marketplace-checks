@@ -19,7 +19,8 @@ Describe "Looking up the upstream before a mirror is deleted" {
     BeforeEach {
         $global:RateLimitExceeded = $false
         $script:ApiCallDeadline = $null
-        $script:repos = @(@{ name = 'o_repo'; upstreamFullName = 'o/repo' })
+        # Not found on two earlier days, so the next miss is the last one needed
+        $script:repos = @(@{ name = 'o_repo'; upstreamFullName = 'o/repo'; upstreamMissCount = 2; upstreamLastMissAt = [DateTime]::UtcNow.AddDays(-1) })
     }
 
     It "Should select a repo when the lookup returns <code> <message>" -ForEach @(
@@ -31,6 +32,20 @@ Describe "Looking up the upstream before a mirror is deleted" {
 
         (SelectReposWithoutUpstream -repos $repos -access_token 't').repos.name | Should -Be 'o_repo'
         Should -Invoke ApiCall -Times 1 -Exactly -ParameterFilter { $method -eq 'GET' -and $url -eq '/repos/o/repo' }
+    }
+
+    It "Should keep the mirror when the upstream was not found on too few days: <count> earlier" -ForEach @(
+        @{ count = $null; expected = 1 }
+        @{ count = 1; expected = 2 }
+    ) {
+        Mock ApiCall { @{ Error = $true; StatusCode = 404; Message = 'Not Found' } }
+        $repos[0].upstreamMissCount = $count
+
+        $result = SelectReposWithoutUpstream -repos $repos -access_token 't'
+
+        $result.repos.Count | Should -Be 0
+        $result.unconfirmed.name | Should -Be 'o_repo'
+        $result.unconfirmed.upstreamMissCount | Should -Be $expected
     }
 
     It "Should keep the mirror of an upstream that still exists, ignoring case" {
@@ -76,7 +91,7 @@ Describe "Looking up the upstream before a mirror is deleted" {
     }
 
     It "Should stop looking up repos after the rate limit and keep the rest" {
-        $repos = 1..3 | ForEach-Object { @{ name = "o_$_"; upstreamFullName = "o/$_" } }
+        $repos = 1..3 | ForEach-Object { @{ name = "o_$_"; upstreamFullName = "o/$_"; upstreamMissCount = 3 } }
         Mock ApiCall { if ($url -like '*/2') { $global:RateLimitExceeded = $true } else { @{ Error = $true; StatusCode = 404 } } }
 
         $result = SelectReposWithoutUpstream -repos $repos -access_token 't'
@@ -116,6 +131,16 @@ Describe "Saving the result of the upstream check" {
         $status[0].upstreamFound | Should -BeTrue
         $status[0].upstreamAvailable | Should -BeNullOrEmpty
         $status[1].upstreamAvailable | Should -BeFalse
+    }
+
+    It "Should store the new count of repos that were not found on too few days" {
+        RemoveReposFromStatus -repos @() -statusFile $tempStatusFile -unconfirmedRepos @(@{ name = 'o_gone'; upstreamMissCount = 2; upstreamLastMissAt = '2026-12-28T02:00:00Z' }) | Should -Be 0
+
+        $status = Get-Content $tempStatusFile | ConvertFrom-Json
+        $status[0].upstreamMissCount | Should -Be 2
+        $status[0].upstreamLastMissAt | Should -Not -BeNullOrEmpty
+        $status[0].upstreamFound | Should -BeFalse
+        $status[1].upstreamMissCount | Should -BeNullOrEmpty
     }
 
     It "Should clear the mark when nothing was deleted" {

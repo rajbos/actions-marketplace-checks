@@ -40,13 +40,25 @@ Describe "Get-RepositoryDefaultBranchCommit collapsed existence+pushed_at+defaul
     }
 
     It "Should report Repository not found without a branch call when the repo does not exist" {
-        Mock ApiCall { return $null }
+        Mock ApiCall { return @{ Error = $true; StatusCode = 404; Message = "Not Found" } }
 
         $result = Get-RepositoryDefaultBranchCommit -owner "ghost" -repo "repo" -access_token "test_token"
 
         $result.success | Should -Be $false
         $result.error | Should -Be "Repository not found"
         Should -Invoke ApiCall -Times 1
+    }
+
+    It "Should not report Repository not found after <reason>" -ForEach @(
+        @{ reason = "a rate limit"; answer = { return $null } }
+        @{ reason = "a server error"; answer = { return @{ Error = $true; StatusCode = 502; Message = "Bad gateway" } } }
+    ) {
+        Mock ApiCall $answer
+
+        $result = Get-RepositoryDefaultBranchCommit -owner "some" -repo "repo" -access_token "test_token"
+
+        $result.success | Should -Be $false
+        $result.error | Should -BeLike "Repository lookup failed*"
     }
 }
 
@@ -125,7 +137,7 @@ Describe "Compare-RepositoryCommitHashes with a cached mirror SHA" {
                 return [PSCustomObject]@{ commit = [PSCustomObject]@{ sha = "sha-1" } }
             }
             if ($url -eq "repos/mirrorOrg/mirrorRepo") {
-                return $null
+                return @{ Error = $true; StatusCode = 404; Message = "Not Found" }
             }
             throw "Unexpected URL: $url"
         }
@@ -139,7 +151,7 @@ Describe "Compare-RepositoryCommitHashes with a cached mirror SHA" {
     It "Should flag source_not_found when the upstream repo does not exist" {
         Mock ApiCall {
             if ($url -eq "repos/upstreamOwner/upstreamRepo") {
-                return $null
+                return @{ Error = $true; StatusCode = 404; Message = "Not Found" }
             }
             throw "Unexpected URL: $url"
         }
@@ -181,7 +193,7 @@ Describe "SyncMirrorWithUpstream API-call reduction" {
     It "Should return upstream_not_found without any mirror-side call" {
         Mock ApiCall {
             if ($url -eq "repos/upstreamOwner/missingRepo") {
-                return $null
+                return @{ Error = $true; StatusCode = 404; Message = "Not Found" }
             }
             throw "Unexpected URL: $url"
         }
@@ -202,7 +214,7 @@ Describe "SyncMirrorWithUpstream API-call reduction" {
                 return [PSCustomObject]@{ commit = [PSCustomObject]@{ sha = "sha-1" } }
             }
             if ($url -eq "repos/mirrorOrg/missingMirror") {
-                return $null
+                return @{ Error = $true; StatusCode = 404; Message = "Not Found" }
             }
             throw "Unexpected URL: $url"
         }

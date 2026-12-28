@@ -222,6 +222,8 @@ function GetReposToCleanup {
                 owner = $repo.owner
                 reason = $reason
                 upstreamFullName = $upstreamFullName
+                upstreamMissCount = $repo.upstreamMissCount
+                upstreamLastMissAt = $repo.upstreamLastMissAt
             }) | Out-Null
             
             # Keep full original repo object for status file saving
@@ -375,7 +377,8 @@ function SelectReposWithoutUpstream {
     Keeps only the repos whose upstream is really gone, by looking each of them up.
     .DESCRIPTION
     One failed lookup marks an upstream as missing for good, while it may have been renamed or only
-    unavailable for a while. A repo without a clear answer is not selected.
+    unavailable for a while. A repo without a clear answer is not selected, and neither is a repo that
+    was not found on too few different days.
     #>
     Param (
         $repos,
@@ -384,6 +387,7 @@ function SelectReposWithoutUpstream {
     )
 
     $missing = @()
+    $unconfirmed = @()  # Not found, but not yet on enough different days
     $available = @()  # Still found under the same name, so the mirror can be synced again
     $renamedCount = 0
     $unknownCount = 0
@@ -393,32 +397,29 @@ function SelectReposWithoutUpstream {
     try {
         foreach ($repo in $repos) {
             $upstream = $repo.upstreamFullName
-            $result = $null
-            if ($upstream -and -not $global:RateLimitExceeded) {
-                try {
-                    $result = ApiCall -method GET -url "/repos/$upstream" -access_token $access_token -hideFailedCall $true -returnErrorInfo $true
+            $result = Get-UpstreamState -fullName $upstream -access_token $access_token
+            switch ($result.state) {
+                "available" {
+                    Write-Host "Keeping [$($repo.name)]: upstream [$upstream] still exists"
+                    $available += $repo
                 }
-                catch {
-                    Write-Host "  Error looking up [$upstream]: $($_.Exception.Message)"
+                "renamed" {
+                    Write-Host "Keeping [$($repo.name)]: upstream [$upstream] is now [$($result.fullName)]"
+                    $renamedCount++
                 }
-            }
-
-            # GitHub answers 403 or 451 for a repo that it has blocked
-            $isBlocked = $result.Error -and ($result.StatusCode -eq 451 -or ($result.StatusCode -eq 403 -and $result.Message -eq 'Repository access blocked'))
-            if ($result.full_name -eq $upstream -and $upstream) {
-                Write-Host "Keeping [$($repo.name)]: upstream [$upstream] still exists"
-                $available += $repo
-            }
-            elseif ($result.full_name) {
-                Write-Host "Keeping [$($repo.name)]: upstream [$upstream] is now [$($result.full_name)]"
-                $renamedCount++
-            }
-            elseif ($isBlocked -or ($result.Error -and $result.StatusCode -eq 404)) {
-                $missing += $repo
-            }
-            else {
-                Write-Host "Keeping [$($repo.name)]: could not check upstream [$upstream] $($result.Message)"
-                $unknownCount++
+                "gone" {
+                    if (Add-UpstreamMiss -action $repo) {
+                        $missing += $repo
+                    }
+                    else {
+                        Write-Host "Keeping [$($repo.name)]: upstream [$upstream] was not found on [$($repo.upstreamMissCount)] of [$script:UpstreamMissesNeeded] days"
+                        $unconfirmed += $repo
+                    }
+                }
+                default {
+                    Write-Host "Keeping [$($repo.name)]: could not check upstream [$upstream] $($result.message)"
+                    $unknownCount++
+                }
             }
         }
     }
@@ -429,8 +430,8 @@ function SelectReposWithoutUpstream {
     if ($unknownCount -gt 0) {
         Write-Host "::warning::Could not check the upstream of [$unknownCount] repos, so their mirrors are kept. The next run tries again."
     }
-    Write-Host "Looked up [$($repos.Count)] upstream repos: [$($missing.Count)] are gone, [$($available.Count)] still exist, [$renamedCount] were renamed or moved, [$unknownCount] could not be checked"
-    return @{ repos = $missing; available = $available; renamedCount = $renamedCount; unknownCount = $unknownCount }
+    Write-Host "Looked up [$($repos.Count)] upstream repos: [$($missing.Count)] are gone, [$($unconfirmed.Count)] were not found but need another check on a later day, [$($available.Count)] still exist, [$renamedCount] were renamed or moved, [$unknownCount] could not be checked"
+    return @{ repos = $missing; unconfirmed = $unconfirmed; available = $available; renamedCount = $renamedCount; unknownCount = $unknownCount }
 }
 
 function RemoveRepos {
@@ -541,7 +542,8 @@ function RemoveReposFromStatus {
     Param (
         $repos,
         $statusFile,
-        $availableRepos = @() # Repos whose upstream exists after all: these are no longer marked as missing
+        $availableRepos = @(), # Repos whose upstream exists after all: these are no longer marked as missing
+        $unconfirmedRepos = @() # Repos not found on too few days: store the new count
     )
     
     Write-Host "Removing [$($repos.Count)] repos from status file"
@@ -559,8 +561,15 @@ function RemoveReposFromStatus {
     
     $availableNames = @($availableRepos | ForEach-Object { $_.name })
     foreach ($entry in ($updatedStatus | Where-Object { $availableNames -contains $_.name })) {
-        $entry | Add-Member -Name upstreamFound -Value $true -MemberType NoteProperty -Force
-        $entry | Add-Member -Name upstreamAvailable -Value $null -MemberType NoteProperty -Force
+        Restore-UpstreamRecord -action $entry
+    }
+    $unconfirmedByName = @{}
+    foreach ($repo in $unconfirmedRepos) {
+        $unconfirmedByName[$repo.name] = $repo
+    }
+    foreach ($entry in ($updatedStatus | Where-Object { $unconfirmedByName.ContainsKey("$($_.name)") })) {
+        Set-ActionField -action $entry -name "upstreamMissCount" -value $unconfirmedByName[$entry.name].upstreamMissCount
+        Set-ActionField -action $entry -name "upstreamLastMissAt" -value $unconfirmedByName[$entry.name].upstreamLastMissAt
     }
 
     $removedCount = $status.Count - $updatedStatus.Count
@@ -606,7 +615,7 @@ if ($reposToCleanup.Count -gt 0) {
 }
 
 # The status file can be wrong about the upstream, and a deleted mirror does not come back by itself
-$upstreamCheck = @{ repos = @(); available = @(); renamedCount = 0; unknownCount = 0 }
+$upstreamCheck = @{ repos = @(); unconfirmed = @(); available = @(); renamedCount = 0; unknownCount = 0 }
 if ($reposToCleanup.Count -gt 0) {
     $upstreamCheck = SelectReposWithoutUpstream -repos $reposToCleanup -access_token $access_token -deadline $deletionDeadline
     $reposToCleanup = $upstreamCheck.repos
@@ -654,6 +663,7 @@ Write-Message -message "| → Upstream missing (has content) | $(DisplayIntWithD
 Write-Message -message "| → Both upstream missing & empty | $(DisplayIntWithDots $categories.bothUpstreamMissingAndEmpty) | Upstream deleted and mirror is empty |" -logToSummary $true
 $withoutMirrorText = if ($null -eq $reposWithoutMirror) { "unknown" } else { DisplayIntWithDots $reposWithoutMirror }
 Write-Message -message "| → Of these, without a mirror | $withoutMirrorText | Nothing to delete, the entry is kept |" -logToSummary $true
+Write-Message -message "| → Of these, not found on too few days | $(DisplayIntWithDots $upstreamCheck.unconfirmed.Count) | The mirror is kept until [$script:UpstreamMissesNeeded] misses on different days |" -logToSummary $true
 Write-Message -message "| → Of these, upstream still exists | $(DisplayIntWithDots $upstreamCheck.available.Count) | Marked as missing by mistake, will be synced again |" -logToSummary $true
 Write-Message -message "| → Of these, upstream renamed or moved | $(DisplayIntWithDots $upstreamCheck.renamedCount) | The mirror is kept |" -logToSummary $true
 Write-Message -message "| → Of these, upstream not checked | $(DisplayIntWithDots $upstreamCheck.unknownCount) | The mirror is kept, the next run tries again |" -logToSummary $true
@@ -749,10 +759,10 @@ else {
     Write-Host "No repos found to cleanup"
 }
 
-if (-not $dryRun -and ($cleanedRepos.Count -gt 0 -or $upstreamCheck.available.Count -gt 0)) {
+if (-not $dryRun -and ($cleanedRepos.Count -gt 0 -or $upstreamCheck.available.Count -gt 0 -or $upstreamCheck.unconfirmed.Count -gt 0)) {
     # Update status file to remove deleted repos
     # Use the actual cleaned repos (not the original list)
-    $totalRemovedFromStatus = RemoveReposFromStatus -repos $cleanedRepos -statusFile $statusFile -availableRepos $upstreamCheck.available
+    $totalRemovedFromStatus = RemoveReposFromStatus -repos $cleanedRepos -statusFile $statusFile -availableRepos $upstreamCheck.available -unconfirmedRepos $upstreamCheck.unconfirmed
 }
 
 # Add cleaned repos summary

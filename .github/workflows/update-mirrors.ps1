@@ -89,6 +89,8 @@ function UpdateForkedRepos {
                     $synced++
                 }
             }
+            Clear-UpstreamMisses -action $existingFork
+            Complete-MirrorRequest -action $existingFork
             # Persist the mirror's HEAD SHA so future runs can skip the mirror-side API checks
             if ($resultMirrorSha) {
                 if ($existingFork -is [hashtable]) { $existingFork["mirrorCommitSha"] = $resultMirrorSha }
@@ -105,11 +107,12 @@ function UpdateForkedRepos {
             $errorType = $resultErrorType
             
             if ($errorType -eq "upstream_not_found") {
-                Write-Warning "$i/$max Upstream repository not found for mirror [$($existingFork.name)] - marking as unavailable"
+                Write-Warning "$i/$max Upstream repository not found for mirror [$($existingFork.name)]"
                 $upstreamNotFound++
-                # Mark the upstream as not found so we skip it in future runs
-                if ($existingFork -is [hashtable]) { $existingFork["upstreamAvailable"] = $false }
-                else { $existingFork | Add-Member -Name upstreamAvailable -Value $false -MemberType NoteProperty -Force }
+                # Mark the upstream as not found so we skip it in future runs, but only after misses on several days
+                if (Add-UpstreamMiss -action $existingFork) {
+                    Set-ActionField -action $existingFork -name "upstreamAvailable" -value $false
+                }
             }
             elseif ($errorType -eq "mirror_not_found") {
                 Write-Warning "$i/$max Mirror repository not found [$($existingFork.name)] - attempting to create mirror and retry"
@@ -150,6 +153,8 @@ function UpdateForkedRepos {
                     $mirrorsCreated++
                     # Mark mirrorFound true and retry one sync
                     if ($existingFork -is [hashtable]) { $existingFork["mirrorFound"] = $true } else { $existingFork.mirrorFound = $true }
+                    Clear-UpstreamMisses -action $existingFork
+                    Complete-MirrorRequest -action $existingFork
                     Write-Host "Created mirror [$forkOrg/$($existingFork.name)], retrying sync"
                     # A freshly created mirror has no cached SHA to trust yet
                     $retry = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $null
@@ -185,6 +190,7 @@ function UpdateForkedRepos {
                     $createErrorMessage = if ($createErrorMessage) { $createErrorMessage } else { $resultMessage }
                     Write-Warning "Could not create mirror for [$upstreamOwner/$upstreamRepo]; marking mirrorFound as false. Error: $createErrorMessage"
                     if ($existingFork -is [hashtable]) { $existingFork["mirrorFound"] = $false } else { $existingFork.mirrorFound = $false }
+                    Add-MirrorRequestFailure -action $existingFork
                     # Persist failure details so the summary can show why creation failed
                     if ($existingFork -is [hashtable]) {
                         $existingFork["lastSyncError"] = $createErrorMessage

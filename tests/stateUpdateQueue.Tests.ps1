@@ -14,6 +14,7 @@ Describe "Shared repo-state-updates concurrency group" {
             'releaseInfo-refresh.yml/upload-changes'
             'repoInfo.yml/upload-changes'
             'update-mirrors.yml/consolidate'
+            'upstream-recheck.yml/upload-changes'
         )
         $script:members = foreach ($file in Get-ChildItem "$PSScriptRoot/../.github/workflows/*.yml") {
             $workflow = Get-Content $file -Raw | ConvertFrom-Yaml
