@@ -1,0 +1,45 @@
+# Alerts on stale data instead of on failed runs: one issue is open for as long as a source is stale.
+# The sources and thresholds are at the top of data-freshness.ps1.
+name: Data freshness
+
+on:
+  workflow_dispatch:
+    inputs:
+      dryRun:
+        description: 'Only report, do not create, update or close the issue'
+        required: false
+        default: true
+        type: boolean
+
+  schedule:
+    # Daily, after the scraper run of 00:15 (takes 6-7 hours) and the upload of 06:15
+    - cron: '30 7 * * *'
+
+# Two runs at the same time could both open an issue
+concurrency:
+  group: data-freshness
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check-freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check data freshness
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dryRun }}
+        run: |
+          ./.github/workflows/data-freshness.ps1 -dryRun:($env:DRY_RUN -eq 'true')

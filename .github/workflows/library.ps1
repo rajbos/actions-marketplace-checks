@@ -2198,7 +2198,8 @@ function GetRepoTagInfo {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -2257,7 +2258,8 @@ function GetRepoReleases {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -5091,7 +5093,9 @@ function GetForkedActionRepos {
         $actions,
         $access_token,
         # Normally takes about 4 minutes, up to 30 when the rate limits are hit
-        [double] $maxLookupMinutes = 15
+        [double] $maxLookupMinutes = 15,
+        # Do not look up the repo of actions without a RepoUrl; those actions stay without a name
+        [switch] $skipRepoLookups
     )
     # if file exists, read it
     $status = $null
@@ -5161,6 +5165,9 @@ function GetForkedActionRepos {
         $lookupCount = 0
         $skippedLookupCount = 0
         $lookupDeadline = [DateTime]::UtcNow.AddMinutes($maxLookupMinutes)
+        if ($skipRepoLookups) {
+            Write-Host "Not looking up the repo of actions without a RepoUrl in this run"
+        }
         foreach ($actionStatus in ($actions | Get-Random -Shuffle)){
             if (($loopTimer.Elapsed - $lastProgressLog).TotalSeconds -ge 30) {
                 $lastProgressLog = $loopTimer.Elapsed
@@ -5174,7 +5181,7 @@ function GetForkedActionRepos {
                             else { $null }
 
             # If RepoUrl is missing but we have a marketplace Url, try to derive the repo from Url + Publisher
-            if ($null -eq $repoUrlValue) {
+            if ($null -eq $repoUrlValue -and -not $skipRepoLookups) {
                 $marketplaceUrl = $null
                 if ($null -ne $actionStatus.Url -and $actionStatus.Url -ne "") {
                     $marketplaceUrl = $actionStatus.Url
@@ -6963,92 +6970,557 @@ function Show-ConsolidatedChunkSummary {
     }
 }
 
+# Fields of the status records that hold one measurement. Their values only make sense together, so
+# they are never merged field by field.
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation')
+
+# Fields that come from one response or check, per parent object ('' is the record itself). When one
+# of them changes, all are saved.
+$script:statusFieldGroups = @{
+    ''         = @(
+        @('immutableReleasePolicy', 'immutableReleasePolicyReason', 'immutableReleasePolicySource', 'immutableReleasePolicyCheckedAt', 'immutableReleasePolicyChangedAt'),
+        @('immutableReleases', 'immutableReleasesCheckedAt'),
+        @('ossf', 'ossfScore', 'ossfDateLastUpdate'),
+        @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel')
+    )
+    repoInfo   = @(
+        @('archived', 'disabled', 'updated_at', 'etag'),
+        @('latest_tag_name', 'latest_tag_at')
+    )
+    actionType = @(
+        @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated'),
+        @('dockerBaseImage', 'dockerfileHasCustomCode')
+    )
+}
+
+# Lists that are only valid together with the ETag of the response they came from
+$script:statusListEtags = [ordered]@{ tagInfo = 'tagInfoEtag'; releaseInfo = 'releaseInfoEtag' }
+
+function Read-StatusRecords {
+    Param (
+        [string] $filePath
+    )
+
+    $jsonContent = (Get-Content $filePath -Raw) -replace '^\uFEFF', ''  # Remove UTF-8 BOM
+    return , @($jsonContent | ConvertFrom-Json)
+}
+
+function Test-StatusValueEqual {
+    Param (
+        $first,
+        $second
+    )
+
+    if ($first -is [DateTime] -and $second -is [DateTime]) {
+        return $first.ToUniversalTime() -eq $second.ToUniversalTime()
+    }
+    return (ConvertTo-Json -InputObject $first -Depth 20 -Compress) -ceq (ConvertTo-Json -InputObject $second -Depth 20 -Compress)
+}
+
 <#
     .SYNOPSIS
-    Merges partial status updates from multiple chunks into the main status file.
-    
+    Completes the changes of a record or nested object with the other fields of the same response.
+#>
+function Join-StatusFieldGroup {
+    Param (
+        $updated,
+        [object[]] $changes,
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
+    )
+
+    if ($parentPath.Count -gt 1) {
+        return $changes
+    }
+
+    $depth = $parentPath.Count
+    foreach ($group in $script:statusFieldGroups["$parentPath"]) {
+        if (@($changes | Where-Object { $_.path[$depth] -in $group }).Count -eq 0) {
+            continue
+        }
+
+        $changes = @($changes | Where-Object { $_.path[$depth] -notin $group })
+        foreach ($fieldName in $group) {
+            $path = @($parentPath) + $fieldName
+            if ($null -eq $updated.PSObject.Properties[$fieldName]) {
+                $changes += [PSCustomObject]@{ path = $path; removed = $true; fromGroup = $true; knownParents = $knownParents }
+            }
+            else {
+                $changes += [PSCustomObject]@{ path = $path; value = $updated.$fieldName; knownParents = $knownParents }
+            }
+        }
+    }
+    return $changes
+}
+
+<#
+    .SYNOPSIS
+    Lists the fields that differ between two versions of the same status record.
+
     .DESCRIPTION
-    Takes the current full status.json and applies updates from all partial status files.
-    Updates are merged by name - if a fork exists in a partial update, its data is merged into the main status.
-    
+    Nested objects (repoInfo, actionType, ...) are compared field by field, so two workflows that
+    change different fields of the same object do not overwrite each other. Arrays count as one value,
+    and so do measurements such as a container scan: their fields only make sense together.
+    Returns objects with a path (array of property names), either a value or removed = $true, and
+    knownParents: how many of the parent objects in that path already existed in the baseline.
+#>
+function Get-StatusFieldChanges {
+    Param (
+        $baseline,
+        $updated,
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
+    )
+
+    foreach ($property in $updated.PSObject.Properties) {
+        $path = @($parentPath) + $property.Name
+        $baselineProperty = $baseline.PSObject.Properties[$property.Name]
+        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin $script:statusMeasurementFields
+
+        if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
+            $nestedChanges = @(Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1))
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents ($knownParents + 1)
+        }
+        elseif ($isObject -and $null -eq $baselineProperty.Value -and @($property.Value.PSObject.Properties).Count -gt 0) {
+            # A new object: list its fields, so it does not replace what another run put there
+            $nestedChanges = @(Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents)
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents $knownParents
+        }
+        elseif ($null -ne $baselineProperty -and (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            # An append-only history: save only the new entries, so entries from other runs stay
+            $knownEntries = @($baselineProperty.Value | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+            $appended = @($property.Value | Where-Object { (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+            [PSCustomObject]@{ path = $path; appended = $appended; knownParents = $knownParents }
+        }
+        else {
+            [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents; replacesObject = $baselineProperty.Value -is [System.Management.Automation.PSCustomObject] }
+        }
+    }
+
+    foreach ($property in $baseline.PSObject.Properties) {
+        if ($null -eq $updated.PSObject.Properties[$property.Name]) {
+            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; oldValue = $property.Value; knownParents = $knownParents }
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
+    Keeps the tag and release lists together with their ETag in the changes of a record.
+
+    .DESCRIPTION
+    A list with the ETag of another response would never be corrected: GitHub keeps answering that
+    nothing changed. So when one of the two changed, both are saved. A failed fetch leaves an empty
+    list without a new ETag. That result is dropped, unless there was no list at all yet.
+#>
+function Join-StatusListEtags {
+    Param (
+        $baseline,
+        $updated,
+        [object[]] $changes
+    )
+
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        $pairChanges = @($changes | Where-Object { $_.path[0] -in @($listName, $etagName) })
+        if ($pairChanges.Count -eq 0) {
+            continue
+        }
+        $changes = @($changes | Where-Object { $_.path[0] -notin @($listName, $etagName) })
+
+        $isEmpty = @($updated.$listName | Where-Object { $null -ne $_ }).Count -eq 0
+        $hasNewEtag = $null -ne $updated.$etagName -and $updated.$etagName -cne $baseline.$etagName
+        if ($isEmpty -and -not $hasNewEtag) {
+            if ($null -eq $baseline.$listName) {
+                $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; isNew = $true; knownParents = 0 }
+            }
+            continue
+        }
+
+        $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; knownParents = 0 }
+        $changes += [PSCustomObject]@{ path = @($etagName); value = $updated.$etagName; knownParents = 0 }
+    }
+    return $changes
+}
+
+<#
+    .SYNOPSIS
+    Saves only what a processing job changed in the status data.
+
+    .DESCRIPTION
+    A processing job can run for hours while other workflows save their own changes. Handing over its
+    whole copy would undo those changes and bring back records that were deleted in the meantime, so
+    this compares the result with the version the job started with and saves only the differences.
+    Merge-PartialStatusUpdates applies them to the then current status.
+
+    Records that are missing from the updated file are not treated as deleted.
+
+    .PARAMETER baselineFile
+    The status file as the job downloaded it, before any processing
+
+    .PARAMETER updatedFile
+    The processed records: the full status file, or only the records of one chunk
+
+    .PARAMETER outputFile
+    The file to write the changes to
+
+    .EXAMPLE
+    Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+#>
+function Save-StatusChanges {
+    Param (
+        [string] $baselineFile,
+        [string] $updatedFile,
+        [string] $outputFile
+    )
+
+    if (-not (Test-Path $updatedFile)) {
+        Write-Warning "No processed status found in [$updatedFile], so there are no changes to save"
+        return
+    }
+
+    # The processing scripts rewrite old date formats when they load the file. Do the same here, so
+    # those dates do not count as changes.
+    $baselineByName = @{}
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $baselineFile))) {
+        if (-not [string]::IsNullOrEmpty($record.name)) {
+            $baselineByName[$record.name] = $record
+        }
+    }
+
+    $changedRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $updatedFile))) {
+        if ([string]::IsNullOrEmpty($record.name)) {
+            continue
+        }
+
+        $baseline = $baselineByName[$record.name]
+        if ($null -eq $baseline) {
+            $changedRecords.Add([PSCustomObject]@{ name = $record.name; newRecord = $record })
+        }
+        elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
+            $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
+            $changes = @(Join-StatusFieldGroup -updated $record -changes $changes)
+            $changes = @(Join-StatusListEtags -baseline $baseline -updated $record -changes $changes)
+            if ($changes.Count -gt 0) {
+                $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes; baselineFields = @($baseline.PSObject.Properties.Name) })
+            }
+        }
+    }
+
+    $json = ConvertTo-Json -InputObject $changedRecords.ToArray() -Depth 20
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outputFile)
+    [System.IO.File]::WriteAllText($outputPath, $json, [System.Text.Encoding]::UTF8)
+    Write-Message -message "Saved the changes of [$(DisplayIntWithDots $changedRecords.Count)] records" -logToSummary $true
+}
+
+<#
+    .SYNOPSIS
+    Clears the results of a Dockerfile when the action does not use one (anymore).
+#>
+function Clear-StaleDockerfileResults {
+    Param (
+        $action
+    )
+
+    Clear-StaleContainerScan -action $action | Out-Null
+    if ($null -eq $action.actionType -or $action.actionType.actionDockerType -eq 'Dockerfile') {
+        return
+    }
+
+    # Same values as repoInfo.ps1 saves for an action that uses a remote image
+    foreach ($fieldName in @('dockerBaseImage', 'dockerfileHasCustomCode')) {
+        if ($null -ne $action.actionType.$fieldName) {
+            $action.actionType.$fieldName = $null
+        }
+    }
+}
+
+function Add-ReleaseObservations {
+    Param (
+        $record,
+        $observations
+    )
+
+    $current = @($record.immutableReleaseObservations | Where-Object { $null -ne $_ })
+    $knownEntries = @($current | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+    $appended = @($observations | Where-Object { $null -ne $_ -and (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+    $record | Add-Member -Name immutableReleaseObservations -Value @($current + $appended) -MemberType NoteProperty -Force
+}
+
+<#
+    .SYNOPSIS
+    Recalculates the release coverage and summary, which can depend on results of several runs.
+#>
+function Update-ReleaseCoverageFields {
+    Param (
+        $record
+    )
+
+    if ($null -ne $record.immutableReleaseObservations) {
+        $coverage = Get-ImmutableReleaseCoverage -observations $record.immutableReleaseObservations
+        # The summary text contains all counts
+        if ($record.immutableReleaseCoverage.summary -cne $coverage.summary -or $record.immutableReleaseCoverage.latestReleaseImmutable -cne $coverage.latestReleaseImmutable) {
+            $record | Add-Member -Name immutableReleaseCoverage -Value ([PSCustomObject]$coverage) -MemberType NoteProperty -Force
+        }
+    }
+
+    if ($null -ne $record.immutableReleasePolicy -or $null -ne $record.immutableReleaseCoverage) {
+        $summary = Get-ImmutableReleaseSummary -policyStatus $record.immutableReleasePolicy -coverage $record.immutableReleaseCoverage
+        if ($record.immutableReleaseSummary -cne $summary) {
+            $record | Add-Member -Name immutableReleaseSummary -Value $summary -MemberType NoteProperty -Force
+        }
+    }
+}
+
+function Set-StatusFieldChange {
+    Param (
+        $record,
+        $change
+    )
+
+    $path = @($change.path)
+    if ($null -ne $change.appended) {
+        Add-ReleaseObservations -record $record -observations $change.appended
+        return
+    }
+
+    $target = $record
+    for ($depth = 0; $depth -lt $path.Count - 1; $depth++) {
+        $name = $path[$depth]
+        $property = $target.PSObject.Properties[$name]
+        if ($null -eq $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) {
+            # Another run removed the object that this change belongs to, so the change is outdated
+            if ($change.removed -or $depth -lt $change.knownParents) {
+                return
+            }
+            $target | Add-Member -Name $name -Value ([PSCustomObject]@{}) -MemberType NoteProperty -Force
+            $property = $target.PSObject.Properties[$name]
+        }
+        $target = $property.Value
+    }
+
+    if ($change.removed) {
+        # Keep a value that another run saved after this run started, unless it belongs to a response
+        # that this run replaces
+        $property = $target.PSObject.Properties[$path[-1]]
+        if ($null -ne $property -and ($change.fromGroup -or (Test-StatusValueEqual -first $property.Value -second $change.oldValue))) {
+            $target.PSObject.Properties.Remove($path[-1])
+        }
+    }
+    elseif ($change.isNew -and @($change.value | Where-Object { $null -ne $_ }).Count -eq 0 -and $null -ne $target.PSObject.Properties[$path[-1]]) {
+        # This run only added an empty field, which must not clear a value from another run
+        return
+    }
+    elseif ($change.replacesObject -and $null -eq $target.($path[-1])) {
+        # Another run removed the object that this run updated, so the update is outdated
+        return
+    }
+    else {
+        $target | Add-Member -Name $path[-1] -Value $change.value -MemberType NoteProperty -Force
+    }
+}
+
+function Add-MissingStatusFields {
+    Param (
+        $target,
+        $source,
+        [string] $parentName = ''
+    )
+
+    # Fields of one response have to come from the same run
+    $skippedFields = @()
+    foreach ($group in $script:statusFieldGroups[$parentName]) {
+        if (@($group | Where-Object { $null -ne $target.$_ }).Count -gt 0) {
+            $skippedFields += $group
+        }
+    }
+
+    # And so do a list and its ETag
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        if ($null -ne $target.$etagName) {
+            $skippedFields += $listName, $etagName
+        }
+        elseif ($null -ne $source.$etagName) {
+            $target | Add-Member -Name $listName -Value $source.$listName -MemberType NoteProperty -Force
+            $target | Add-Member -Name $etagName -Value $source.$etagName -MemberType NoteProperty -Force
+        }
+    }
+
+    foreach ($property in $source.PSObject.Properties) {
+        $existingValue = $target.($property.Name)
+        if ($property.Name -in $skippedFields) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            Add-ReleaseObservations -record $target -observations $property.Value
+        }
+        elseif ($null -eq $existingValue) {
+            $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
+        }
+        elseif ($property.Name -notin $script:statusMeasurementFields -and $existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
+            Add-MissingStatusFields -target $existingValue -source $property.Value -parentName $property.Name
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
+    Applies the changes of one or more processing jobs to the current status.
+
+    .DESCRIPTION
+    Takes the current full status and the files written by Save-StatusChanges. Only the changed fields
+    are written. Changes for records that were deleted in the meantime are skipped, so a deleted record
+    does not come back. The same goes for a record that was deleted and then added again: a new record
+    starts almost empty, so it is recognized by missing fields that the old one had.
+
     .PARAMETER currentStatus
     The current full status array from status.json
-    
+
     .PARAMETER partialStatusFiles
-    Array of file paths to partial status files from each chunk
-    
+    Array of file paths to the changes from each job or chunk
+
+    .PARAMETER addNewRecords
+    Also add records that did not exist when the job started
+
+    .PARAMETER savedCount
+    Receives the number of records that were updated or added
+
     .EXAMPLE
-    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-partial-0.json", "status-partial-1.json")
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-changes-0.json", "status-changes-1.json")
 #>
 function Merge-PartialStatusUpdates {
     Param (
         $currentStatus,
-        [string[]] $partialStatusFiles
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords,
+        [ref] $savedCount
     )
-    
-    Write-Message -message "Merging partial status updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks" -logToSummary $true
-    
-    # Create a hashtable for fast lookup by name
+
+    Write-Message -message "Merging status changes from [$(DisplayIntWithDots $partialStatusFiles.Count)] files" -logToSummary $true
+
+    $mergedStatus = [System.Collections.Generic.List[object]]::new()
     $statusByName = @{}
     foreach ($item in $currentStatus) {
-        $statusByName[$item.name] = $item
+        $mergedStatus.Add($item)
+        if (-not [string]::IsNullOrEmpty($item.name)) {
+            $statusByName[$item.name] = $item
+        }
     }
-    
-    $totalUpdates = 0
-    
+
+    $updatedCount = 0
+    $addedCount = 0
+    $deletedCount = 0
+    $notAddedCount = 0
+
     foreach ($partialFile in $partialStatusFiles) {
         if (-not (Test-Path $partialFile)) {
-            Write-Warning "Partial status file not found: [$partialFile]"
+            Write-Warning "Status changes file not found: [$partialFile]"
             continue
         }
-        
-        Write-Host "Processing partial status file: [$partialFile]"
-        
+
+        Write-Host "Processing status changes file: [$partialFile]"
+
         try {
-            $jsonContent = Get-Content $partialFile -Raw
-            $jsonContent = $jsonContent -replace '^\uFEFF', ''  # Remove UTF-8 BOM
-            $partialStatus = $jsonContent | ConvertFrom-Json
-            
-            if ($null -eq $partialStatus -or $partialStatus.Count -eq 0) {
-                Write-Host "  No updates in this chunk"
-                continue
-            }
-            
-            Write-Host "  Found [$($partialStatus.Count)] updates in this chunk"
-            
-            # Merge each updated fork from the partial status into the current status
-            foreach ($updatedFork in $partialStatus) {
-                if ($statusByName.ContainsKey($updatedFork.name)) {
-                    # Update existing entry by copying properties from the updated fork
-                    $existing = $statusByName[$updatedFork.name]
-                    
-                    $updatedFork.PSObject.Properties | ForEach-Object {
-                        $propName = $_.Name
-                        $propValue = $_.Value
-                        
-                        if (Get-Member -InputObject $existing -Name $propName -MemberType Properties) {
-                            $existing.$propName = $propValue
-                        } else {
-                            $existing | Add-Member -Name $propName -Value $propValue -MemberType NoteProperty -Force
-                        }
+            foreach ($changedRecord in (Read-StatusRecords -filePath $partialFile)) {
+                $existing = $statusByName[$changedRecord.name]
+                $before = ConvertTo-Json -InputObject $existing -Depth 20 -Compress
+
+                if ($null -ne $changedRecord.newRecord) {
+                    if ($null -ne $existing) {
+                        # Another run added it as well: only fill in what that run did not know
+                        Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
+                        Update-ReleaseCoverageFields -record $existing
+                        Clear-StaleDockerfileResults -action $existing
                     }
-                    
-                    $totalUpdates++
-                } else {
-                    Write-Warning "Fork [$($updatedFork.name)] from partial status not found in current status"
+                    elseif ($addNewRecords) {
+                        $mergedStatus.Add($changedRecord.newRecord)
+                        $statusByName[$changedRecord.name] = $changedRecord.newRecord
+                        $addedCount++
+                    }
+                    else {
+                        $notAddedCount++
+                    }
+                }
+                elseif ($null -eq $existing) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted since this run started"
+                    $deletedCount++
+                }
+                elseif (@($changedRecord.baselineFields | Where-Object { $null -eq $existing.PSObject.Properties[$_] }).Count -gt 0) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted and added again since this run started"
+                    $deletedCount++
+                }
+                else {
+                    foreach ($change in $changedRecord.changes) {
+                        Set-StatusFieldChange -record $existing -change $change
+                    }
+                    if (@($changedRecord.changes | Where-Object { $_.path[0] -like 'immutableRelease*' }).Count -gt 0) {
+                        Update-ReleaseCoverageFields -record $existing
+                    }
+                    # The scan and the action type can come from different runs
+                    Clear-StaleDockerfileResults -action $existing
+                }
+
+                if ($null -ne $existing -and $before -cne (ConvertTo-Json -InputObject $existing -Depth 20 -Compress)) {
+                    $updatedCount++
                 }
             }
         }
         catch {
-            Write-Error "Failed to process partial status file [$partialFile]: $($_.Exception.Message)"
+            Write-Error "Failed to process status changes file [$partialFile]: $($_.Exception.Message)"
             continue
         }
     }
-    
-    Write-Message -message "✓ Merged [$(DisplayIntWithDots $totalUpdates)] fork updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks into main status" -logToSummary $true
-    
-    # Convert hashtable back to array
-    return $statusByName.Values
+
+    Write-Message -message "✓ Updated [$(DisplayIntWithDots $updatedCount)] and added [$(DisplayIntWithDots $addedCount)] records. Skipped [$(DisplayIntWithDots $deletedCount)] that were deleted since the run started" -logToSummary $true
+    if ($notAddedCount -gt 0) {
+        Write-Warning "Did not add [$notAddedCount] records that are not in the status file"
+    }
+
+    if ($null -ne $savedCount) {
+        $savedCount.Value = $updatedCount + $addedCount
+    }
+    return , $mergedStatus.ToArray()
+}
+
+<#
+    .SYNOPSIS
+    Applies status changes files to the status file on disk.
+
+    .DESCRIPTION
+    Returns $true when there were changes to save, otherwise $false. Only upload the status file after
+    $true: without changes it is just an older copy of what is in blob storage.
+#>
+function Update-StatusFileWithChanges {
+    Param (
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords
+    )
+
+    $hasChanges = $false
+    foreach ($partialFile in $partialStatusFiles) {
+        if ((Test-Path $partialFile) -and (Read-StatusRecords -filePath $partialFile).Count -gt 0) {
+            $hasChanges = $true
+        }
+    }
+    if (-not $hasChanges) {
+        Write-Message -message "No status changes to save" -logToSummary $true
+        return $false
+    }
+
+    $currentStatus = Read-StatusRecords -filePath $statusFile
+    Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] records" -logToSummary $true
+    $savedCount = 0
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialStatusFiles -addNewRecords:$addNewRecords -savedCount ([ref]$savedCount)
+    if ($savedCount -eq 0) {
+        return $false
+    }
+    SaveStatus -existingForks $mergedStatus
+    return $true
 }
 
 <#

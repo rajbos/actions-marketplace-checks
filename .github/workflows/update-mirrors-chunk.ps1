@@ -6,8 +6,13 @@ Param (
   $access_token_destination = $env:GITHUB_TOKEN,
     [string[]] $appIds = @($env:APP_ID, $env:APP_ID_2, $env:APP_ID_3),
     [string[]] $appPrivateKeys = @($env:APPLICATION_PRIVATE_KEY, $env:APPLICATION_PRIVATE_KEY_2, $env:APPLICATION_PRIVATE_KEY_3),
-  [string] $appOrganization = $env:APP_ORGANIZATION
+  [string] $appOrganization = $env:APP_ORGANIZATION,
+  # Results are saved after the last mirror, so start no new mirror after this. The job limit of 45
+  # minutes leaves room for a mirror that has to wait for a rate limit (at most 20 minutes).
+  [int] $maxRuntimeMinutes = 22
 )
+
+$deadline = (Get-Date).AddMinutes($maxRuntimeMinutes)
 
 . $PSScriptRoot/library.ps1
 
@@ -36,7 +41,8 @@ function UpdateForkedReposChunk {
     Param (
         $existingForks,
         $forkNamesToProcess,
-        [int] $chunkId
+        [int] $chunkId,
+        $deadline
     )
 
     Write-Message -message "# Chunk [$chunkId] - Mirror Sync" -logToSummary $true
@@ -80,6 +86,11 @@ function UpdateForkedReposChunk {
             Write-Warning "Rate limit exceeded with long reset time, stopping chunk processing"
             Write-Message -message "⚠️ Rate limit exceeded - stopping chunk [$chunkId] processing early" -logToSummary $true
             Write-Message -message "Processed [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks before hitting rate limit" -logToSummary $true
+            break
+        }
+
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-Message -message "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results" -logToSummary $true
             break
         }
 
@@ -310,7 +321,7 @@ Write-Message -message "Starting chunk [$chunkId] with [$(DisplayIntWithDots $fo
 
 GetRateLimitInfo -access_token $access_token -access_token_destination $access_token_destination
 
-$result = UpdateForkedReposChunk -existingForks $actions -forkNamesToProcess $forkNames -chunkId $chunkId
+$result = UpdateForkedReposChunk -existingForks $actions -forkNamesToProcess $forkNames -chunkId $chunkId -deadline $deadline
 
 # Save partial status update for this chunk
 Save-PartialStatusUpdate -processedForks $result.processedForks -chunkId $chunkId -outputPath "status-partial-$chunkId.json"

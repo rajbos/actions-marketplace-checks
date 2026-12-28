@@ -1,4 +1,11 @@
 BeforeAll {
+    function Save-TestChanges {
+        param($baseline, $updated, $outputFile)
+        ConvertTo-Json -InputObject @($baseline) -Depth 10 | Out-File "$outputFile.baseline" -Encoding UTF8
+        ConvertTo-Json -InputObject @($updated) -Depth 10 | Out-File "$outputFile.updated" -Encoding UTF8
+        Save-StatusChanges -baselineFile "$outputFile.baseline" -updatedFile "$outputFile.updated" -outputFile $outputFile
+    }
+
     # Set mock tokens to avoid validation errors
     $env:GITHUB_TOKEN = "test_token_mock"
     
@@ -187,8 +194,8 @@ Describe "Parallel Update Functions" {
             $partial1File = Join-Path $script:testDir "status-partial-0.json"
             $partial2File = Join-Path $script:testDir "status-partial-1.json"
             
-            $partial1 | ConvertTo-Json | Out-File $partial1File -Encoding UTF8
-            $partial2 | ConvertTo-Json | Out-File $partial2File -Encoding UTF8
+            Save-TestChanges -baseline $currentStatus -updated $partial1 -outputFile $partial1File
+            Save-TestChanges -baseline $currentStatus -updated $partial2 -outputFile $partial2File
             
             # Merge
             $merged = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles @($partial1File, $partial2File)
@@ -228,7 +235,7 @@ Describe "Parallel Update Functions" {
             )
             
             $partialFile = Join-Path $script:testDir "status-partial-0.json"
-            $partial | ConvertTo-Json | Out-File $partialFile -Encoding UTF8
+            Save-TestChanges -baseline $currentStatus -updated $partial -outputFile $partialFile
             
             $merged = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles @($partialFile)
             
@@ -272,6 +279,9 @@ Describe "Parallel Update Functions" {
                 [PSCustomObject]@{ name = "repo4"; mirrorFound = $true; lastSynced = $null }
             )
             
+            $baselineFile = Join-Path $script:testDir "status-baseline.json"
+            ConvertTo-Json -InputObject $initialStatus | Out-File $baselineFile -Encoding UTF8
+
             # Split into chunks
             $chunks = Split-ForksIntoChunks -existingForks $initialStatus -numberOfChunks 2
             
@@ -299,7 +309,9 @@ Describe "Parallel Update Functions" {
                 # Save partial update
                 $partialFile = Join-Path $script:testDir "status-partial-$chunkId.json"
                 Save-PartialStatusUpdate -processedForks $processedForks -chunkId $chunkId -outputPath $partialFile
-                $partialFiles += $partialFile
+                $changesFile = Join-Path $script:testDir "status-changes-$chunkId.json"
+                Save-StatusChanges -baselineFile $baselineFile -updatedFile $partialFile -outputFile $changesFile
+                $partialFiles += $changesFile
                 
                 $chunkId++
             }
