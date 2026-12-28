@@ -6930,12 +6930,19 @@ function Show-ConsolidatedChunkSummary {
 
 # Fields of the status records that hold one measurement. Their values only make sense together, so
 # they are never merged field by field.
-$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo')
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry')
 
-# Fields of a nested object that come from one response. When one of them changes, all are saved.
+# Fields that come from one response or check, per parent object ('' is the record itself). When one
+# of them changes, all are saved.
 $script:statusFieldGroups = @{
-    repoInfo   = @('archived', 'disabled', 'updated_at', 'etag')
-    actionType = @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated')
+    ''         = @(
+        @('immutableReleasePolicy', 'immutableReleasePolicyReason', 'immutableReleasePolicySource', 'immutableReleasePolicyCheckedAt', 'immutableReleasePolicyChangedAt'),
+        @('immutableReleases', 'immutableReleasesCheckedAt'),
+        @('ossf', 'ossfScore', 'ossfDateLastUpdate'),
+        @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel')
+    )
+    repoInfo   = @(, @('archived', 'disabled', 'updated_at', 'etag'))
+    actionType = @(, @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated'))
 }
 
 # Lists that are only valid together with the ETag of the response they came from
@@ -6964,31 +6971,38 @@ function Test-StatusValueEqual {
 
 <#
     .SYNOPSIS
-    Completes the changes of a nested object with the other fields of the same response.
+    Completes the changes of a record or nested object with the other fields of the same response.
 #>
 function Join-StatusFieldGroup {
     Param (
         $updated,
         [object[]] $changes,
-        [string[]] $parentPath,
-        [int] $knownParents
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
     )
 
-    $group = if ($parentPath.Count -eq 1) { $script:statusFieldGroups[$parentPath[0]] } else { $null }
-    if (@($changes | Where-Object { $_.path[1] -in $group }).Count -eq 0) {
+    if ($parentPath.Count -gt 1) {
         return $changes
     }
 
-    $changes | Where-Object { $_.path[1] -notin $group }
-    foreach ($fieldName in $group) {
-        $path = @($parentPath) + $fieldName
-        if ($null -eq $updated.PSObject.Properties[$fieldName]) {
-            [PSCustomObject]@{ path = $path; removed = $true; fromGroup = $true; knownParents = $knownParents }
+    $depth = $parentPath.Count
+    foreach ($group in $script:statusFieldGroups["$parentPath"]) {
+        if (@($changes | Where-Object { $_.path[$depth] -in $group }).Count -eq 0) {
+            continue
         }
-        else {
-            [PSCustomObject]@{ path = $path; value = $updated.$fieldName; knownParents = $knownParents }
+
+        $changes = @($changes | Where-Object { $_.path[$depth] -notin $group })
+        foreach ($fieldName in $group) {
+            $path = @($parentPath) + $fieldName
+            if ($null -eq $updated.PSObject.Properties[$fieldName]) {
+                $changes += [PSCustomObject]@{ path = $path; removed = $true; fromGroup = $true; knownParents = $knownParents }
+            }
+            else {
+                $changes += [PSCustomObject]@{ path = $path; value = $updated.$fieldName; knownParents = $knownParents }
+            }
         }
     }
+    return $changes
 }
 
 <#
@@ -7141,6 +7155,7 @@ function Save-StatusChanges {
         }
         elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
             $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
+            $changes = @(Join-StatusFieldGroup -updated $record -changes $changes)
             $changes = @(Join-StatusListEtags -baseline $baseline -updated $record -changes $changes)
             if ($changes.Count -gt 0) {
                 $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes; baselineFields = @($baseline.PSObject.Properties.Name) })
@@ -7247,9 +7262,11 @@ function Add-MissingStatusFields {
     )
 
     # Fields of one response have to come from the same run
-    $skippedFields = @($script:statusFieldGroups[$parentName])
-    if (@($skippedFields | Where-Object { $null -ne $_ -and $null -ne $target.$_ }).Count -eq 0) {
-        $skippedFields = @()
+    $skippedFields = @()
+    foreach ($group in $script:statusFieldGroups[$parentName]) {
+        if (@($group | Where-Object { $null -ne $target.$_ }).Count -gt 0) {
+            $skippedFields += $group
+        }
     }
 
     # And so do a list and its ETag

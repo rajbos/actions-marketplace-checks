@@ -257,6 +257,51 @@ Describe "Saving only what a run changed" {
         (Get-Record 'a')."$($list)Etag" | Should -Be 'e2'
     }
 
+    It "Should save the release policy, its reason and its dates as one result" {
+        $policy = { param($status, $reason, $checked) @{ name = 'a'; immutableReleasePolicy = $status; immutableReleasePolicyReason = $reason; immutableReleasePolicySource = 's'; immutableReleasePolicyCheckedAt = $checked; immutableReleasePolicyChangedAt = 'd0' } }
+
+        Invoke-SaveFlow -baseline (& $policy 'enabled' $null 'd1') -updated (& $policy 'enabled' $null 'd3') -current (& $policy 'unknown' 'api_error' 'd2')
+
+        $record = Get-Record 'a'
+        $record.immutableReleasePolicy | Should -Be 'enabled'
+        $record.immutableReleasePolicyReason | Should -BeNullOrEmpty
+        $record.immutableReleasePolicyCheckedAt | Should -Be 'd3'
+        $record.immutableReleaseSummary | Should -BeLike 'Enabled;*'
+    }
+
+    It "Should not add the failure reason of one run to the policy of another for a new record" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -addNewRecords `
+            -updated @(@{ name = 'a' }, @{ name = 'new'; immutableReleasePolicy = 'unknown'; immutableReleasePolicyReason = 'api_error'; ossf = $true; ossfScore = 5 }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; immutableReleasePolicy = 'enabled'; immutableReleasePolicyReason = $null })
+
+        $record = Get-Record 'new'
+        $record.immutableReleasePolicy | Should -Be 'enabled'
+        $record.immutableReleasePolicyReason | Should -BeNullOrEmpty
+        $record.ossfScore | Should -Be 5 -Because 'only one run knew the score'
+    }
+
+    It "Should save <field> as one result" -ForEach @(@{ field = 'immutableReleases' }, @{ field = 'actionDefinitionRetry' }) {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; $field = @{ x = 1; y = 1 } } `
+            -updated @{ name = 'a'; $field = @{ x = 2; y = 1 } } `
+            -current @{ name = 'a'; $field = @{ x = 1; y = 3 } }
+
+        (Get-Record 'a').$field.x | Should -Be 2
+        (Get-Record 'a').$field.y | Should -Be 1
+    }
+
+    It "Should not touch other groups when nothing in them changed" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; v = 1; ossfScore = 1; ossfDateLastUpdate = 'd1'; immutableReleases = @{ enabled = $false } } `
+            -updated @{ name = 'a'; v = 2; ossfScore = 1; ossfDateLastUpdate = 'd1'; immutableReleases = @{ enabled = $false } } `
+            -current @{ name = 'a'; v = 1; ossfScore = 9; ossfDateLastUpdate = 'd2'; immutableReleases = @{ enabled = $true } }
+
+        $record = Get-Record 'a'
+        $record.v | Should -Be 2
+        $record.ossfScore | Should -Be 9
+        $record.immutableReleases.enabled | Should -BeTrue
+    }
+
     It "Should not bring back part of an object that another run removed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; v = 1; repoInfo = @{ archived = $false; extra = @{ x = 1; y = 1 } } } `
