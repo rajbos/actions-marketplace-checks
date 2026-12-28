@@ -168,6 +168,23 @@ Describe "Creating a requested mirror" {
         $missing.counts.gaveUp | Should -Be 1
     }
 
+    It "Should not mark a mirror as present when the first sync fails" {
+        $action.mirrorFound = $null
+        Mock SyncMirrorWithUpstream { @{ success = $false; error_type = 'auth_error'; message = 'failed' } }
+        Add-MirrorRequest -action $action
+        UpdateForkedReposChunk -existingForks @($action) -forkNamesToProcess @('o_repo') -chunkId 0 | Out-Null
+        $action.mirrorFound | Should -BeFalse
+        $action.mirrorFound | Should -Not -BeNullOrEmpty
+    }
+
+    It "Should not count a stop for the rate limit as a failed attempt" {
+        Mock SyncMirrorWithUpstream { $global:RateLimitExceeded = $true; @{ success = $false; error_type = 'mirror_not_found'; message = 'failed' } }
+        Add-MirrorRequest -action $action
+        UpdateForkedReposChunk -existingForks @($action) -forkNamesToProcess @('o_repo') -chunkId 0 | Out-Null
+        $action.mirrorRequestedAt | Should -Not -BeNullOrEmpty
+        $action.mirrorRequestFailures | Should -BeNullOrEmpty
+    }
+
     It "Should not count a missing upstream as a failed attempt" {
         Mock SyncMirrorWithUpstream { @{ success = $false; error_type = 'upstream_not_found'; message = 'failed' } }
         Add-MirrorRequest -action $action
@@ -193,7 +210,11 @@ function GetRateLimitInfo { }
 
         function Invoke-Script {
             Param ([string] $arguments)
-            $records = @(1..6 | ForEach-Object { New-Record "o_new$_" }) + (New-Record 'o_waiting' @{ mirrorRequestedAt = '2026-12-28T00:00:00Z' })
+            $records = @(1..6 | ForEach-Object { New-Record "o_new$_" }) + @(
+                New-Record 'o_waiting' @{ mirrorRequestedAt = '2026-12-28T00:00:00Z' }
+                New-Record 'o_retry' @{ mirrorRequestedAt = '2026-12-28T00:00:00Z'; mirrorRequestFailures = 1 }
+                New-Record 'o_rechecked' @{ mirrorRequestedAt = '2026-12-28T00:00:00Z'; mirrorFound = $true }
+            )
             ConvertTo-Json $records | Set-Content "$folder/status.json"
             $env:GITHUB_STEP_SUMMARY = "$folder/summary.md"
             $output = pwsh -NoProfile -Command "& '$folder/request-missing-mirrors.ps1' -access_token t $arguments; exit `$LASTEXITCODE" 2>&1
@@ -205,13 +226,13 @@ function GetRateLimitInfo { }
     AfterAll { $env:GITHUB_STEP_SUMMARY = $oldSummary }
 
     It "Should change nothing in a dry run" {
-        @(Invoke-Script | Where-Object { $_.mirrorRequestedAt }).name | Should -Be 'o_waiting'
-        Get-Content "$folder/summary.md" -Raw | Should -BeLike '*Mirror would be requested (limit: 399) | 6 |*'
+        @(Invoke-Script | Where-Object { $_.mirrorRequestedAt }).name | Should -Be @('o_waiting', 'o_retry', 'o_rechecked')
+        Get-Content "$folder/summary.md" -Raw | Should -BeLike '*Mirror would be requested (limit: 397) | 6 |*'
     }
 
     It "Should fill the queue up to its limit" {
-        $records = Invoke-Script '-dryRun $false -maxWaitingMirrors 4'
-        @($records | Where-Object { $_.mirrorRequestedAt }).name | Should -Be @('o_new1', 'o_new2', 'o_new3', 'o_waiting')
+        $records = Invoke-Script '-dryRun $false -maxWaitingMirrors 5'
+        @($records | Where-Object { $_.mirrorRequestedAt }).name | Should -Be @('o_new1', 'o_new2', 'o_waiting', 'o_retry', 'o_rechecked')
     }
 }
 

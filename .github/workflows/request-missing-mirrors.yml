@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       numberOfMirrors:
-        description: 'Number of mirrors to request (at most 400 can be waiting)'
+        description: 'Number of mirrors to request (fewer when mirrors are already waiting, none from 400)'
         required: false
         default: '400'
       dryRun:

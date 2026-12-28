@@ -2300,8 +2300,8 @@ function Add-MirrorRequest {
     Asks Update Mirrors to create the mirror of a repo.
     .DESCRIPTION
     Without mirrorFound no workflow selects the repo, and with the old sync results a deleted mirror
-    counts as up to date. mirrorRequestedAt makes Update Mirrors select it. mirrorFound stays as it is
-    until the mirror is there, or Analyze would look for it too early.
+    counts as up to date. mirrorRequestedAt makes Update Mirrors select it. mirrorFound does not become
+    true until the mirror is there, or Analyze would look for it too early.
     #>
     Param (
         $action
@@ -2311,6 +2311,10 @@ function Add-MirrorRequest {
         if ($null -ne $action.$field) {
             $action.$field = $null
         }
+    }
+    if ($null -eq $action.mirrorFound) {
+        # Update Mirrors reads a missing value as true
+        Set-ActionField -action $action -name "mirrorFound" -value $false
     }
     Set-ActionField -action $action -name "mirrorRequestedAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
     Set-ActionField -action $action -name "mirrorRequestFailures" -value $null

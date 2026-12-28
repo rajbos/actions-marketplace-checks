@@ -2,7 +2,8 @@ Param (
     # Mirrors to request in this run
     [int] $maxNewRequests = 400,
     # Request no more when this many mirrors are waiting, also those requested by upstream-recheck.ps1.
-    # Update Mirrors runs about 24 times a day and creates at most 40 of them per run.
+    # That script has no such limit, so more can be waiting. Then this one requests none until there is
+    # room. The hard limit is in Update Mirrors: 40 per run, about 24 runs a day.
     [int] $maxWaitingMirrors = 400,
     [int] $maxLookups = 1000,
     # Look up a repo that was renamed or not found only once in this period
@@ -137,8 +138,8 @@ Test-AccessTokens -accessToken $access_token -numberOfReposToDo $maxNewRequests
 
 $existingForks = Read-StatusRecords -filePath $statusFile
 $missing = Get-MissingMirrors -existingForks $existingForks -recheckAfterDays $recheckAfterDays
-# This includes the requests of upstream-recheck.ps1
-$waiting = $missing.counts.waiting
+# Everything that Update Mirrors can pick up: also failed attempts, and the requests of upstream-recheck.ps1
+$waiting = @($existingForks | Where-Object { $null -ne $_.mirrorRequestedAt -and $_.upstreamAvailable -ne $false }).Count
 $maxRequests = [Math]::Max(0, [Math]::Min($maxNewRequests, $maxWaitingMirrors - $waiting))
 Write-Host "Found [$($missing.due.Count)] repos to request a mirror for and [$waiting] waiting, requesting up to [$maxRequests]. Dry run: [$dryRun]"
 
@@ -153,7 +154,7 @@ $left = $missing.due.Count - $counts.lookedUp + $counts.unknown
     "| Before this run | Count |"
     "|--------|------:|"
     "| Upstream exists, no mirror | $(DisplayIntWithDots $missing.counts.total) |"
-    "| → Waiting for Update Mirrors | $(DisplayIntWithDots $waiting) |"
+    "| → Waiting for a first attempt | $(DisplayIntWithDots $missing.counts.waiting) |"
     "| → Failed, will be tried again | $(DisplayIntWithDots $missing.counts.retrying) |"
     "| → Given up after $script:MirrorRequestAttempts attempts | $(DisplayIntWithDots $missing.counts.gaveUp) |"
     "| → Renamed or not found in the last $recheckAfterDays days | $(DisplayIntWithDots $missing.counts.checkedRecently) |"

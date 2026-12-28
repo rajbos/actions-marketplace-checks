@@ -224,8 +224,8 @@ function UpdateForkedRepos {
             }
             
             # Every failure counts, or a request that keeps failing would stay forever. A missing upstream
-            # has its own counter.
-            if ($errorType -ne "upstream_not_found") {
+            # has its own counter, and stopping for a rate limit says nothing about the mirror.
+            if ($errorType -ne "upstream_not_found" -and -not (Test-RateLimitExceeded)) {
                 Add-MirrorRequestFailure -action $existingFork
             }
 
