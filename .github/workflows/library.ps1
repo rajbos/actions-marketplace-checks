@@ -1143,7 +1143,9 @@ function ApiCall {
         # opt in keep getting the raw response body exactly as before. When opted in,
         # both the success and 304 paths return a hashtable: @{ NotModified; ETag; Data }
         [string] $etag = $null,
-        [bool] $returnETag = $false
+        [bool] $returnETag = $false,
+        # Redirects followed so far. Separate from $retryCount, so a redirect does not use up a retry.
+        [int] $redirectCount = 0
     )
     
     # Use the script-scoped HashSet to track tried apps across all API calls
@@ -1223,6 +1225,9 @@ function ApiCall {
             $url = "https://api.github.com/"+$url
         }
     }
+    # PowerShell drops the login when it follows a redirect, and GitHub answers a renamed repo with one. The
+    # request then counts for the limit of 60 an hour without a login, so redirects are followed below.
+    $maxRedirects = if ($method -eq "GET" -and $url.StartsWith('https://api.github.com/')) { 0 } else { 5 }
     try
     {
         # Always pass timeouts: PowerShell waits forever by default, so one stalled connection
@@ -1230,7 +1235,7 @@ function ApiCall {
         # response headers, OperationTimeoutSeconds a response body that stops arriving.
         #$response = Invoke-RestMethod -Method $method -Uri $url -Headers $headers -Body $body -ContentType 'application/json'
         if ($method -eq "GET" -or $method -eq "DELETE") {
-            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
+            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -MaximumRedirection $maxRedirects -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
         }
         else {
             $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -Body $body -ContentType 'application/json' -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
@@ -1572,6 +1577,15 @@ function ApiCall {
         if ($returnETag -and $caughtStatusCode -eq 304) {
             Write-Debug "ApiCall received 304 Not Modified for [$url] - resource unchanged, not counted against rate limit"
             return @{ NotModified = $true; ETag = $etag; Data = $null }
+        }
+
+        # Never send the token to another host
+        if ($maxRedirects -eq 0 -and $caughtStatusCode -in 301, 302, 307, 308 -and $redirectCount -lt 5) {
+            $location = "$($_.Exception.Response.Headers.Location)"
+            if ($location.StartsWith('https://api.github.com/')) {
+                Write-Debug "ApiCall follows the redirect from [$url] to [$location]"
+                return ApiCall -method $method -url $location -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount $retryCount -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag -redirectCount ($redirectCount + 1)
+            }
         }
 
         # Timeouts are logged even when hideFailedCall is set, otherwise a slow API looks like a hang.

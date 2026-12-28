@@ -131,7 +131,7 @@ Write-Message -message "" -logToSummary $true
 Write-Message -message "| Result | Count |" -logToSummary $true
 Write-Message -message "|--------|------:|" -logToSummary $true
 Write-Message -message "| Still exists | $(DisplayIntWithDots $counts.available) |" -logToSummary $true
-Write-Message -message "| → Of these, without a mirror | $(DisplayIntWithDots $counts.withoutMirror) |" -logToSummary $true
+Write-Message -message "| → Of these, known to have no mirror | $(DisplayIntWithDots $counts.withoutMirror) |" -logToSummary $true
 Write-Message -message "| Renamed or moved (not changed) | $(DisplayIntWithDots $counts.renamed) |" -logToSummary $true
 Write-Message -message "| Gone or blocked | $(DisplayIntWithDots $counts.gone) |" -logToSummary $true
 Write-Message -message "| No clear answer (not changed) | $(DisplayIntWithDots $counts.unknown) |" -logToSummary $true
