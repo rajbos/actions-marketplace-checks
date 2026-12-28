@@ -74,6 +74,8 @@ jobs:
             Write-Error "Failed to download status.json from blob storage"
             exit 1
           }
+          # Starting point for finding out what this job changed
+          Copy-Item status.json status-baseline.json
 
       - shell: pwsh
         name: Refresh the stalest tagInfo/releaseInfo entries
@@ -85,12 +87,21 @@ jobs:
           . "${{ github.workspace }}/.github/workflows/library.ps1"
           & "${{ github.workspace }}/.github/workflows/releaseInfo-refresh.ps1" -numberOfReposToDo ${{ env.numberOfReposToDo }}
 
-      - name: Upload updated status.json as artifact
+      # Hand over only what this job changed. Its full copy is outdated by the time it is saved and
+      # would undo what other workflows saved in the meantime.
+      - name: Collect the status changes
+        if: always()
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+
+      - name: Upload the status changes as artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: status-updated
-          path: status.json
+          name: status-changes
+          path: status-changes.json
           retention-days: 1
 
   upload-changes:
@@ -119,13 +130,14 @@ jobs:
             exit 1
           }
 
-      - name: Download updated status from previous job
+      - name: Download the status changes from previous job
         uses: actions/download-artifact@v8
         with:
-          name: status-updated
+          name: status-changes
           path: updated-data/
 
       - name: Merge changes from processing job
+        id: merge
         shell: pwsh
         run: |
           . ./.github/workflows/library.ps1
@@ -133,69 +145,14 @@ jobs:
           Write-Message -message "# Consolidating Release/Tag Info Refresh Changes" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          try {
-              $jsonContent = Get-Content status.json -Raw
-              $jsonContent = $jsonContent -replace '^\uFEFF', ''  # Remove UTF-8 BOM (Unicode)
-              $currentStatus = $jsonContent | ConvertFrom-Json
-          } catch {
-              Write-Error "Failed to parse current status.json: $($_.Exception.Message)"
-              exit 1
-          }
-
-          Write-Message -message "Loaded current status from blob storage with [$(DisplayIntWithDots $currentStatus.Count)] forks" -logToSummary $true
-
-          $updatedStatusFile = "updated-data/status.json"
-          if (Test-Path $updatedStatusFile) {
-              try {
-                  $updatedContent = Get-Content $updatedStatusFile -Raw
-                  $updatedContent = $updatedContent -replace '^\uFEFF', ''  # Remove UTF-8 BOM (Unicode)
-                  $updatedStatus = $updatedContent | ConvertFrom-Json
-                  Write-Message -message "Loaded updated status from processing job with [$(DisplayIntWithDots $updatedStatus.Count)] forks" -logToSummary $true
-              } catch {
-                  Write-Error "Failed to parse updated status.json: $($_.Exception.Message)"
-                  exit 1
-              }
-
-              $statusByName = @{}
-              foreach ($item in $currentStatus) {
-                  $statusByName[$item.name] = $item
-              }
-
-              $mergeCount = 0
-              foreach ($updatedFork in $updatedStatus) {
-                  if ($statusByName.ContainsKey($updatedFork.name)) {
-                      $existing = $statusByName[$updatedFork.name]
-                      foreach ($prop in $updatedFork.PSObject.Properties) {
-                          $propName = $prop.Name
-                          $propValue = $prop.Value
-                          $existingProp = $existing.PSObject.Properties[$propName]
-                          if ($existingProp) {
-                              $existingProp.Value = $propValue
-                          } else {
-                              $existing | Add-Member -Name $propName -Value $propValue -MemberType NoteProperty -Force
-                          }
-                      }
-                      $mergeCount++
-                  } else {
-                      $statusByName[$updatedFork.name] = $updatedFork
-                      $mergeCount++
-                  }
-              }
-
-              Write-Message -message "Merged [$(DisplayIntWithDots $mergeCount)] fork updates into current status" -logToSummary $true
-
-              $mergedStatus = $statusByName.Values
-              Write-Message -message "Saving merged status with [$(DisplayIntWithDots $mergedStatus.Count)] forks" -logToSummary $true
-              SaveStatus -existingForks $mergedStatus
-          } else {
-              Write-Message -message "No updated status.json found from processing job" -logToSummary $true
-          }
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles "updated-data/status-changes.json" -addNewRecords
+          "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           Write-Message -message "" -logToSummary $true
           Write-Message -message "✓ Consolidation complete" -logToSummary $true
 
       - name: Upload status.json to blob storage
-        if: always()
+        if: always() && steps.merge.outputs.has-changes == 'true'
         shell: pwsh
         env:
           BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"

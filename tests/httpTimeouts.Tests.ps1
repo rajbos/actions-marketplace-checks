@@ -154,11 +154,56 @@ Describe "GetForkedActionRepos repo lookups" {
         $script:deadlines | ForEach-Object { $_ | Should -BeGreaterThan ([DateTime]::UtcNow.AddMinutes(4)) }
     }
 
+    It "makes no lookups with -skipRepoLookups but still names and adds the other actions" {
+        $actions += [PSCustomObject]@{ Url = "https://github.com/marketplace/actions/new"; Publisher = "new"; RepoUrl = "new/repo"; Verified = $true }
+        ($status, $null) = GetForkedActionRepos -actions $actions -access_token "test" -skipRepoLookups
+
+        Should -Invoke ApiCall -Times 0 -Exactly
+        Should -Invoke Write-Warning -Times 0 -Exactly
+        $status.name | Sort-Object | Should -Be @("known_repo", "new_repo")
+        ($status | Where-Object { $_.name -eq "known_repo" }).verified | Should -BeTrue
+    }
+
     It "stops looking up once the rate limit is exceeded" {
         Mock ApiCall { $global:RateLimitExceeded = $true; return $null }
         $null = GetForkedActionRepos -actions $actions -access_token "test"
 
         Should -Invoke ApiCall -Times 1 -Exactly
         $actions[2].name | Should -Be "known_repo"
+    }
+}
+
+Describe "Run in repoInfo.ps1 only does repo lookups when it is not chunked" {
+    BeforeAll {
+        # repoInfo.ps1 calls Run at its top level, so load only the function definitions
+        $path = Resolve-Path (Join-Path $PSScriptRoot "../.github/workflows/repoInfo.ps1")
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
+            ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+    }
+
+    BeforeEach {
+        $numberOfReposToDo = 10
+        Mock Write-Host { }
+        Mock FilterInvalidMarketplaceLinks { $actions }
+        Mock GetRateLimitInfo { }
+        Mock GetForkedActionRepos { return (@([PSCustomObject]@{ name = "a_b" }), @()) }
+        Mock Get-PrioritizedReposToProcess { @([PSCustomObject]@{ name = "a_b" }) }
+        Mock GetInfo { $existingForks }
+        Mock Remove-StaleContainerScans { }
+        Mock SaveStatus { }
+        Mock GetMoreInfo { return (@(), $existingForks) }
+    }
+
+    It "skips the lookups: [<skips>] with filter [<filter>]" -ForEach @(
+        @{ filter = @("a_b"); skips = $true }
+        @{ filter = $null; skips = $false }
+        @{ filter = @(); skips = $false }
+    ) {
+        Run -actions @() -accessToken "test" -accessTokenDestination "test" -filterActionNames $filter
+
+        Should -Invoke GetForkedActionRepos -Times 1 -Exactly -ParameterFilter { [bool]$skipRepoLookups -eq $skips }
+        Should -Invoke Get-PrioritizedReposToProcess -Times ([int](-not $skips)) -Exactly
+        Should -Invoke GetInfo -Times 1 -Exactly -ParameterFilter { $filterActionNames -contains "a_b" }
     }
 }
