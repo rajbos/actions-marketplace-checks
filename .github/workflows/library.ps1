@@ -4181,8 +4181,29 @@ function Test-ImmutableReleasesNeedsRefresh {
     }
 }
 
+function Test-DependentsRetryDue {
+    Param ( $action )
+
+    $retry = $action.dependentsRetry
+    if ($null -eq $retry) {
+        return $true
+    }
+    # A 404 rarely goes away. Other failures, such as a timeout, are more likely to be temporary.
+    $waitDays = if ($retry.statusCode -eq 404) { 30 } else { 7 }
+    try {
+        return ([datetime]::UtcNow - ([datetime]$retry.lastAttempt).ToUniversalTime()).TotalDays -ge $waitDays
+    }
+    catch {
+        return $true
+    }
+}
+
 function Get-DependentsRefreshPriority {
     Param ( $action )
+
+    if (-not (Test-DependentsRetryDue -action $action)) {
+        return 0
+    }
 
     if ($null -eq $action.dependents -or
         "$($action.dependents.dependents)" -notmatch '^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$' -or
@@ -4262,19 +4283,31 @@ function Get-RepoPriorityScore {
 
     $score = 0
 
-    # Critical missing fields (highest priority)
+    # Only score what processing the repo can fix. Otherwise repos that no longer exist keep the
+    # highest scores forever, and the others never get their turn.
     $hasOwner = Get-Member -inputobject $action -name "owner" -Membertype Properties
-    if (!$hasOwner) {
+    $hasMirrorFound = Get-Member -inputobject $action -name "mirrorFound" -Membertype Properties
+    # GetInfo fills in a missing mirrorFound, but never changes a stored false
+    $mirrorMissing = $hasMirrorFound -and !$action.mirrorFound
+    # GetInfo skips repos without an owner and a mirror
+    $getInfoRuns = $hasOwner -or !$mirrorMissing
+    # GetMoreInfo skips repos without a known upstream
+    $getMoreInfoRuns = [bool]$action.upstreamFound
+
+    # Critical missing fields (highest priority)
+    if (!$hasOwner -and $getInfoRuns) {
         $score += 100
     }
 
-    $hasMirrorFound = Get-Member -inputobject $action -name "mirrorFound" -Membertype Properties
-    if (!$hasMirrorFound -or !$action.mirrorFound) {
+    if (!$hasMirrorFound) {
         $score += 90
     }
 
     $hasActionType = Get-Member -inputobject $action -name "actionType" -Membertype Properties
-    if ((!$hasActionType -or ($null -eq $action.actionType.actionType)) -and
+    if ($mirrorMissing) {
+        # The action definition is only read for repos with a mirror
+    }
+    elseif ((!$hasActionType -or ($null -eq $action.actionType.actionType)) -and
         ($null -eq $action.actionDefinitionRetry -or (Test-ActionDefinitionRetryDue -action $action))) {
         $score += 80
     }
@@ -4284,7 +4317,10 @@ function Get-RepoPriorityScore {
 
     # Important fields (medium priority)
     $hasRepoInfo = Get-Member -inputobject $action -name "repoInfo" -Membertype Properties
-    if (!$hasRepoInfo -or ($null -eq $action.repoInfo.updated_at)) {
+    if (!$getMoreInfoRuns) {
+        # Nothing refreshes repoInfo
+    }
+    elseif (!$hasRepoInfo -or ($null -eq $action.repoInfo.updated_at)) {
         $score += 50
     }
     elseif ($action.repoInfo) {
@@ -4303,15 +4339,17 @@ function Get-RepoPriorityScore {
     }
 
     $hasRepoSize = Get-Member -inputobject $action -name "repoSize" -Membertype Properties
-    if (!$hasRepoSize) {
+    if (!$hasRepoSize -and $getInfoRuns) {
         $score += 40
     }
 
-    $score += Get-DependentsRefreshPriority -action $action
+    if ($getInfoRuns) {
+        $score += Get-DependentsRefreshPriority -action $action
+    }
 
     # Stale data checks (lower priority)
     $hasFundingInfo = Get-Member -inputobject $action -name "fundingInfo" -Membertype Properties
-    if ($hasFundingInfo -and $action.fundingInfo.lastChecked) {
+    if ($getMoreInfoRuns -and $getInfoRuns -and $hasFundingInfo -and $action.fundingInfo.lastChecked) {
         $daysSinceLastCheck = ((Get-Date) - $action.fundingInfo.lastChecked).Days
         if ($daysSinceLastCheck -gt 30) {
             $score += 10
@@ -4320,7 +4358,7 @@ function Get-RepoPriorityScore {
 
     $hasTagInfoCheckedAt = Get-Member -inputobject $action -name "tagInfoCheckedAt" -Membertype Properties
     $hasTagInfo = Get-Member -inputobject $action -name "tagInfo" -Membertype Properties
-    if ($hasTagInfo -and $action.tagInfo) {
+    if ($getMoreInfoRuns -and $hasTagInfo -and $action.tagInfo) {
         if (!$hasTagInfoCheckedAt -or !$action.tagInfoCheckedAt) {
             $score += 15
         } else {
@@ -4333,7 +4371,7 @@ function Get-RepoPriorityScore {
 
     $hasReleaseInfoCheckedAt = Get-Member -inputobject $action -name "releaseInfoCheckedAt" -Membertype Properties
     $hasReleaseInfo = Get-Member -inputobject $action -name "releaseInfo" -Membertype Properties
-    if ($hasReleaseInfo -and $action.releaseInfo) {
+    if ($getMoreInfoRuns -and $hasReleaseInfo -and $action.releaseInfo) {
         if (!$hasReleaseInfoCheckedAt -or !$action.releaseInfoCheckedAt) {
             $score += 15
         } else {
@@ -4351,7 +4389,10 @@ function Get-RepoPriorityScore {
     # new repos get collected) or the last check is stale/unparsable.
     $hasImmutableReleasePolicy = Get-Member -inputobject $action -name "immutableReleasePolicy" -Membertype Properties
     $hasImmutableReleasePolicyCheckedAt = Get-Member -inputobject $action -name "immutableReleasePolicyCheckedAt" -Membertype Properties
-    if (!$hasImmutableReleasePolicy -or !$hasImmutableReleasePolicyCheckedAt -or ($null -eq $action.immutableReleasePolicyCheckedAt)) {
+    if (!$getInfoRuns) {
+        # Nothing refreshes the policy
+    }
+    elseif (!$hasImmutableReleasePolicy -or !$hasImmutableReleasePolicyCheckedAt -or ($null -eq $action.immutableReleasePolicyCheckedAt)) {
         $score += 20
     }
     else {
@@ -4368,7 +4409,7 @@ function Get-RepoPriorityScore {
     # data does not go stale forever after the first successful fetch. Scored whenever
     # the field is missing entirely (so new repos get collected) or the last check is
     # stale/unparsable.
-    if (Test-ImmutableReleasesNeedsRefresh -action $action) {
+    if ($getMoreInfoRuns -and (Test-ImmutableReleasesNeedsRefresh -action $action)) {
         $score += 20
     }
 
@@ -4380,7 +4421,10 @@ function Get-RepoPriorityScore {
     # we re-scan the upstream releases list for newly-published/removed releases - it
     # never rewrites an already-recorded observation (see Merge-ImmutableReleaseObservations).
     $hasImmutableReleaseObservationsCheckedAt = Get-Member -inputobject $action -name "immutableReleaseObservationsCheckedAt" -Membertype Properties
-    if (!$hasImmutableReleaseObservationsCheckedAt -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
+    if (!$getMoreInfoRuns -or !$getInfoRuns) {
+        # A failed check is not stored, so without an upstream this would never be done
+    }
+    elseif (!$hasImmutableReleaseObservationsCheckedAt -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
         $score += 15
     }
     else {
@@ -4412,7 +4456,7 @@ function Get-RepoPriorityScore {
     # non-null here would leave that repo unscored and therefore never
     # selected to receive that backfill at all.
     $hasImmutableReleaseObservationsForCoverageGap = Get-Member -inputobject $action -name "immutableReleaseObservations" -Membertype Properties
-    if ($hasImmutableReleaseObservationsForCoverageGap) {
+    if ($getInfoRuns -and $hasImmutableReleaseObservationsForCoverageGap) {
         $hasImmutableReleaseCoverageForGap = Get-Member -inputobject $action -name "immutableReleaseCoverage" -Membertype Properties
         if (!$hasImmutableReleaseCoverageForGap -or ($null -eq $action.immutableReleaseCoverage)) {
             $score += 15
@@ -4430,8 +4474,9 @@ function Get-RepoPriorityScore {
     # composing it needs no API call at all once selected.
     $hasImmutableReleasePolicyForSummaryGap = Get-Member -inputobject $action -name "immutableReleasePolicy" -Membertype Properties
     $hasImmutableReleaseCoverageForSummaryGap = Get-Member -inputobject $action -name "immutableReleaseCoverage" -Membertype Properties
-    if (($hasImmutableReleasePolicyForSummaryGap -and ($null -ne $action.immutableReleasePolicy)) -or
-        ($hasImmutableReleaseCoverageForSummaryGap -and ($null -ne $action.immutableReleaseCoverage))) {
+    if ($getInfoRuns -and
+        (($hasImmutableReleasePolicyForSummaryGap -and ($null -ne $action.immutableReleasePolicy)) -or
+        ($hasImmutableReleaseCoverageForSummaryGap -and ($null -ne $action.immutableReleaseCoverage)))) {
         $hasImmutableReleaseSummaryForGap = Get-Member -inputobject $action -name "immutableReleaseSummary" -Membertype Properties
         if (!$hasImmutableReleaseSummaryForGap -or ($null -eq $action.immutableReleaseSummary)) {
             $score += 15
@@ -4446,7 +4491,7 @@ function Get-RepoPriorityScore {
     # needsContainerScan gate - non-Dockerfile actions are never container-scanned and must
     # not be scored. Uses ConvertTo-SafeUtcDateTime + TotalDays and the same 7-day threshold
     # as GetMoreInfo so the timezone/off-by-one bug fixed in #258/#260 is not reintroduced.
-    if ($hasActionType -and $action.actionType -and $action.actionType.actionDockerType -eq "Dockerfile") {
+    if ($getMoreInfoRuns -and $hasActionType -and $action.actionType -and $action.actionType.actionDockerType -eq "Dockerfile") {
         $hasContainerScan = Get-Member -inputobject $action.actionType -name "containerScan" -Membertype Properties
         if (!$hasContainerScan -or ($null -eq $action.actionType.containerScan)) {
             $score += 25
@@ -6972,7 +7017,7 @@ function Show-ConsolidatedChunkSummary {
 
 # Fields of the status records that hold one measurement. Their values only make sense together, so
 # they are never merged field by field.
-$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation')
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'dependentsRetry', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation')
 
 # Fields that come from one response or check, per parent object ('' is the record itself). When one
 # of them changes, all are saved.

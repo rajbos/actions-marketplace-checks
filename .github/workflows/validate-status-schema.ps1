@@ -91,6 +91,7 @@ class StatusJsonSchema {
     
     # Dependents information (optional)
     [object] $dependents  # Hashtable with dependentsLastUpdated, dependents
+    [object] $dependentsRetry  # Last failed dependents lookup: lastAttempt, statusCode (null after a successful lookup)
     
     # Verification status (typically present)
     [object] $verified  # Can be boolean or null

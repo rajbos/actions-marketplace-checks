@@ -180,7 +180,7 @@ jobs:
           # just the container-scan backlog.
           # Candidates are filtered on mirrorFound, not forkFound. Split-ForksIntoChunks and
           # CheckForInfoUpdateNeeded both refuse to do anything for a repo without a mirror, while
-          # Get-RepoPriorityScore *adds 90 points* when mirrorFound is missing or false. Selecting on
+          # Get-RepoPriorityScore *adds 90 points* when mirrorFound is missing. Selecting on
           # forkFound therefore filled the top-600 with exactly the repos the splitter then discarded,
           # so every run produced zero chunks (see run 35535875988: "Prioritized top [600] repos" is
           # immediately followed by "No forks to process (all have mirrorFound = false)").

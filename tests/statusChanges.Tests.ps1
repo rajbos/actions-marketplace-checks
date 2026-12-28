@@ -280,7 +280,7 @@ Describe "Saving only what a run changed" {
         $record.ossfScore | Should -Be 5 -Because 'only one run knew the score'
     }
 
-    It "Should save <field> as one result" -ForEach @(@{ field = 'immutableReleases' }, @{ field = 'actionDefinitionRetry' }) {
+    It "Should save <field> as one result" -ForEach @(@{ field = 'immutableReleases' }, @{ field = 'actionDefinitionRetry' }, @{ field = 'dependentsRetry' }) {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; $field = @{ x = 1; y = 1 } } `
             -updated @{ name = 'a'; $field = @{ x = 2; y = 1 } } `
