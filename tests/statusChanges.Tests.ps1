@@ -316,12 +316,32 @@ Describe "Saving only what a run changed" {
         @{ parent = 'repoInfo'; first = 'latest_tag_name'; second = 'latest_tag_at'; old = '2026-01-01T00:00:00Z'; new = '2026-02-02T00:00:00Z' }
         @{ parent = 'actionType'; first = 'dockerBaseImage'; second = 'dockerfileHasCustomCode'; old = $false; new = $true }
     ) {
-        $record = { param($x, $y) @{ name = 'a'; $parent = @{ $first = $x; $second = $y } } }
+        $record = { param($x, $y) @{ name = 'a'; $parent = @{ $first = $x; $second = $y; actionDockerType = 'Dockerfile' } } }
 
         Invoke-SaveFlow -baseline (& $record 'x1' $old) -updated (& $record 'x3' $old) -current (& $record 'x2' $new)
 
         (Get-Record 'a').$parent.$first | Should -Be 'x3'
         (Get-Record 'a').$parent.$second | Should -Be ('[{0}]' -f (ConvertTo-Json $old) | ConvertFrom-Json)[0]
+    }
+
+    It "Should clear Dockerfile results when another run switched the action to a remote image" {
+        $record = { param($type, $image, $custom) @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = $type; dockerBaseImage = $image; dockerfileHasCustomCode = $custom } } }
+
+        Invoke-SaveFlow -baseline (& $record 'Dockerfile' $null $null) -updated (& $record 'Dockerfile' 'alpine' $true) -current (& $record 'Image' $null $null)
+
+        $actionType = (Get-Record 'a').actionType
+        $actionType.actionDockerType | Should -Be 'Image'
+        $actionType.dockerBaseImage | Should -BeNullOrEmpty
+        $actionType.dockerfileHasCustomCode | Should -BeNullOrEmpty
+    }
+
+    It "Should not add Dockerfile results to a new record that uses a remote image" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -addNewRecords `
+            -updated @(@{ name = 'a' }, @{ name = 'new'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; dockerBaseImage = 'alpine' } }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Image' } })
+
+        (Get-Record 'new').actionType.actionDockerType | Should -Be 'Image'
+        (Get-Record 'new').actionType.dockerBaseImage | Should -BeNullOrEmpty
     }
 
     It "Should not bring back part of an object that another run removed" {

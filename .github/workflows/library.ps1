@@ -7175,6 +7175,28 @@ function Save-StatusChanges {
     Write-Message -message "Saved the changes of [$(DisplayIntWithDots $changedRecords.Count)] records" -logToSummary $true
 }
 
+<#
+    .SYNOPSIS
+    Clears the results of a Dockerfile when the action does not use one (anymore).
+#>
+function Clear-StaleDockerfileResults {
+    Param (
+        $action
+    )
+
+    Clear-StaleContainerScan -action $action | Out-Null
+    if ($null -eq $action.actionType -or $action.actionType.actionDockerType -eq 'Dockerfile') {
+        return
+    }
+
+    # Same values as repoInfo.ps1 saves for an action that uses a remote image
+    foreach ($fieldName in @('dockerBaseImage', 'dockerfileHasCustomCode')) {
+        if ($null -ne $action.actionType.$fieldName) {
+            $action.actionType.$fieldName = $null
+        }
+    }
+}
+
 function Add-ReleaseObservations {
     Param (
         $record,
@@ -7371,7 +7393,7 @@ function Merge-PartialStatusUpdates {
                         # Another run added it as well: only fill in what that run did not know
                         Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
                         Update-ReleaseCoverageFields -record $existing
-                        Clear-StaleContainerScan -action $existing | Out-Null
+                        Clear-StaleDockerfileResults -action $existing
                     }
                     elseif ($addNewRecords) {
                         $mergedStatus.Add($changedRecord.newRecord)
@@ -7398,7 +7420,7 @@ function Merge-PartialStatusUpdates {
                         Update-ReleaseCoverageFields -record $existing
                     }
                     # The scan and the action type can come from different runs
-                    Clear-StaleContainerScan -action $existing | Out-Null
+                    Clear-StaleDockerfileResults -action $existing
                 }
 
                 if ($null -ne $existing -and $before -cne (ConvertTo-Json -InputObject $existing -Depth 20 -Compress)) {
