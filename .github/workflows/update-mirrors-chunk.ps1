@@ -220,7 +220,6 @@ function UpdateForkedReposChunk {
                     $createErrorMessage = if ($createErrorMessage) { $createErrorMessage } else { $result.message }
                     Write-Warning "Could not create mirror for [$upstreamOwner/$upstreamRepo]; marking mirrorFound as false. Error: $createErrorMessage"
                     $existingFork.mirrorFound = $false
-                    Add-MirrorRequestFailure -action $existingFork
                     $failed++
                     
                     # Add to failed repos list
@@ -283,6 +282,12 @@ function UpdateForkedReposChunk {
                 }
             }
             
+            # Every failure counts, or a request that keeps failing would stay forever. A missing upstream
+            # has its own counter.
+            if ($errorType -ne "upstream_not_found") {
+                Add-MirrorRequestFailure -action $existingFork
+            }
+
             # Track failed sync with error details
             $existingFork | Add-Member -Name lastSyncError -Value $result.message -MemberType NoteProperty -Force
             $existingFork | Add-Member -Name lastSyncErrorType -Value $errorType -MemberType NoteProperty -Force

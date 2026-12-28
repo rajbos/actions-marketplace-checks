@@ -13,6 +13,7 @@ Describe "Shared repo-state-updates concurrency group" {
             'ossf-scan.yml/get-data'
             'releaseInfo-refresh.yml/upload-changes'
             'repoInfo.yml/upload-changes'
+            'request-missing-mirrors.yml/upload-changes'
             'update-mirrors.yml/consolidate'
             'upstream-recheck.yml/upload-changes'
         )

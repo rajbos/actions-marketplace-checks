@@ -2294,20 +2294,19 @@ function Clear-MissingUpstreamStatus {
     Clear-UpstreamMisses -action $action
 }
 
-function Restore-UpstreamRecord {
+function Add-MirrorRequest {
     <#
     .SYNOPSIS
-    Puts a repo that was marked as gone, but still exists, back into the normal runs.
+    Asks Update Mirrors to create the mirror of a repo.
     .DESCRIPTION
-    Clearing the mark is not enough: without mirrorFound no workflow selects the repo, and with the old
-    sync results a deleted mirror counts as up to date. mirrorRequestedAt makes Update Mirrors select it.
-    mirrorFound stays as it is until the mirror is there, or Analyze would look for it too early.
+    Without mirrorFound no workflow selects the repo, and with the old sync results a deleted mirror
+    counts as up to date. mirrorRequestedAt makes Update Mirrors select it. mirrorFound stays as it is
+    until the mirror is there, or Analyze would look for it too early.
     #>
     Param (
         $action
     )
 
-    Clear-MissingUpstreamStatus -action $action
     foreach ($field in "mirrorCommitSha", "lastSynced", "lastSyncError", "lastSyncErrorType") {
         if ($null -ne $action.$field) {
             $action.$field = $null
@@ -2315,6 +2314,19 @@ function Restore-UpstreamRecord {
     }
     Set-ActionField -action $action -name "mirrorRequestedAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
     Set-ActionField -action $action -name "mirrorRequestFailures" -value $null
+}
+
+function Restore-UpstreamRecord {
+    <#
+    .SYNOPSIS
+    Puts a repo that was marked as gone, but still exists, back into the normal runs.
+    #>
+    Param (
+        $action
+    )
+
+    Clear-MissingUpstreamStatus -action $action
+    Add-MirrorRequest -action $action
 }
 
 function Complete-MirrorRequest {
@@ -2333,10 +2345,13 @@ function Complete-MirrorRequest {
     }
 }
 
+# Update Mirrors gives up on a requested mirror after this many failed attempts, at most one a day
+$script:MirrorRequestAttempts = 3
+
 function Add-MirrorRequestFailure {
     <#
     .SYNOPSIS
-    Counts a failed attempt to create a requested mirror, and gives up after three.
+    Counts a failed attempt to create or sync a requested mirror, and gives up after three.
     #>
     Param (
         $action
@@ -2346,7 +2361,7 @@ function Add-MirrorRequestFailure {
         return
     }
     Set-ActionField -action $action -name "mirrorRequestFailures" -value ([int]$action.mirrorRequestFailures + 1)
-    if ($action.mirrorRequestFailures -ge 3) {
+    if ($action.mirrorRequestFailures -ge $script:MirrorRequestAttempts) {
         Write-Warning "Giving up on the requested mirror [$($action.name)] after [$($action.mirrorRequestFailures)] attempts"
         Set-ActionField -action $action -name "mirrorRequestedAt" -value $null
     }
