@@ -93,6 +93,13 @@ class StatusJsonSchema {
     [object] $dependents  # Hashtable with dependentsLastUpdated, dependents
     [object] $dependentsRetry  # Last failed dependents lookup: lastAttempt, statusCode (null after a successful lookup)
     
+    # Lookups that did not find the upstream (optional). It counts as gone after misses on several different days
+    [object] $upstreamMissCount  # Can be int or null (null after a successful lookup)
+    [object] $upstreamLastMissAt  # Can be string (datetime) or null
+    [object] $upstreamRecheckedAt  # Last lookup of a repo marked as gone, by upstream-recheck.ps1 (optional)
+    [object] $mirrorRequestedAt  # Set while a recovered repo waits for its mirror, null when it is there (optional)
+    [object] $mirrorRequestFailures  # Can be int or null: failed attempts to create that mirror (optional)
+
     [object] $upstreamStatusResetAt  # When a missing upstream was reset once, after lookups under a wrong name (optional)
 
     # Verification status (typically present)

@@ -1,0 +1,151 @@
+# Looks up the repos that are marked as gone, and puts those that still exist back into the normal runs.
+#
+# - Push to main: dry run over all of them. It only counts and saves nothing.
+# - Schedule: the real recheck, one batch a day. Does nothing until the repository variable
+#   UPSTREAM_RECHECK_ENABLED is 'true'.
+# - Manual: a dry run, unless dryRun is set to false.
+
+name: Recheck missing upstreams
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/upstream-recheck.yml
+      - .github/workflows/upstream-recheck.ps1
+
+  schedule:
+    # After the cleanup (02:00) and the mirror retries (03:00)
+    - cron: '10 5 * * *'
+
+  workflow_dispatch:
+    inputs:
+      numberOfReposToDo:
+        description: 'Number of repos to look up (0 for all)'
+        required: false
+        default: '1000'
+      dryRun:
+        description: 'Only count, change nothing'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-recheck-workflow
+  cancel-in-progress: false
+
+env:
+  APP_ID: ${{ vars.APPLICATION_ID }}
+  APP_ID_2: ${{ vars.APPLICATION_ID_2 }}
+  APP_ID_3: ${{ vars.APPLICATION_ID_3 }}
+  APP_ORGANIZATION: actions-marketplace-validations
+  # Real only on schedule, or when that is chosen by hand
+  DRY_RUN: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dryRun) }}
+  NUMBER_OF_REPOS: ${{ github.event_name == 'push' && '0' || inputs.numberOfReposToDo || '1000' }}
+
+jobs:
+  recheck:
+    name: Look up repos marked as gone
+    if: github.event_name != 'schedule' || vars.UPSTREAM_RECHECK_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      dry-run: ${{ env.DRY_RUN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download status.json from blob storage
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Get-StatusFromBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to download status.json from blob storage"
+            exit 1
+          }
+          # Starting point for finding out what this job changed
+          Copy-Item status.json status-baseline.json
+
+      - name: Look up the repos
+        shell: pwsh
+        env:
+          APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
+          APPLICATION_PRIVATE_KEY_2: ${{ secrets.AUTOMATION_APP_KEY2 }}
+          APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
+        run: |
+          ./.github/workflows/upstream-recheck.ps1 -numberOfReposToDo ([int]$env:NUMBER_OF_REPOS) -dryRun ($env:DRY_RUN -ne 'false')
+
+      # Hand over only what this job changed. Its full copy is outdated by the time it is saved and
+      # would undo what other workflows saved in the meantime.
+      - name: Collect the status changes
+        if: env.DRY_RUN == 'false'
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+
+      - name: Upload the status changes as artifact
+        if: env.DRY_RUN == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: status-changes
+          path: status-changes.json
+          retention-days: 1
+
+  upload-changes:
+    name: Save the changes to blob storage
+    needs: recheck
+    if: needs.recheck.result == 'success' && needs.recheck.outputs.dry-run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: repo-state-updates
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download latest status.json from blob storage
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Get-StatusFromBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to download status.json from blob storage"
+            exit 1
+          }
+
+      - name: Download the status changes from previous job
+        uses: actions/download-artifact@v8
+        with:
+          name: status-changes
+          path: updated-data/
+
+      - name: Merge changes from processing job
+        id: merge
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles "updated-data/status-changes.json"
+          "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload status.json to blob storage
+        if: steps.merge.outputs.has-changes == 'true'
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to upload status.json to blob storage"
+            exit 1
+          }

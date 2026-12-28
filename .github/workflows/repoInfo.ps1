@@ -2360,7 +2360,7 @@ function GetMoreInfo {
 
     $graphqlCandidates = @()
     foreach ($action in $forksToProcess) {
-        if (!$action.upstreamFound) {
+        if (!$action.upstreamFound -or (Test-UpstreamMissIsRecent -action $action)) {
             continue
         }
 
@@ -2449,8 +2449,9 @@ function GetMoreInfo {
                 break
             }
 
-            if (!$action.upstreamFound) {
-                Write-Debug "Skipping this repo, since the fork was not found: [$($action.owner)/$($action.name)]"
+            # After a miss, only a lookup on another day tells more
+            if (!$action.upstreamFound -or (Test-UpstreamMissIsRecent -action $action)) {
+                Write-Debug "Skipping this repo, since the upstream was not found: [$($action.owner)/$($action.name)]"
                 $script:moreInfoMetrics.ReposSkipped++
                 continue
             }
@@ -2503,6 +2504,10 @@ function GetMoreInfo {
                     Write-Host "$i/$max - Checking extended action information for [$forkOrg/$($action.name)] via GraphQL batch"
 
                     if ($graphqlEntry.NotFound) {
+                        if (-not (Add-UpstreamMiss -action $action)) {
+                            Write-Host "Upstream [$owner/$repo] was not found on [$($action.upstreamMissCount)] days, checking again on another day"
+                            continue
+                        }
                         $action.upstreamFound = $false
                         # todo: remove this repo from the list (and push it back into the original actions list!)
                         $actionNoLongerExists = @{
@@ -2514,6 +2519,7 @@ function GetMoreInfo {
                         continue
                     }
 
+                    Clear-UpstreamMisses -action $action
                     $repoData = $graphqlEntry.Data
                     $repo_archived = $repoData.isArchived
                     $repo_disabled = $repoData.isDisabled
@@ -2533,6 +2539,10 @@ function GetMoreInfo {
                     try {
                         ($repo_archived, $repo_disabled, $repo_updated_at, $latest_release_published_at, $statusCode, $newRepoEtag, $repoNotModified, $releaseLookupFailed) = GetRepoInfo -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime -etag $existingRepoEtag
                         if ($statusCode -and ($statusCode -eq "NotFound")) {
+                            if (-not (Add-UpstreamMiss -action $action)) {
+                                Write-Host "Upstream [$owner/$repo] was not found on [$($action.upstreamMissCount)] days, checking again on another day"
+                                continue
+                            }
                             $action.upstreamFound = $false
                             # todo: remove this repo from the list (and push it back into the original actions list!)
                             $actionNoLongerExists = @{
@@ -2542,6 +2552,9 @@ function GetMoreInfo {
                             }
                             $originalRepoDoesNotExists.Add($actionNoLongerExists) | Out-Null
                             continue
+                        }
+                        if ($repoNotModified -or $repo_updated_at) {
+                            Clear-UpstreamMisses -action $action
                         }
                     }
                     catch {
