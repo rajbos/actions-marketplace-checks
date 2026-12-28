@@ -341,7 +341,10 @@ function ForkActionRepo {
         Write-Host "Disabling GitHub Actions for [$forkOrg/$newRepoName] before push"
         $disableResult = Disable-GitHubActions -owner $forkOrg -repo $newRepoName -access_token $access_token_destination
         if (-not $disableResult) {
-            Write-Warning "Could not disable GitHub Actions for [$forkOrg/$newRepoName], continuing with push anyway"
+            # The upstream workflows would run in our organization. The mirror stays empty, and the next
+            # sync tries again.
+            Write-Warning "Could not disable GitHub Actions for [$forkOrg/$newRepoName], so nothing is pushed to it"
+            return $false
         }
         
         try {

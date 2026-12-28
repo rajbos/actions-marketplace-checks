@@ -6408,6 +6408,10 @@ function SyncMirrorWithUpstream {
         Write-Debug "Disabling GitHub Actions for [$owner/$repo] before push"
         $disableResult = Disable-GitHubActions -owner $owner -repo $repo -access_token $access_token
         if (-not $disableResult) {
+            if ($isEmptyRepo) {
+                # The first push would start the upstream workflows in our organization
+                throw "Could not disable GitHub Actions for the empty mirror, so nothing is pushed to it"
+            }
             Write-Warning "Could not disable GitHub Actions for [$owner/$repo], continuing with push anyway"
         }
         
