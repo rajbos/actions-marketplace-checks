@@ -176,6 +176,87 @@ Describe "Saving only what a run changed" {
         $record.releaseInfoEtag | Should -Be 'e2'
     }
 
+    It "Should keep the funding count and platforms together" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; fundingInfo = @{ platformCount = 1; platforms = @('x') } } `
+            -updated @{ name = 'a'; fundingInfo = @{ platformCount = 1; platforms = @('y') } } `
+            -current @{ name = 'a'; fundingInfo = @{ platformCount = 2; platforms = @('x', 'z') } }
+
+        (Get-Record 'a').fundingInfo.platformCount | Should -Be 1
+        (Get-Record 'a').fundingInfo.platforms | Should -Be @('y')
+    }
+
+    It "Should save the repo state together with its ETag" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; repoInfo = @{ archived = $false; disabled = $false; updated_at = 'd1'; etag = 'e1'; latest_release_published_at = 'r1' } } `
+            -updated @{ name = 'a'; repoInfo = @{ archived = $false; disabled = $false; updated_at = 'd3'; etag = 'e3'; latest_release_published_at = 'r1' } } `
+            -current @{ name = 'a'; repoInfo = @{ archived = $true; disabled = $false; updated_at = 'd2'; etag = 'e2'; latest_release_published_at = 'r2' } }
+
+        $repoInfo = (Get-Record 'a').repoInfo
+        $repoInfo.archived | Should -BeFalse
+        $repoInfo.etag | Should -Be 'e3'
+        $repoInfo.latest_release_published_at | Should -Be 'r2' -Because 'that comes from another response'
+    }
+
+    It "Should not leave the ETag of another run on a repo state without ETag" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } `
+            -updated @{ name = 'a'; repoInfo = @{ archived = $false; updated_at = 'd2' } } `
+            -current @{ name = 'a'; repoInfo = @{ archived = $true; updated_at = 'd1'; etag = 'e1' } }
+
+        (Get-Record 'a').repoInfo.archived | Should -BeFalse
+        (Get-Record 'a').repoInfo.etag | Should -BeNullOrEmpty
+    }
+
+    It "Should save the action definition as one result and keep the inspection fields" {
+        Invoke-SaveFlow `
+            -baseline @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Image'; nodeVersion = $null; actionTypeLastUpdated = 'd1' } } `
+            -updated @{ name = 'a'; actionType = @{ actionType = 'Docker'; actionDockerType = 'Dockerfile'; nodeVersion = $null; actionTypeLastUpdated = 'd3' } } `
+            -current @{ name = 'a'; actionType = @{ actionType = 'Node'; actionDockerType = $null; nodeVersion = '20'; actionTypeLastUpdated = 'd2'; dockerBaseImage = 'alpine' } }
+
+        $actionType = (Get-Record 'a').actionType
+        $actionType.actionType | Should -Be 'Docker'
+        $actionType.actionDockerType | Should -Be 'Dockerfile'
+        $actionType.nodeVersion | Should -BeNullOrEmpty
+        $actionType.dockerBaseImage | Should -Be 'alpine'
+        $actionType.PSObject.Properties.Name | Should -Not -Contain 'fileFound' -Because 'no run saved that field'
+    }
+
+    It "Should not mix two responses when two runs added the same record" {
+        Invoke-SaveFlow -baseline @{ name = 'a' } -addNewRecords `
+            -updated @(@{ name = 'a' }, @{ name = 'new'; repoInfo = @{ archived = $false; etag = 'e1'; lastFetched = '2026-01-01T00:00:00Z' }; actionType = @{ actionType = 'Node'; nodeVersion = '20' } }) `
+            -current @(@{ name = 'a' }, @{ name = 'new'; repoInfo = @{ archived = $true }; actionType = @{ actionType = 'Docker'; nodeVersion = $null } })
+
+        $record = Get-Record 'new'
+        $record.repoInfo.archived | Should -BeTrue
+        $record.repoInfo.etag | Should -BeNullOrEmpty
+        $record.repoInfo.lastFetched | Should -Not -BeNullOrEmpty
+        $record.actionType.actionType | Should -Be 'Docker'
+        $record.actionType.nodeVersion | Should -BeNullOrEmpty
+    }
+
+    It "Should save an empty <list> list after a successful fetch, not after a failed one" -ForEach @(
+        @{ list = 'tagInfo'; getter = 'GetRepoTagInfo' }, @{ list = 'releaseInfo'; getter = 'GetRepoReleases' }
+    ) {
+        Mock Write-Host { }
+        # An empty response body ends up as $null in the result of ApiCall
+        Mock ApiCall { $script:apiResult }
+        $record = { param($values, $etag) @{ name = 'a'; $list = $values; "$($list)Etag" = $etag } }
+        $fetchAndSave = {
+            $result = & $getter -owner 'o' -repo 'a' -accessToken 'fake' -startTime (Get-Date) -etag 'e1'
+            $newEtag = if ($result.ETag) { $result.ETag } else { 'e1' }
+            Invoke-SaveFlow -baseline (& $record @('v1') 'e1') -updated (& $record $result.Data $newEtag) -current (& $record @('v1') 'e1')
+        }
+
+        $script:apiResult = @{ Error = $true; StatusCode = 502 }
+        & $fetchAndSave | Should -BeFalse
+        (Get-Record 'a').$list | Should -Be @('v1')
+
+        $script:apiResult = @{ NotModified = $false; ETag = 'e2'; Data = $null }
+        & $fetchAndSave | Should -BeTrue
+        (Get-Record 'a').$list | Should -BeNullOrEmpty
+        (Get-Record 'a')."$($list)Etag" | Should -Be 'e2'
+    }
+
     It "Should not bring back part of an object that another run removed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; v = 1; repoInfo = @{ archived = $false; extra = @{ x = 1; y = 1 } } } `

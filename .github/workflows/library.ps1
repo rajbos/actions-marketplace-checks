@@ -2165,7 +2165,8 @@ function GetRepoTagInfo {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -2224,7 +2225,8 @@ function GetRepoReleases {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -6928,7 +6930,13 @@ function Show-ConsolidatedChunkSummary {
 
 # Fields of the status records that hold one measurement. Their values only make sense together, so
 # they are never merged field by field.
-$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage')
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo')
+
+# Fields of a nested object that come from one response. When one of them changes, all are saved.
+$script:statusFieldGroups = @{
+    repoInfo   = @('archived', 'disabled', 'updated_at', 'etag')
+    actionType = @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated')
+}
 
 # Lists that are only valid together with the ETag of the response they came from
 $script:statusListEtags = [ordered]@{ tagInfo = 'tagInfoEtag'; releaseInfo = 'releaseInfoEtag' }
@@ -6956,6 +6964,35 @@ function Test-StatusValueEqual {
 
 <#
     .SYNOPSIS
+    Completes the changes of a nested object with the other fields of the same response.
+#>
+function Join-StatusFieldGroup {
+    Param (
+        $updated,
+        [object[]] $changes,
+        [string[]] $parentPath,
+        [int] $knownParents
+    )
+
+    $group = if ($parentPath.Count -eq 1) { $script:statusFieldGroups[$parentPath[0]] } else { $null }
+    if (@($changes | Where-Object { $_.path[1] -in $group }).Count -eq 0) {
+        return $changes
+    }
+
+    $changes | Where-Object { $_.path[1] -notin $group }
+    foreach ($fieldName in $group) {
+        $path = @($parentPath) + $fieldName
+        if ($null -eq $updated.PSObject.Properties[$fieldName]) {
+            [PSCustomObject]@{ path = $path; removed = $true; fromGroup = $true; knownParents = $knownParents }
+        }
+        else {
+            [PSCustomObject]@{ path = $path; value = $updated.$fieldName; knownParents = $knownParents }
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
     Lists the fields that differ between two versions of the same status record.
 
     .DESCRIPTION
@@ -6979,11 +7016,13 @@ function Get-StatusFieldChanges {
         $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin $script:statusMeasurementFields
 
         if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
-            Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1)
+            $nestedChanges = @(Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1))
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents ($knownParents + 1)
         }
         elseif ($isObject -and $null -eq $baselineProperty.Value -and @($property.Value.PSObject.Properties).Count -gt 0) {
             # A new object: list its fields, so it does not replace what another run put there
-            Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents
+            $nestedChanges = @(Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents)
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents $knownParents
         }
         elseif ($null -ne $baselineProperty -and (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
             continue
@@ -7180,9 +7219,10 @@ function Set-StatusFieldChange {
     }
 
     if ($change.removed) {
-        # Keep a value that another run saved after this run started
+        # Keep a value that another run saved after this run started, unless it belongs to a response
+        # that this run replaces
         $property = $target.PSObject.Properties[$path[-1]]
-        if ($null -ne $property -and (Test-StatusValueEqual -first $property.Value -second $change.oldValue)) {
+        if ($null -ne $property -and ($change.fromGroup -or (Test-StatusValueEqual -first $property.Value -second $change.oldValue))) {
             $target.PSObject.Properties.Remove($path[-1])
         }
     }
@@ -7202,11 +7242,17 @@ function Set-StatusFieldChange {
 function Add-MissingStatusFields {
     Param (
         $target,
-        $source
+        $source,
+        [string] $parentName = ''
     )
 
-    # A list and its ETag have to come from the same run
-    $skippedFields = @()
+    # Fields of one response have to come from the same run
+    $skippedFields = @($script:statusFieldGroups[$parentName])
+    if (@($skippedFields | Where-Object { $null -ne $_ -and $null -ne $target.$_ }).Count -eq 0) {
+        $skippedFields = @()
+    }
+
+    # And so do a list and its ETag
     foreach ($listName in $script:statusListEtags.Keys) {
         $etagName = $script:statusListEtags[$listName]
         if ($null -ne $target.$etagName) {
@@ -7230,7 +7276,7 @@ function Add-MissingStatusFields {
             $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
         }
         elseif ($property.Name -notin $script:statusMeasurementFields -and $existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
-            Add-MissingStatusFields -target $existingValue -source $property.Value
+            Add-MissingStatusFields -target $existingValue -source $property.Value -parentName $property.Name
         }
     }
 }
