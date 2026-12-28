@@ -284,6 +284,81 @@ function GetReposToCleanup {
     }
 }
 
+function GetMirrorNames {
+    <#
+    .SYNOPSIS
+    Returns the names of all repos in the mirror organization. Throws when the list is not complete.
+    #>
+    Param (
+        $owner,
+        $access_token,
+        $deadline
+    )
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $page = 0
+    if ($deadline) {
+        $script:ApiCallDeadline = $deadline.ToUniversalTime()
+    }
+    try {
+        do {
+            $page++
+            $countBefore = $names.Count
+            # maxResultCount 1 stops ApiCall after this page. Its own paging nests a call for every
+            # page and keeps all the repo details in memory, while only the names are needed here.
+            # Oldest first, so that a mirror created in the meantime does not shift the pages.
+            $url = "/orgs/$owner/repos?per_page=100&page=$page&sort=created&direction=asc"
+            $result = ApiCall -method GET -url $url -access_token $access_token -maxResultCount 1 -returnErrorInfo $true
+            foreach ($item in $result) {
+                if ($item -is [hashtable] -and $item.Error) {
+                    throw "page [$page] failed: $($item.Message)"
+                }
+                if ($item.name) {
+                    $names.Add($item.name) | Out-Null
+                }
+            }
+            # ApiCall returns nothing when it gives up on a rate limit, which looks like the last page
+            if ($global:RateLimitExceeded) {
+                throw "rate limit exceeded at page [$page]"
+            }
+        } while ($names.Count -gt $countBefore)
+    }
+    finally {
+        $script:ApiCallDeadline = $null
+    }
+
+    if ($names.Count -eq 0) {
+        throw "no repos found in [$owner]"
+    }
+    return ,$names
+}
+
+function SelectReposWithMirror {
+    <#
+    .SYNOPSIS
+    Keeps only the repos that exist in the mirror organization. Selects nothing when that is not known.
+    #>
+    Param (
+        $repos,
+        $owner,
+        $access_token,
+        $deadline
+    )
+
+    try {
+        $mirrorNames = GetMirrorNames -owner $owner -access_token $access_token -deadline $deadline
+    }
+    catch {
+        Write-Host "::warning::Nothing is deleted, the list of mirrors could not be loaded: $($_.Exception.Message). The next run tries again."
+        return @{ repos = @(); withoutMirror = $null }
+    }
+
+    $existing = @($repos | Where-Object { $mirrorNames.Contains($_.name) })
+    $withoutMirror = $repos.Count - $existing.Count
+    Write-Host "Found [$($mirrorNames.Count)] mirrors in [$owner]: [$($existing.Count)] repos can be deleted, [$withoutMirror] have no mirror and stay in the status file"
+    return @{ repos = $existing; withoutMirror = $withoutMirror }
+}
+
 function RemoveRepos {
     Param (
         $repos,
@@ -441,6 +516,14 @@ $invalidEntries = $cleanupResult.invalidEntries
 $categories = $cleanupResult.categories
 $statusFileSize = $cleanupResult.fileSize
 
+# Most entries with a missing upstream have no mirror, so there is nothing to delete for them.
+$reposWithoutMirror = 0
+if ($reposToCleanup.Count -gt 0) {
+    $selection = SelectReposWithMirror -repos $reposToCleanup -owner $owner -access_token $access_token -deadline $deletionDeadline
+    $reposToCleanup = $selection.repos
+    $reposWithoutMirror = $selection.withoutMirror
+}
+
 # Format file size for display
 $fileSizeFormatted = if ($statusFileSize -ge 1MB) {
     "{0:N2} MB" -f ($statusFileSize / 1MB)
@@ -481,6 +564,8 @@ Write-Message -message "|----------|------:|-------------|" -logToSummary $true
 Write-Message -message "| **Eligible for Cleanup** | **$(DisplayIntWithDots $categories.totalEligible)** | **Total repos that can be cleaned up** |" -logToSummary $true
 Write-Message -message "| → Upstream missing (has content) | $(DisplayIntWithDots $categories.upstreamMissingOnly) | Upstream repo deleted, our mirror has content |" -logToSummary $true
 Write-Message -message "| → Both upstream missing & empty | $(DisplayIntWithDots $categories.bothUpstreamMissingAndEmpty) | Upstream deleted and mirror is empty |" -logToSummary $true
+$withoutMirrorText = if ($null -eq $reposWithoutMirror) { "unknown" } else { DisplayIntWithDots $reposWithoutMirror }
+Write-Message -message "| → Of these, without a mirror | $withoutMirrorText | Nothing to delete, the entry is kept |" -logToSummary $true
 Write-Message -message "| | | |" -logToSummary $true
 $totalSkipped = $categories.skippedUpstreamAvailable + $categories.skippedMirrorExists
 Write-Message -message "| **Not Eligible for Cleanup** | **$(DisplayIntWithDots $totalSkipped)** | **Skipped - will be processed by other workflows** |" -logToSummary $true
