@@ -3151,6 +3151,9 @@ function Run {
     $isChunk = $null -ne $filterActionNames -and $filterActionNames.Count -gt 0
     ($existingForks, $failedForks) = GetForkedActionRepos -actions $actions -access_token $accessTokenDestination -skipRepoLookups:$isChunk
 
+    # Before the selection below, which gives a low score to repos without an upstream
+    Reset-WrongUpstreamStatus -existingForks $existingForks
+
     # When Run is invoked without an explicit chunk selection (i.e. directly from repoInfo.yml,
     # not via repoInfo-chunk.ps1), pick which repos to process by staleness/missing-data score
     # instead of iterating $existingForks in whatever order it happens to hold. Chunk callers

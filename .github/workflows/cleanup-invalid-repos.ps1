@@ -100,6 +100,7 @@ function GetReposToCleanup {
     $countBothUpstreamMissingAndEmpty = 0  # Both conditions met
     $countSkippedDueToUpstreamAvailable = 0  # Skipped: upstream exists but mirror missing
     $countSkippedDueToMirrorExists = 0  # Skipped: mirror exists AND upstream exists
+    $countSkippedUpstreamRecheck = 0  # Skipped: upstream was possibly looked up under a wrong name
     
     foreach ($repo in $status) {
         # Detect invalid entries (owner null/empty or name '_' or empty)
@@ -175,6 +176,13 @@ function GetReposToCleanup {
         # Check both upstreamFound=false (from initial discovery) and upstreamAvailable=false (from sync failures)
         $upstreamMissing = ($repo.upstreamFound -eq $false -or $repo.upstreamAvailable -eq $false)
         
+        # Never delete a mirror on the result of a lookup under a wrong name. repoInfo.ps1 resets these.
+        if ($upstreamMissing -and (Test-UpstreamRecheckNeeded -action $repo)) {
+            $countSkippedUpstreamRecheck++
+            $validStatus.Add($repo) | Out-Null
+            continue
+        }
+
         # Criterion 2: Empty repo with no content (repoSize is 0 or null AND no tags/releases)
         # (Note: mirrorFound = true cases are already filtered out above)
         $isEmpty = (($null -eq $repo.repoSize -or $repo.repoSize -eq 0) -and
@@ -240,6 +248,7 @@ function GetReposToCleanup {
     Write-Host "  Skipped (not eligible for cleanup):"
     Write-Host "    - Upstream available, mirror missing (will be created): [$countSkippedDueToUpstreamAvailable]"
     Write-Host "    - Mirror and upstream both exist (will be synced): [$countSkippedDueToMirrorExists]"
+    Write-Host "    - Upstream must be checked again: [$countSkippedUpstreamRecheck]"
     if ($invalidEntries.Count -gt 0) {
         Write-Host "    - Invalid entries (removed from status): [$($invalidEntries.Count)]"
         # Overwrite status file once with valid entries + entries to be cleaned (so they remain until deletion completes)
@@ -277,6 +286,7 @@ function GetReposToCleanup {
             totalEligible = $totalEligibleForCleanup
             skippedUpstreamAvailable = $countSkippedDueToUpstreamAvailable
             skippedMirrorExists = $countSkippedDueToMirrorExists
+            skippedUpstreamRecheck = $countSkippedUpstreamRecheck
             invalidEntries = $invalidEntries.Count
             originalStatusCount = $status.Count
         }
@@ -567,10 +577,11 @@ Write-Message -message "| → Both upstream missing & empty | $(DisplayIntWithDo
 $withoutMirrorText = if ($null -eq $reposWithoutMirror) { "unknown" } else { DisplayIntWithDots $reposWithoutMirror }
 Write-Message -message "| → Of these, without a mirror | $withoutMirrorText | Nothing to delete, the entry is kept |" -logToSummary $true
 Write-Message -message "| | | |" -logToSummary $true
-$totalSkipped = $categories.skippedUpstreamAvailable + $categories.skippedMirrorExists
+$totalSkipped = $categories.skippedUpstreamAvailable + $categories.skippedMirrorExists + $categories.skippedUpstreamRecheck
 Write-Message -message "| **Not Eligible for Cleanup** | **$(DisplayIntWithDots $totalSkipped)** | **Skipped - will be processed by other workflows** |" -logToSummary $true
 Write-Message -message "| → Mirror missing (upstream exists) | $(DisplayIntWithDots $categories.skippedUpstreamAvailable) | Upstream available, mirror will be created |" -logToSummary $true
 Write-Message -message "| → Mirror and upstream both exist | $(DisplayIntWithDots $categories.skippedMirrorExists) | Mirror and upstream exist, will be synced |" -logToSummary $true
+Write-Message -message "| → Upstream must be checked again | $(DisplayIntWithDots $categories.skippedUpstreamRecheck) | Was looked up under a wrong name |" -logToSummary $true
 if ($categories.invalidEntries -gt 0) {
     $afterCount = $categories.originalStatusCount - $categories.invalidEntries
     Write-Message -message "| → Invalid entries | $(DisplayIntWithDots $categories.invalidEntries) | $(DisplayIntWithDots $categories.originalStatusCount) → $(DisplayIntWithDots $afterCount) actions (removed $(DisplayIntWithDots $categories.invalidEntries)) |" -logToSummary $true

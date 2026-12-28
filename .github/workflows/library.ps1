@@ -2145,14 +2145,71 @@ function GetOrgActionInfo {
             $forkedOwnerRepoParts = $forkedOwnerRepo.Split('_')
             $owner = $forkedOwnerRepoParts[0]
             $repo = $forkedOwnerRepo.Substring($owner.Length + 1)
-            # Convert underscores back to slashes in repo name (reverses the sanitization from GetForkedRepoName)
-            $repo = $repo -replace '_', '/'
+            # Only the first underscore is a separator: owner names cannot contain one, repo names can
 
             return $owner, $repo
         }
     }
 
     return "", ""
+}
+
+function Test-UpstreamRecheckNeeded {
+    <#
+    .SYNOPSIS
+    Tells if a missing upstream was possibly looked up under a wrong name.
+
+    .DESCRIPTION
+    From January to December 2026, underscores in repo names were replaced with slashes, so these
+    repos always returned a 404. Each of them gets one new check, recorded in upstreamStatusResetAt.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.upstreamStatusResetAt) {
+        return $false
+    }
+    $isMissing = $action.upstreamFound -eq $false -or $action.upstreamAvailable -eq $false -or $action.dependentsRetry.statusCode -eq 404
+    if (-not $isMissing) {
+        return $false
+    }
+    ($owner, $repo) = GetOrgActionInfo -forkedOwnerRepo $action.name
+    return $repo.Contains('_')
+}
+
+function Reset-WrongUpstreamStatus {
+    <#
+    .SYNOPSIS
+    Clears the results of lookups under a wrong name, so the normal runs check these repos again.
+    #>
+    Param (
+        $existingForks
+    )
+
+    $resetCount = 0
+    foreach ($action in $existingForks) {
+        if (-not (Test-UpstreamRecheckNeeded -action $action)) {
+            continue
+        }
+
+        # GetMoreInfo skips repos without upstreamFound, and sets it to false again after a real 404
+        $action | Add-Member -Name upstreamFound -Value $true -MemberType NoteProperty -Force
+        if ($action.upstreamAvailable -eq $false) {
+            $action.upstreamAvailable = $null
+        }
+        if ($action.dependentsRetry.statusCode -eq 404) {
+            $action.dependentsRetry = $null
+        }
+        # Without any content found, the AI description was marked as done
+        if ($null -ne $action.aiDescriptionGeneratedAt -and [string]::IsNullOrWhiteSpace($action.aiDescription)) {
+            $action.aiDescriptionGeneratedAt = $null
+        }
+        $action | Add-Member -Name upstreamStatusResetAt -Value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'")) -MemberType NoteProperty -Force
+        $resetCount++
+    }
+
+    Write-Message -message "Reset the upstream status of [$(DisplayIntWithDots $resetCount)] repos that were looked up under a wrong name" -logToSummary ($resetCount -gt 0)
 }
 
 function GetRepoTagInfo {
