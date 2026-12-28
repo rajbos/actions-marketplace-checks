@@ -1143,7 +1143,9 @@ function ApiCall {
         # opt in keep getting the raw response body exactly as before. When opted in,
         # both the success and 304 paths return a hashtable: @{ NotModified; ETag; Data }
         [string] $etag = $null,
-        [bool] $returnETag = $false
+        [bool] $returnETag = $false,
+        # Redirects followed so far. Separate from $retryCount, so a redirect does not use up a retry.
+        [int] $redirectCount = 0
     )
     
     # Use the script-scoped HashSet to track tried apps across all API calls
@@ -1578,11 +1580,11 @@ function ApiCall {
         }
 
         # Never send the token to another host
-        if ($maxRedirects -eq 0 -and $caughtStatusCode -in 301, 302, 307, 308 -and $retryCount -lt $maxRetries) {
+        if ($maxRedirects -eq 0 -and $caughtStatusCode -in 301, 302, 307, 308 -and $redirectCount -lt 5) {
             $location = "$($_.Exception.Response.Headers.Location)"
             if ($location.StartsWith('https://api.github.com/')) {
                 Write-Debug "ApiCall follows the redirect from [$url] to [$location]"
-                return ApiCall -method $method -url $location -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
+                return ApiCall -method $method -url $location -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount $retryCount -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag -redirectCount ($redirectCount + 1)
             }
         }
 

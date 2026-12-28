@@ -36,11 +36,24 @@ Describe "ApiCall and redirects" {
         Should -Invoke Invoke-WebRequest -Times 1 -Exactly
     }
 
+    It "Should keep all timeout retries after a redirect" {
+        $script:calls = 0
+        Mock Invoke-WebRequest -ParameterFilter { $Uri -eq 'https://api.github.com/repositories/42' } {
+            $script:calls++
+            if ($script:calls -le 2) { throw [System.Threading.Tasks.TaskCanceledException]::new('timeout') }
+            @{ StatusCode = 200; Headers = @{ 'X-RateLimit-Remaining' = @('5000') }; Content = '{"full_name":"new/name"}' }
+        }
+
+        (Get-UpstreamState -fullName 'old/name' -access_token 'some-token').state | Should -Be 'renamed'
+
+        $calls | Should -Be 3
+    }
+
     It "Should stop in a redirect loop" {
         $script:location = 'https://api.github.com/repos/old/name'
 
-        (ApiCall -method GET -url 'repos/old/name' -access_token 't' -returnErrorInfo $true -hideFailedCall $true -maxRetries 3).StatusCode | Should -Be 301
+        (ApiCall -method GET -url 'repos/old/name' -access_token 't' -returnErrorInfo $true -hideFailedCall $true).StatusCode | Should -Be 301
 
-        Should -Invoke Invoke-WebRequest -Times 4 -Exactly
+        Should -Invoke Invoke-WebRequest -Times 6 -Exactly
     }
 }
