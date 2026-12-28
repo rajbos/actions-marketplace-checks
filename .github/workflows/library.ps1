@@ -6930,7 +6930,7 @@ function Show-ConsolidatedChunkSummary {
 
 # Fields of the status records that hold one measurement. Their values only make sense together, so
 # they are never merged field by field.
-$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry')
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation')
 
 # Fields that come from one response or check, per parent object ('' is the record itself). When one
 # of them changes, all are saved.
@@ -6941,8 +6941,14 @@ $script:statusFieldGroups = @{
         @('ossf', 'ossfScore', 'ossfDateLastUpdate'),
         @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel')
     )
-    repoInfo   = @(, @('archived', 'disabled', 'updated_at', 'etag'))
-    actionType = @(, @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated'))
+    repoInfo   = @(
+        @('archived', 'disabled', 'updated_at', 'etag'),
+        @('latest_tag_name', 'latest_tag_at')
+    )
+    actionType = @(
+        @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated'),
+        @('dockerBaseImage', 'dockerfileHasCustomCode')
+    )
 }
 
 # Lists that are only valid together with the ETag of the response they came from

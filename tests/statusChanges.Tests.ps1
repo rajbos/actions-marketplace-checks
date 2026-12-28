@@ -302,6 +302,28 @@ Describe "Saving only what a run changed" {
         $record.immutableReleases.enabled | Should -BeTrue
     }
 
+    It "Should keep an inspection verdict with its own evidence" {
+        $inspection = { param($status, $commit) @{ name = 'a'; actionType = @{ actionType = 'Node'; exampleImplementation = @{ status = $status; commit = $commit } } } }
+
+        Invoke-SaveFlow -baseline (& $inspection 'none' 'c1') -updated (& $inspection 'none' 'c3') -current (& $inspection 'match' 'c2')
+
+        $saved = (Get-Record 'a').actionType.exampleImplementation
+        $saved.status | Should -Be 'none'
+        $saved.commit | Should -Be 'c3'
+    }
+
+    It "Should save <first> and <second> together" -ForEach @(
+        @{ parent = 'repoInfo'; first = 'latest_tag_name'; second = 'latest_tag_at'; old = '2026-01-01T00:00:00Z'; new = '2026-02-02T00:00:00Z' }
+        @{ parent = 'actionType'; first = 'dockerBaseImage'; second = 'dockerfileHasCustomCode'; old = $false; new = $true }
+    ) {
+        $record = { param($x, $y) @{ name = 'a'; $parent = @{ $first = $x; $second = $y } } }
+
+        Invoke-SaveFlow -baseline (& $record 'x1' $old) -updated (& $record 'x3' $old) -current (& $record 'x2' $new)
+
+        (Get-Record 'a').$parent.$first | Should -Be 'x3'
+        (Get-Record 'a').$parent.$second | Should -Be ('[{0}]' -f (ConvertTo-Json $old) | ConvertFrom-Json)[0]
+    }
+
     It "Should not bring back part of an object that another run removed" {
         Invoke-SaveFlow `
             -baseline @{ name = 'a'; v = 1; repoInfo = @{ archived = $false; extra = @{ x = 1; y = 1 } } } `
