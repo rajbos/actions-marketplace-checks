@@ -730,6 +730,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100
@@ -745,6 +746,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100
@@ -761,6 +763,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100
@@ -788,6 +791,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100
@@ -818,6 +822,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100
@@ -847,6 +852,7 @@ Describe 'Get-RepoPriorityScore for immutableReleaseObservations staleness' {
             owner = "test-owner"
             name = "test-owner_test-repo"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = @{ actionType = "Node" }
             repoInfo = @{ updated_at = (Get-Date).ToString("o"); lastFetched = (Get-Date) }
             repoSize = 100

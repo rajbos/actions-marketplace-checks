@@ -17,6 +17,7 @@ BeforeAll {
             name = "docker-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = $actionType
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -52,6 +53,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
         }
         
         # Act
@@ -67,6 +69,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{
                 actionType = "Node"
             }
@@ -108,6 +111,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{
                 actionType = "Node"
             }
@@ -146,6 +150,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{
                 actionType = "Node"
             }
@@ -183,6 +188,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = "2022-01-01T00:00:00Z" }  # no lastFetched
             repoSize = 100
@@ -210,6 +216,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = "2022-01-01T00:00:00Z"; lastFetched = $oldDate }
             repoSize = 100
@@ -237,6 +244,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = "2022-01-01T00:00:00Z"; lastFetched = $recentDate }
             repoSize = 100
@@ -263,6 +271,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -290,6 +299,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -318,6 +328,7 @@ Describe "Get-RepoPriorityScore" {
             name = "test-action"
             owner = "test-owner"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -377,13 +388,80 @@ Describe "Get-RepoPriorityScore" {
             $score | Should -Be 0
         }
     }
+
+    Context "Repos that no longer exist" {
+        BeforeEach {
+            # What is left in the status file once the upstream repo and the mirror are both gone
+            $script:goneRepo = [PSCustomObject]@{
+                name = "gone_repo"
+                owner = "gone"
+                mirrorFound = $false
+                upstreamFound = $false
+                repoSize = $null
+                tagInfo = @("v1")
+                releaseInfo = @("v1")
+                fundingInfo = [PSCustomObject]@{ lastChecked = (Get-Date).AddDays(-90) }
+                immutableReleasePolicy = "unknown"
+                immutableReleasePolicyCheckedAt = Get-Date
+                immutableReleaseSummary = "Unknown"
+                dependentsRetry = [PSCustomObject]@{ lastAttempt = [datetime]::UtcNow; statusCode = 404 }
+            }
+        }
+
+        It "Should not score fields that processing the repo cannot fill" {
+            Get-RepoPriorityScore -action $script:goneRepo | Should -Be 0
+        }
+
+        It "Should not score a stale container scan or repoInfo without an upstream" {
+            $action = New-DockerActionWithScan -containerScan $null
+            $action.upstreamFound = $false
+            $action.repoInfo.lastFetched = (Get-Date).AddDays(-60)
+            Get-RepoPriorityScore -action $action | Should -Be 0
+        }
+
+        It "Should treat an unknown upstream as missing, like GetMoreInfo does" {
+            $script:goneRepo.PSObject.Properties.Remove('upstreamFound')
+            Get-RepoPriorityScore -action $script:goneRepo | Should -Be 0
+        }
+
+        It "Should not score a repo that both GetInfo and GetMoreInfo skip" {
+            Get-RepoPriorityScore -action ([PSCustomObject]@{ name = "a_b"; mirrorFound = $false; upstreamFound = $false }) | Should -Be 0
+        }
+
+        It "Should still score an upstream whose mirror is missing" {
+            $script:goneRepo.upstreamFound = $true
+            Get-RepoPriorityScore -action $script:goneRepo | Should -BeGreaterOrEqual 50
+        }
+
+        It "Should give existing repos their turn before repos that failed recently" {
+            $gone = 1..5 | ForEach-Object {
+                $copy = $script:goneRepo.PSObject.Copy()
+                $copy.name = "gone_$_"
+                $copy
+            }
+            $stale = New-DockerActionWithScan -containerScan $null -actionDockerType "Image"
+            $stale.name = "stale"
+            $stale.dependents.dependentsLastUpdated = (Get-Date).AddDays(-10)
+            $missing = New-DockerActionWithScan -containerScan $null -actionDockerType "Image"
+            $missing.name = "missing"
+            $missing.dependents = $null
+
+            $selected = @(Get-PrioritizedReposToProcess -existingForks (@($gone) + $stale + $missing) -numberOfReposToDo 5)
+            $selected.name | Should -Be @("missing", "stale")
+        }
+
+        It "Should select a repo again when its failed lookup is due" {
+            $script:goneRepo.dependentsRetry.lastAttempt = [datetime]::UtcNow.AddDays(-31)
+            Get-RepoPriorityScore -action $script:goneRepo | Should -Be 30
+        }
+    }
 }
 
 Describe "Get-PrioritizedReposToProcess" {
     It "Should return repos with highest scores first" {
         # Arrange
         $repos = @(
-            [PSCustomObject]@{ name = "complete-repo"; owner = "test"; mirrorFound = $true; actionType = [PSCustomObject]@{ actionType = "Node" }; repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }; repoSize = 100; dependents = [PSCustomObject]@{ dependents = 50; dependentsLastUpdated = Get-Date }; immutableReleasePolicy = "enabled"; immutableReleasePolicyCheckedAt = Get-Date; immutableReleaseObservationsCheckedAt = Get-Date; immutableReleaseSummary = "Enabled; no recent-release coverage available"; immutableReleases = @{ enabled = $true }; immutableReleasesCheckedAt = Get-Date }
+            [PSCustomObject]@{ name = "complete-repo"; owner = "test"; mirrorFound = $true; upstreamFound = $true; actionType = [PSCustomObject]@{ actionType = "Node" }; repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }; repoSize = 100; dependents = [PSCustomObject]@{ dependents = 50; dependentsLastUpdated = Get-Date }; immutableReleasePolicy = "enabled"; immutableReleasePolicyCheckedAt = Get-Date; immutableReleaseObservationsCheckedAt = Get-Date; immutableReleaseSummary = "Enabled; no recent-release coverage available"; immutableReleases = @{ enabled = $true }; immutableReleasesCheckedAt = Get-Date }
             [PSCustomObject]@{ name = "missing-owner" }
             [PSCustomObject]@{ name = "missing-actionType"; owner = "test"; mirrorFound = $true }
         )
@@ -419,6 +497,7 @@ Describe "Get-PrioritizedReposToProcess" {
             name = "complete-repo1"
             owner = "test"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -443,6 +522,7 @@ Describe "Get-PrioritizedReposToProcess" {
             name = "complete-repo2"
             owner = "test"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Docker" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 200
@@ -479,6 +559,7 @@ Describe "Get-PrioritizedReposToProcess" {
             name = "fresh-repo"
             owner = "test"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = Get-Date; lastFetched = (Get-Date -Format 'o') }
             repoSize = 100
@@ -495,6 +576,7 @@ Describe "Get-PrioritizedReposToProcess" {
             name = "stale-repo"
             owner = "test"
             mirrorFound = $true
+            upstreamFound = $true
             actionType = [PSCustomObject]@{ actionType = "Node" }
             repoInfo = [PSCustomObject]@{ updated_at = "2022-01-01T00:00:00Z" }  # no lastFetched — legacy stale
             repoSize = 100
