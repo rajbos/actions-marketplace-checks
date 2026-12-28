@@ -7026,7 +7026,7 @@ $script:statusFieldGroups = @{
         @('immutableReleasePolicy', 'immutableReleasePolicyReason', 'immutableReleasePolicySource', 'immutableReleasePolicyCheckedAt', 'immutableReleasePolicyChangedAt'),
         @('immutableReleases', 'immutableReleasesCheckedAt'),
         @('ossf', 'ossfScore', 'ossfDateLastUpdate'),
-        @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel')
+        @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel', 'aiDescriptionFailedAt')
     )
     repoInfo   = @(
         @('archived', 'disabled', 'updated_at', 'etag'),
