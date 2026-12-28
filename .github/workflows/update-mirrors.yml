@@ -140,7 +140,7 @@ jobs:
     name: Update mirrors (chunk ${{ matrix.chunk-id }})
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -161,6 +161,8 @@ jobs:
             Write-Error "Failed to download status.json from blob storage"
             exit 1
           }
+          # Starting point for finding out what this job changed
+          Copy-Item status.json status-baseline.json
 
       - name: Download work chunks
         uses: actions/download-artifact@v8
@@ -208,12 +210,21 @@ jobs:
             -forkNames $forkNames `
             -chunkId $chunkId
 
-      - name: Upload partial status for chunk ${{ matrix.chunk-id }}
+      # Hand over only what this job changed. Its full copy is outdated by the time it is saved and
+      # would undo what other workflows saved in the meantime.
+      - name: Collect the status changes
+        if: always()
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status-partial-${{ matrix.chunk-id }}.json" -outputFile "status-changes-${{ matrix.chunk-id }}.json"
+
+      - name: Upload status changes for chunk ${{ matrix.chunk-id }}
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: status-partial-${{ matrix.chunk-id }}
-          path: status-partial-${{ matrix.chunk-id }}.json
+          name: status-changes-${{ matrix.chunk-id }}
+          path: status-changes-${{ matrix.chunk-id }}.json
           retention-days: 1
           if-no-files-found: warn
 
@@ -265,7 +276,7 @@ jobs:
       - name: Download all partial status updates
         uses: actions/download-artifact@v8
         with:
-          pattern: status-partial-*
+          pattern: status-changes-*
           path: partial-updates/
           merge-multiple: true
 
@@ -292,6 +303,7 @@ jobs:
           }
 
       - name: Merge partial updates and save
+        id: merge
         shell: pwsh
         run: |
           . ./.github/workflows/library.ps1
@@ -299,29 +311,14 @@ jobs:
           Write-Message -message "# Consolidating Results from All Chunks" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          # Load current status
-          try {
-              $jsonContent = Get-Content status.json -Raw
-              $jsonContent = $jsonContent -replace '^\uFEFF', ''
-              $currentStatus = $jsonContent | ConvertFrom-Json
-          } catch {
-              Write-Error "Failed to parse status.json: $($_.Exception.Message)"
-              exit 1
-          }
-
-          Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] forks" -logToSummary $true
-
-          # Find all partial status files
-          $partialFiles = Get-ChildItem -Path "partial-updates" -Filter "status-partial-*.json" | Select-Object -ExpandProperty FullName
-          Write-Message -message "Found [$(DisplayIntWithDots $partialFiles.Count)] partial status files to merge" -logToSummary $true
+          # Find all status changes files
+          $partialFiles = Get-ChildItem -Path "partial-updates" -Filter "status-changes-*.json" | Select-Object -ExpandProperty FullName
+          Write-Message -message "Found [$(DisplayIntWithDots $partialFiles.Count)] status changes files to merge" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          # Merge all partial updates
-          $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialFiles
-
-          # Save merged status
-          Write-Message -message "Saving merged status with [$(DisplayIntWithDots $mergedStatus.Count)] forks" -logToSummary $true
-          SaveStatus -existingForks $mergedStatus
+          # Apply the changes of all chunks and save
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles $partialFiles
+          "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           Write-Message -message "" -logToSummary $true
           Write-Message -message "✓ Consolidation complete" -logToSummary $true
@@ -418,7 +415,7 @@ jobs:
           Write-Message -message "" -logToSummary $true
 
       - name: Upload status.json to blob storage
-        if: always()
+        if: always() && steps.merge.outputs.has-changes == 'true'
         shell: pwsh
         env:
           BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
