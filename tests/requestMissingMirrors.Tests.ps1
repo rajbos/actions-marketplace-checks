@@ -29,7 +29,7 @@ AfterAll {
 }
 
 Describe "Finding repos without a mirror" {
-    It "Should return repos that are due, those without earlier errors first, and count the others" {
+    It "Should return repos that are due, and count the others" {
         $now = [DateTime]::UtcNow
         $forks = @(
             New-Record 'o_failed' @{ lastSyncError = 'Mirror repository not found' }
@@ -48,10 +48,16 @@ Describe "Finding repos without a mirror" {
 
         $missing = Get-MissingMirrors -existingForks $forks -recheckAfterDays 30
 
-        $missing.due.name | Should -Be @('o_a', 'o_b', 'o_long-ago', 'o_failed')
+        $missing.due.name | Sort-Object | Should -Be @('o_a', 'o_b', 'o_failed', 'o_long-ago')
         $counts = $missing.counts
         $counts.total, $counts.waiting, $counts.retrying, $counts.gaveUp, $counts.checkedRecently, $counts.invalidName, $counts.failedBefore |
             Should -Be @(9, 1, 1, 1, 1, 1, 1)
+    }
+
+    It "Should not start with the same repos in every run" {
+        $forks = 1..50 | ForEach-Object { New-Record "o_$_" }
+        $orders = 1..3 | ForEach-Object { (Get-MissingMirrors -existingForks $forks -recheckAfterDays 30).due.name -join ' ' }
+        @($orders | Select-Object -Unique).Count | Should -BeGreaterThan 1
     }
 
     It "Should return an empty list when no mirror is missing" {
@@ -97,16 +103,10 @@ Describe "Requesting mirrors" {
         $repos[0].mirrorCommitSha, $repos[0].lastSynced, $repos[0].lastSyncError | Should -Be @($null, $null, $null)
         @($repos[1..2] | Where-Object { $_.mirrorRequestedAt }).Count | Should -Be 0
         $repos[1..2].mirrorRequestCheckedAt | Should -Not -Contain $null
-        $repos[2].upstreamMissCount | Should -Be 1
-        $repos[2].upstreamFound | Should -BeTrue
+        $repos.upstreamFound | Should -Be @($true, $true, $true, $true) -Because 'only the repo info run marks repos as gone'
+        $repos[2].upstreamMissCount | Should -BeNullOrEmpty
         ConvertTo-Json $repos[3] | Should -BeExactly $unclear
         (Get-MissingMirrors -existingForks $repos -recheckAfterDays 30).due.name | Should -Be 'o_error'
-    }
-
-    It "Should mark a repo as gone after the third miss" {
-        $action = New-Record 'o_gone' @{ upstreamMissCount = 2; upstreamLastMissAt = [DateTime]::UtcNow.AddDays(-2) }
-        Invoke-MirrorRequests -repos @($action) @limits -dryRun $false | Out-Null
-        $action.upstreamFound | Should -BeFalse
     }
 
     It "Should stop at <reason>" -ForEach @(
@@ -194,6 +194,57 @@ Describe "Creating a requested mirror" {
     }
 }
 
+Describe "Pushing to a new mirror" {
+    BeforeAll {
+        # Load the real function under another name: ForkActionRepo is a stub in this file
+        $path = Resolve-Path "$PSScriptRoot/../.github/workflows/functions.ps1"
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
+        $function = $ast.Find({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'ForkActionRepo' }, $true)
+        . ([scriptblock]::Create($function.Extent.Text.Replace('function ForkActionRepo', 'function New-RealMirror')))
+        function git { }
+    }
+    BeforeEach {
+        $script:tempDir = "$TestDrive/mirrors"
+        Mock Write-Host { }
+        Mock Write-Warning { }
+        Mock Start-Sleep { }
+        Mock Disable-GitHubActions { $false }
+        Mock git { $global:LASTEXITCODE = 0 }
+    }
+
+    It "Should not push when Actions cannot be disabled" {
+        Mock ApiCall { if ($method -eq 'POST') { $true } elseif ($url -like '*/o/repo') { [pscustomobject]@{ full_name = 'o/repo' } } }
+
+        New-RealMirror -owner 'o' -repo 'repo' | Should -BeFalse
+
+        Should -Invoke Disable-GitHubActions -Times 1 -Exactly
+        Should -Invoke git -Times 0 -Exactly
+    }
+
+    It "Should not push to an empty mirror in a later sync either" {
+        Mock Compare-RepositoryCommitHashes { @{ can_compare = $false; error = 'empty' } }
+        $script:gitCommands = @()
+        Mock Invoke-GitCommandWithRetry {
+            $script:gitCommands += $GitCommand
+            if ($GitCommand -eq 'clone') { New-Item -ItemType Directory 'o_repo' | Out-Null }
+            @{ Success = $true }
+        }
+        Mock git {
+            $global:LASTEXITCODE = 0
+            if ("$args" -eq 'symbolic-ref --short HEAD') { 'main' }
+            elseif ("$args" -eq 'rev-parse HEAD' -and -not $script:wasReset) { $global:LASTEXITCODE = 128; 'fatal: unknown revision' }
+            elseif ("$args" -like 'reset *') { $script:wasReset = $true }
+        }
+        $script:wasReset = $false
+
+        $result = SyncMirrorWithUpstream -owner 'org' -repo 'o_repo' -upstreamOwner 'o' -upstreamRepo 'repo' -access_token 't'
+
+        $result.success | Should -BeFalse
+        $result.message | Should -BeLike 'Could not disable GitHub Actions*'
+        $gitCommands | Should -Be @('clone', 'fetch')
+    }
+}
+
 Describe "Running the script on a status file" {
     BeforeAll {
         # Run it in its own folder, with a library that has no network access
@@ -232,7 +283,8 @@ function GetRateLimitInfo { }
 
     It "Should fill the queue up to its limit" {
         $records = Invoke-Script '-dryRun $false -maxWaitingMirrors 5'
-        @($records | Where-Object { $_.mirrorRequestedAt }).name | Should -Be @('o_new1', 'o_new2', 'o_waiting', 'o_retry', 'o_rechecked')
+        @($records | Where-Object { $_.mirrorRequestedAt }).Count | Should -Be 5
+        @($records | Where-Object { $_.mirrorRequestedAt -and $_.name -like 'o_new*' }).Count | Should -Be 2
     }
 }
 

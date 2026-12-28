@@ -24,7 +24,7 @@ function Get-MissingMirrors {
     .SYNOPSIS
     Returns the repos without a mirror that are due for a request, and the counts of all the others.
     .DESCRIPTION
-    Repos without earlier sync errors come first, because their mirror is the most likely to succeed.
+    The order is random, so repos that never give a clear answer cannot keep the others from their turn.
     #>
     Param (
         $existingForks,
@@ -59,7 +59,7 @@ function Get-MissingMirrors {
             $action
         }
     }
-    $due = @($due | Sort-Object -Property { [bool]$_.lastSyncError }, name)
+    $due = @($due | Sort-Object -Property { Get-Random })
     return @{ due = $due; counts = $counts }
 }
 
@@ -109,14 +109,10 @@ function Invoke-MirrorRequests {
             }
 
             if ($result.state -eq "available") {
-                Clear-UpstreamMisses -action $action
                 Add-MirrorRequest -action $action
                 continue
             }
-            if ($result.state -eq "gone" -and (Add-UpstreamMiss -action $action)) {
-                # From now on upstream-recheck.ps1 looks it up
-                Set-ActionField -action $action -name "upstreamFound" -value $false
-            }
+            # Marking a repo as gone is up to the repo info run. This lookup can be outdated when it is saved.
             Set-ActionField -action $action -name "mirrorRequestCheckedAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
         }
     }
