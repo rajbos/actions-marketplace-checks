@@ -639,12 +639,12 @@ function GetImmutableReleasePolicy {
     50-minute run time budget). Draft releases are excluded here so they are
     never counted as published releases, per the issue #265 acceptance criteria.
 
-    This function only reports what releases currently exist (id, tag name,
-    published timestamp) - it does NOT determine per-release immutability itself.
+    Each release carries GitHub's own "immutable" flag, which is public for every
+    repository. The repository setting (GET /repos/{owner}/{repo}/immutable-releases)
+    is not: it returns 404 without admin access, also when the setting is on.
     Merge-ImmutableReleaseObservations (library.ps1) is responsible for turning
     this snapshot into (or reconciling it against) the append-only observation
-    history; actually determining whether a given release is immutable is left to
-    a future collector (issue #266).
+    history.
 
     .PARAMETER owner
     The upstream repository owner (organization or user login).
@@ -670,7 +670,8 @@ function GetImmutableReleasePolicy {
     .OUTPUTS
     Hashtable with:
       Releases  - array of hashtables (releaseId, tagName, publishedAt,
-                  releaseTargetCommitish) for every non-draft release found;
+                  releaseTargetCommitish, immutabilityState) for every
+                  non-draft release found;
                   empty array when none/on error. Among the newest releases
                   (up to 10) that do NOT already have a resolvedCommitSha
                   recorded in existingObservations, each entry also carries
@@ -766,6 +767,8 @@ function GetImmutableReleaseObservations {
             tagName                = $_.tag_name
             publishedAt            = $_.published_at
             releaseTargetCommitish = $_.target_commitish
+            # A missing flag stays "unknown", it is never read as "notImmutable"
+            immutabilityState      = if ($_.immutable -is [bool]) { if ($_.immutable) { "immutable" } else { "notImmutable" } } else { "unknown" }
         }
     })
 
@@ -1681,22 +1684,12 @@ function GetInfo {
         }
 
         # Store append-only per-release immutable-release observations (issue #265).
-        # This only records which releases currently exist (draft releases excluded);
-        # it never determines or backfills whether a release is actually immutable,
-        # and never rewrites a previously recorded observation - see
-        # Merge-ImmutableReleaseObservations in library.ps1 for the append-only merge
-        # rules. Refreshed on the same 30-day cadence as immutableReleasePolicy above.
+        # This records which releases currently exist (draft releases excluded) and
+        # whether GitHub reports them as immutable. It never rewrites a previously
+        # recorded observation - see Merge-ImmutableReleaseObservations in library.ps1
+        # for the append-only merge rules.
         $hasImmutableReleaseObservationsCheckedAtField = Get-Member -inputobject $action -name "immutableReleaseObservationsCheckedAt" -Membertype Properties
-        $needsImmutableReleaseObservationsCheck = $false
-        if (!$hasImmutableReleaseObservationsCheckedAtField -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
-            $needsImmutableReleaseObservationsCheck = $true
-        }
-        else {
-            $daysSinceLastCheck = (Get-Date) - $action.immutableReleaseObservationsCheckedAt
-            if ($daysSinceLastCheck.Days -gt 30) {
-                $needsImmutableReleaseObservationsCheck = $true
-            }
-        }
+        $needsImmutableReleaseObservationsCheck = Test-ImmutableReleaseObservationsNeedsRefresh -action $action
 
         if ($needsImmutableReleaseObservationsCheck) {
             ($owner, $repo) = GetOrgActionInfo($action.name)
