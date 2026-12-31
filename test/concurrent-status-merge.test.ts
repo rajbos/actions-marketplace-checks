@@ -46,6 +46,11 @@ test('never mixes the fields of one measurement or of one response', () => {
     { vulnerabilityStatus: { critical: 1, high: 5 } });
   assert.deepEqual(scan.conflicts, [{ action: 'a', path: 'vulnerabilityStatus' }]);
   assert.deepEqual(scan.actions[0]!.vulnerabilityStatus, { critical: 2, high: 1 });
+  for (const field of ['containerScan', 'exampleImplementation']) {
+    const nested = merge({ actionType: { [field]: { a: 1, b: 1 } } }, { actionType: { [field]: { a: 2, b: 1 } } },
+      { actionType: { [field]: { a: 1, b: 2 } } });
+    assert.deepEqual(nested.conflicts, [{ action: 'a', path: `actionType.${field}` }]);
+  }
   const etag = merge({ repoInfo: { etag: '1', archived: false } }, { repoInfo: { etag: '2', archived: false, stars: 1 } },
     { repoInfo: { etag: '1', archived: true, forks: 2 } });
   assert.deepEqual(etag.conflicts, [{ action: 'a', path: 'repoInfo.archived' }]);

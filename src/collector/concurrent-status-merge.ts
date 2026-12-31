@@ -6,8 +6,8 @@ const missing = Symbol('missing');
 type Value = unknown | typeof missing;
 
 /** These hold one measurement: their fields only make sense together, so they are never mixed. */
-const measurements = new Set(['containerScan', 'vulnerabilityStatus', 'dependents', 'dependentsRetry', 'immutableReleaseCoverage',
-  'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation']);
+const measurements = new Set(['actionType.containerScan', 'vulnerabilityStatus', 'dependents', 'dependentsRetry', 'immutableReleaseCoverage',
+  'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'actionType.exampleImplementation']);
 
 /** Fields that come from one response or check, per parent object ('' is the record itself). */
 const fieldGroups: Readonly<Record<string, readonly (readonly string[])[]>> = {
