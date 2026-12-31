@@ -646,3 +646,62 @@ test('getActionsCount reads the total from the stats endpoint', async t => {
   await assert.rejects(getActionsCount('https://example.invalid'), /no usable total/);
   await assert.rejects(getActionsCount('https://example.invalid'), /HTTP 500/);
 });
+
+// The API returns stored records with their keys sorted
+function asStoredByApi(value) {
+  if (Array.isArray(value)) return value.map(asStoredByApi);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, asStoredByApi(value[key])]));
+  }
+  return value;
+}
+
+function scannedAction() {
+  return {
+    owner: 'o',
+    name: 'n',
+    repoInfo: { updated_at: '2026-12-01T00:00:00Z', archived: false },
+    actionType: { actionType: 'Node', exampleImplementation: { version: 1, status: 'unknown', evidence: [{ path: 'action.yml', gitBlobSha: 'abc' }] } },
+    immutableReleaseObservations: [{ releaseId: 1, tagName: 'v1', immutabilityState: 'unknown' }],
+    immutableReleaseObservationsCheckedAt: '2026-12-01T00:00:00Z',
+    immutableReleaseCoverage: { releasesConsidered: 1, immutableCount: 0, unknownCount: 1 }
+  };
+}
+
+test('needsUpdate ignores the key order of stored records', () => {
+  const candidate = scannedAction();
+  const stored = asStoredByApi(candidate);
+  assert.notStrictEqual(JSON.stringify(stored), JSON.stringify(candidate));
+  assert.strictEqual(needsUpdate(stored, candidate), false);
+});
+
+test('needsUpdate still sees a changed value or array order in records with another key order', () => {
+  const stored = asStoredByApi(scannedAction());
+
+  const observed = scannedAction();
+  observed.immutableReleaseObservations[0].immutabilityState = 'immutable';
+  assert.strictEqual(needsUpdate(stored, observed), true);
+
+  const covered = scannedAction();
+  covered.immutableReleaseCoverage.immutableCount = 1;
+  assert.strictEqual(needsUpdate(stored, covered), true);
+
+  const inspected = scannedAction();
+  inspected.actionType.exampleImplementation.evidence[0].gitBlobSha = 'def';
+  assert.strictEqual(needsUpdate(stored, inspected), true);
+
+  const twoReleases = scannedAction();
+  twoReleases.immutableReleaseObservations.push({ releaseId: 2, tagName: 'v2', immutabilityState: 'unknown' });
+  const reordered = { ...twoReleases, immutableReleaseObservations: [...twoReleases.immutableReleaseObservations].reverse() };
+  assert.strictEqual(needsUpdate(asStoredByApi(twoReleases), reordered), true);
+});
+
+test('needsUpdate compares the sent fields when updated_at is missing', () => {
+  const candidate = scannedAction();
+  delete candidate.repoInfo;
+  // The list endpoint adds fields of its own, which are not part of the upload
+  const stored = { ...asStoredByApi(candidate), etag: 'x', lastSyncedUtc: '2026-12-02T00:00:00Z' };
+  assert.strictEqual(needsUpdate(stored, candidate), false);
+  assert.strictEqual(needsUpdate(stored, { ...candidate, description: 'new' }), true);
+  assert.strictEqual(needsUpdate(stored, { ...candidate, repoInfo: { updated_at: '2026-12-01T00:00:00Z' } }), true);
+});

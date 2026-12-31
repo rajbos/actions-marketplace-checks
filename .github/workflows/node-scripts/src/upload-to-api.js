@@ -211,6 +211,21 @@ function trimReleaseInfoToLatest(actionData, maxReleases) {
 }
 
 /**
+ * Compares two JSON values, ignoring the order of object keys (array order counts).
+ *
+ * The API stores its records with sorted keys, while status.json keeps the order
+ * PowerShell wrote them in. Comparing the plain JSON text therefore reports a
+ * change for identical data.
+ */
+function jsonEqual(a, b) {
+  const sortKeys = (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([x], [y]) => (x < y ? -1 : 1)))
+      : value;
+  return JSON.stringify(a, sortKeys) === JSON.stringify(b, sortKeys);
+}
+
+/**
  * Checks whether the append-only immutableReleaseObservations history differs
  * between what the API already has and the current status.json candidate.
  *
@@ -235,7 +250,7 @@ function immutableReleaseObservationsChanged(existingAction, candidateAction) {
 
   if (existingObservations.length > 0) {
     try {
-      if (JSON.stringify(existingObservations) !== JSON.stringify(candidateObservations)) {
+      if (!jsonEqual(existingObservations, candidateObservations)) {
         return true;
       }
     } catch (jsonError) {
@@ -318,7 +333,7 @@ function immutableReleaseCoverageChanged(existingAction, candidateAction) {
   }
 
   try {
-    return JSON.stringify(existingCoverage) !== JSON.stringify(candidateCoverage);
+    return !jsonEqual(existingCoverage, candidateCoverage);
   } catch (jsonError) {
     // If we can't safely compare, assume it changed so the coverage summary
     // is never silently left stale.
@@ -470,8 +485,8 @@ function needsUpdate(existingAction, candidateAction) {
       if (immutableReleaseObservationsChanged(existingAction, candidateAction)) {
         return true;
       }
-      if (JSON.stringify(existingAction.actionType?.exampleImplementation ?? null) !==
-          JSON.stringify(candidateAction.actionType?.exampleImplementation ?? null)) {
+      if (!jsonEqual(existingAction.actionType?.exampleImplementation ?? null,
+          candidateAction.actionType?.exampleImplementation ?? null)) {
         return true;
       }
       const candidateDependents = candidateAction.dependents;
@@ -489,8 +504,10 @@ function needsUpdate(existingAction, candidateAction) {
     }
   }
 
-  // If either side is missing updated_at, assume it needs update
-  return true;
+  // Without updated_at on both sides, compare every field that would be sent.
+  // Always uploading these would use up the upload limit on unchanged entries.
+  return Object.keys(candidateAction).some(
+    field => !jsonEqual(existingAction[field] ?? null, candidateAction[field] ?? null));
 }
 
 /**
