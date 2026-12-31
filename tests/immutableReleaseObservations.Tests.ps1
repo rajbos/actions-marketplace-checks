@@ -89,6 +89,20 @@ Describe 'GetImmutableReleaseObservations' {
         $result.Releases[0].publishedAt | Should -Be "2024-05-01T12:00:00Z"
     }
 
+    It 'Should read the immutable flag of each release, and report a missing flag as unknown' {
+        Mock ApiCall {
+            return @(
+                [PSCustomObject]@{ id = 3; tag_name = "v3"; draft = $false; published_at = "2024-03-01T00:00:00Z"; immutable = $true }
+                [PSCustomObject]@{ id = 2; tag_name = "v2"; draft = $false; published_at = "2024-02-01T00:00:00Z"; immutable = $false }
+                [PSCustomObject]@{ id = 1; tag_name = "v1"; draft = $false; published_at = "2024-01-01T00:00:00Z" }
+            )
+        }
+
+        $result = GetImmutableReleaseObservations -owner "test-owner" -repo "test-repo" -accessToken "token" -startTime (Get-Date)
+
+        $result.Releases.immutabilityState | Should -Be @("immutable", "notImmutable", "unknown")
+    }
+
     It 'Should return an error result with repo_not_found on a 404 from ApiCall' {
         Mock ApiCall {
             return @{ Error = $true; StatusCode = 404; Message = "Not Found" }
@@ -456,6 +470,61 @@ Describe 'Merge-ImmutableReleaseObservations' {
         $merged[0].immutabilityState | Should -Not -Be "notImmutable"
     }
 
+    It 'Should record the reported state for a newly observed release' {
+        $current = @(
+            @{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "notImmutable" }
+            @{ releaseId = 2; tagName = "v2.0.0"; publishedAt = "2024-02-01T00:00:00Z"; immutabilityState = "immutable" }
+        )
+
+        $merged = Merge-ImmutableReleaseObservations -existingObservations $null -currentReleases $current -observedAt (Get-Date) -source "src"
+        $coverage = Get-ImmutableReleaseCoverage -observations $merged
+
+        $merged.immutabilityState | Should -Be @("notImmutable", "immutable")
+        $coverage.immutableCount | Should -Be 1
+        $coverage.notImmutableCount | Should -Be 1
+        $coverage.latestReleaseImmutable | Should -Be "immutable"
+    }
+
+    It 'Should append the reported state once for a release recorded as unknown, keeping the old entry and known metadata' {
+        $existing = @(
+            @{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "unknown"; status = "present"; observedAt = (Get-Date).AddDays(-10); source = "src"; resolvedCommitSha = "abc" }
+        )
+        $current = @(@{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "immutable" })
+
+        $merged = Merge-ImmutableReleaseObservations -existingObservations $existing -currentReleases $current -observedAt (Get-Date).AddMinutes(-1) -source "src"
+        $again = Merge-ImmutableReleaseObservations -existingObservations $merged -currentReleases $current -observedAt (Get-Date) -source "src"
+
+        $merged.immutabilityState | Should -Be @("unknown", "immutable")
+        $merged[1].resolvedCommitSha | Should -Be "abc"
+        $again.Count | Should -Be 2
+        (Get-ImmutableReleaseCoverage -observations $again).unknownCount | Should -Be 0
+    }
+
+    It 'Should append a change between known states, and ignore an unknown state after a known one' {
+        $existing = @(
+            @{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "notImmutable"; status = "present"; observedAt = (Get-Date).AddDays(-10); source = "src" }
+        )
+        $release = @{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "immutable" }
+
+        $merged = Merge-ImmutableReleaseObservations -existingObservations $existing -currentReleases @($release) -observedAt (Get-Date).AddMinutes(-1) -source "src"
+        $merged.immutabilityState | Should -Be @("notImmutable", "immutable")
+
+        $release.immutabilityState = "unknown"
+        $again = Merge-ImmutableReleaseObservations -existingObservations $merged -currentReleases @($release) -observedAt (Get-Date) -source "src"
+        $again.Count | Should -Be 2
+    }
+
+    It 'Should correct unknown states only for the newest 10 releases, to limit the size of the history' {
+        $existing = @(1..25 | ForEach-Object { @{ releaseId = $_; tagName = "v$_"; publishedAt = ([datetime]"2024-01-01").AddDays($_); immutabilityState = "unknown"; status = "present"; observedAt = (Get-Date).AddDays(-10); source = "src" } })
+        $current = @(1..25 | ForEach-Object { @{ releaseId = $_; tagName = "v$_"; publishedAt = ([datetime]"2024-01-01").AddDays($_); immutabilityState = "notImmutable" } })
+
+        $merged = Merge-ImmutableReleaseObservations -existingObservations $existing -currentReleases $current -observedAt (Get-Date) -source "src"
+
+        $merged.Count | Should -Be 35
+        @($merged | Select-Object -Last 10).releaseId | Sort-Object | Should -Be @(16..25)
+        (Get-ImmutableReleaseCoverage -observations $merged).notImmutableCount | Should -Be 10
+    }
+
     It 'Should not touch or duplicate an existing observation for a release that is still present' {
         $existing = @(
             @{ releaseId = 1; tagName = "v1.0.0"; publishedAt = "2024-01-01T00:00:00Z"; immutabilityState = "immutable"; status = "present"; observedAt = (Get-Date).AddDays(-10); source = "src" }
@@ -721,6 +790,26 @@ Describe 'Merge-ImmutableReleaseObservations' {
 
         # No new entries at all - releaseTargetCommitish alone must never trigger a backfill.
         $merged.Count | Should -Be 30
+    }
+}
+
+Describe 'Test-ImmutableReleaseObservationsNeedsRefresh' {
+    It 'Should return <expected> when checked <days> days ago with <unknown> unknown releases' -ForEach @(
+        @{ days = 2; unknown = 3; expected = $true }
+        @{ days = 0; unknown = 3; expected = $false }
+        @{ days = 2; unknown = 0; expected = $false }
+        @{ days = 31; unknown = 0; expected = $true }
+    ) {
+        $action = [PSCustomObject]@{
+            immutableReleaseObservationsCheckedAt = (Get-Date).AddDays(-$days)
+            immutableReleaseCoverage = [PSCustomObject]@{ unknownCount = $unknown }
+        }
+        Test-ImmutableReleaseObservationsNeedsRefresh -action $action | Should -Be $expected
+    }
+
+    It 'Should return true for a missing or unparsable timestamp' {
+        Test-ImmutableReleaseObservationsNeedsRefresh -action ([PSCustomObject]@{ name = "a" }) | Should -Be $true
+        Test-ImmutableReleaseObservationsNeedsRefresh -action ([PSCustomObject]@{ immutableReleaseObservationsCheckedAt = "nope" }) | Should -Be $true
     }
 }
 

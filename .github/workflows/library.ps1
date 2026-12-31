@@ -2544,19 +2544,20 @@ function GetRepoReleases {
 
     Behavior, keyed by GitHub release id:
       - A release seen for the first time gets exactly one new observation appended
-        with immutabilityState "unknown" - this function does not itself determine
-        true immutability (that is a later collector's job, e.g. issue #266); it
-        never invents "immutable"/"notImmutable" from a repo's current policy.
-      - A release that is already known and still present is left completely alone;
-        no existing entry is ever mutated and no duplicate "still present" entry is
-        appended, so a later policy change cannot silently rewrite history.
+        with the immutabilityState GitHub reported for that release, or "unknown"
+        when the caller supplied none. It never invents "immutable"/"notImmutable"
+        from a repo's current policy.
+      - A release that is already known and still present gets no duplicate entry.
+        A new entry is appended only when the reported immutabilityState differs
+        from the last one, or when release-integrity metadata was gained. Existing
+        entries are never mutated.
       - A release that was previously observed but is missing from the current
         fetch gets a new observation appended with status "deleted" - the absence
         is recorded as its own event rather than erasing or overwriting the prior
         "present" observation(s).
       - A release that reappears after being marked "deleted" gets a new "present"
-        observation appended, carrying forward its last known immutabilityState
-        (still never inventing a new state).
+        observation appended with the reported immutabilityState, or its last
+        known one when none was reported.
 
     The returned array is always the existing observations plus zero or more new
     entries - existing elements are never removed or edited in place, satisfying
@@ -2574,7 +2575,8 @@ function GetRepoReleases {
     resolvedCommitSha/releaseTargetCommitish/tagReleaseMismatch (issue #267) when
     the caller resolved them - typically bounded to the newest releases only, to
     limit extra API calls; absent/unresolved values are carried through as $null
-    rather than guessed.
+    rather than guessed. May also carry immutabilityState ("immutable"/
+    "notImmutable") as reported by GitHub; anything else counts as not reported.
 
     .PARAMETER observedAt
     The datetime this observation batch was made.
@@ -2629,6 +2631,16 @@ function Merge-ImmutableReleaseObservations {
         }
     }
 
+    # Histories recorded before the collector read GitHub's flag are all "unknown".
+    # Only the releases Get-ImmutableReleaseCoverage looks at (newest 10) get an
+    # extra entry to correct that, so long histories do not double in size.
+    $coverageReleaseLimit = 10
+    $coverageReleaseIds = New-Object System.Collections.Generic.HashSet[object]
+    $currentNewestFirst = @($current | Where-Object { $null -ne $_ } | Sort-Object -Property { try { [datetime]$_.publishedAt } catch { [datetime]::MinValue } } -Descending)
+    foreach ($release in ($currentNewestFirst | Select-Object -First $coverageReleaseLimit)) {
+        [void]$coverageReleaseIds.Add($release.releaseId)
+    }
+
     $newEntries = [System.Collections.Generic.List[hashtable]]::new()
     $seenReleaseIds = New-Object System.Collections.Generic.HashSet[object]
 
@@ -2636,6 +2648,7 @@ function Merge-ImmutableReleaseObservations {
         if ($null -eq $release) { continue }
         $rid = $release.releaseId
         [void]$seenReleaseIds.Add($rid)
+        $reportedState = if ($release.immutabilityState -in @("immutable", "notImmutable")) { $release.immutabilityState } else { $null }
 
         # Release/tag integrity context (issue #267). releaseTargetCommitish
         # comes straight off the releases list and is present for every
@@ -2650,13 +2663,13 @@ function Merge-ImmutableReleaseObservations {
         $tagReleaseMismatch = $release.tagReleaseMismatch
 
         if (-not $latestByReleaseId.ContainsKey($rid)) {
-            # Never observed before - append a first observation. Always "unknown":
-            # no backfill claims are invented from the repo's current policy.
+            # Never observed before - append a first observation. Without a reported
+            # state it is "unknown", never derived from the repo's current policy.
             $newEntries.Add(@{
                 releaseId              = $rid
                 tagName                = $release.tagName
                 publishedAt            = $release.publishedAt
-                immutabilityState      = "unknown"
+                immutabilityState      = if ($null -ne $reportedState) { $reportedState } else { "unknown" }
                 status                 = "present"
                 observedAt             = $observedAt
                 source                 = $source
@@ -2667,15 +2680,16 @@ function Merge-ImmutableReleaseObservations {
         }
         else {
             $prior = $latestByReleaseId[$rid]
+            $currentState = if ($null -ne $reportedState) { $reportedState } else { $prior.immutabilityState }
             if ($prior.status -eq "deleted") {
                 # Reappeared after being observed missing - record the reappearance
-                # as a new event, carrying forward the last known state rather than
-                # guessing a new one.
+                # as a new event, carrying forward the last known state when none was
+                # reported rather than guessing a new one.
                 $newEntries.Add(@{
                     releaseId              = $rid
                     tagName                = $release.tagName
                     publishedAt            = $release.publishedAt
-                    immutabilityState      = $prior.immutabilityState
+                    immutabilityState      = $currentState
                     status                 = "present"
                     observedAt             = $observedAt
                     source                 = $source
@@ -2686,14 +2700,14 @@ function Merge-ImmutableReleaseObservations {
             }
             else {
                 # Already known and still present - normally left completely
-                # untouched (the recorded immutabilityState/status must never be
-                # rewritten). However, if release-integrity metadata (issue #267)
+                # untouched (recorded entries must never be rewritten). A changed
+                # immutabilityState is appended as a new event. Likewise, if
+                # release-integrity metadata (issue #267)
                 # is now available that the prior entry didn't have - specifically
                 # a resolvedCommitSha (and its derived tagReleaseMismatch) that a
                 # bounded, newest-10 resolution attempt just obtained - append a
-                # metadata-only update event carrying forward the prior
-                # immutabilityState unchanged, so that newly resolved context is
-                # not silently discarded forever.
+                # update event, so that newly resolved context is not silently
+                # discarded forever.
                 #
                 # Deliberately NOT triggered by releaseTargetCommitish alone:
                 # GetImmutableReleaseObservations supplies it unconditionally for
@@ -2710,7 +2724,9 @@ function Merge-ImmutableReleaseObservations {
                 # triggers it, just never used to trigger one by itself.
                 $gainedResolvedCommitSha = ($null -eq $prior.resolvedCommitSha) -and ($null -ne $resolvedCommitSha)
                 $gainedTagReleaseMismatch = ($null -eq $prior.tagReleaseMismatch) -and ($null -ne $tagReleaseMismatch)
-                if ($gainedResolvedCommitSha -or $gainedTagReleaseMismatch) {
+                $priorStateIsKnown = $prior.immutabilityState -in @("immutable", "notImmutable")
+                $stateChanged = ($currentState -ne $prior.immutabilityState) -and ($priorStateIsKnown -or $coverageReleaseIds.Contains($rid))
+                if ($gainedResolvedCommitSha -or $gainedTagReleaseMismatch -or $stateChanged) {
                     # Merge rather than overwrite: keep whichever value (new or
                     # prior) is non-null for each field, so a field already known
                     # is never regressed back to null just because this pass
@@ -2722,7 +2738,7 @@ function Merge-ImmutableReleaseObservations {
                         releaseId              = $rid
                         tagName                = $release.tagName
                         publishedAt            = $release.publishedAt
-                        immutabilityState      = $prior.immutabilityState
+                        immutabilityState      = $currentState
                         status                 = "present"
                         observedAt             = $observedAt
                         source                 = $source
@@ -4436,6 +4452,40 @@ function Test-ImmutableReleasesNeedsRefresh {
     }
 }
 
+function Test-ImmutableReleaseObservationsNeedsRefresh {
+    <#
+    .SYNOPSIS
+    Decides whether an action's releases need to be (re)observed.
+
+    .DESCRIPTION
+    Same 30-day cadence as Test-ImmutableReleasePolicyNeedsRefresh above, except
+    that coverage which still counts "unknown" releases is due after one day.
+    GitHub reports the immutable flag on every release, so those are records from
+    before the collector read it, and one new check resolves them.
+
+    .PARAMETER action
+    The action object to inspect.
+
+    .OUTPUTS
+    Boolean - $true when the releases need to be (re)observed.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -eq $action.immutableReleaseObservationsCheckedAt) {
+        return $true
+    }
+
+    $maxAgeInDays = if ($action.immutableReleaseCoverage.unknownCount -gt 0) { 1 } else { 30 }
+    try {
+        return ((Get-Date) - [datetime]$action.immutableReleaseObservationsCheckedAt).TotalDays -gt $maxAgeInDays
+    }
+    catch {
+        return $true
+    }
+}
+
 function Test-DependentsRetryDue {
     Param ( $action )
 
@@ -4675,19 +4725,12 @@ function Get-RepoPriorityScore {
     # initial pass) or the last check is stale/unparsable. This only controls how often
     # we re-scan the upstream releases list for newly-published/removed releases - it
     # never rewrites an already-recorded observation (see Merge-ImmutableReleaseObservations).
-    $hasImmutableReleaseObservationsCheckedAt = Get-Member -inputobject $action -name "immutableReleaseObservationsCheckedAt" -Membertype Properties
+    # Coverage with "unknown" releases is due sooner, see the helper.
     if (!$getMoreInfoRuns -or !$getInfoRuns) {
         # A failed check is not stored, so without an upstream this would never be done
     }
-    elseif (!$hasImmutableReleaseObservationsCheckedAt -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
+    elseif (Test-ImmutableReleaseObservationsNeedsRefresh -action $action) {
         $score += 15
-    }
-    else {
-        try {
-            $daysSinceCheck = ((Get-Date) - [datetime]$action.immutableReleaseObservationsCheckedAt).TotalDays
-            if ($daysSinceCheck -gt 30) { $score += 15 }
-        }
-        catch { $score += 15 }
     }
 
     # Missing immutableReleaseCoverage (issue #266) despite already having
