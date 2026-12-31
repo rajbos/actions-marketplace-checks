@@ -43,7 +43,7 @@ test('collects GraphQL, tags, mirror scanning, releases and setting in source or
 });
 
 test('marks confirmed GraphQL missing repositories without fetching later data', async () => {
-  const action: CollectorAction = { name: 'owner_repo', upstreamFound: true };
+  const action: CollectorAction = { name: 'owner_repo', upstreamFound: true, upstreamMissCount: 2, upstreamLastMissAt: '2026-01-01T00:00:00Z' };
   let requests = 0;
   const client = { stoppedReason: null, async request(): Promise<GitHubResult> {
     requests++;

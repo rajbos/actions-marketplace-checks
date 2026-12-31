@@ -10,8 +10,8 @@ import type { BlobTransport } from '../src/collector/blob-storage.js';
 import type { GitHubRequest, GitHubResult } from '../src/collector/github-api.js';
 
 const initial = [
-  { name: 'o_missing', owner: 'o', upstreamFound: false },
-  { name: 'o_unavailable', owner: 'o', upstreamAvailable: false },
+  { name: 'o_missing', owner: 'o', upstreamFound: false, upstreamMissCount: 3 },
+  { name: 'o_unavailable', owner: 'o', upstreamAvailable: false, upstreamMissCount: 3 },
   { name: 'other', owner: 'o', upstreamFound: true, value: 1 },
 ];
 const env = { BLOB_SAS_TOKEN: 'https://storage.example.test/container?sig=fixture' };
@@ -37,6 +37,7 @@ test('blob workflow reconciles confirmed deletes after an ETag conflict and part
   const storage = () => new ConditionalBlobStorage(transport);
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       const name = request.url.split('/').at(-1)!;
       if (request.method === 'GET') return {
         kind: 'success', etag: null,
@@ -69,6 +70,7 @@ test('changed blob target aborts before any deletion or write', async (t) => {
   });
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       if (request.method === 'DELETE') deletes++;
       return { kind: 'success', etag: null, data: { name: 'o_missing', id: 1, owner: { login: 'example' } } };
     },
@@ -98,6 +100,7 @@ test('a concurrent target change after deletion blocks conditional reconciliatio
   });
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       if (request.method === 'GET') return {
         kind: 'success', etag: null, data: { name: 'o_missing', id: 1, owner: { login: 'example' } },
       };

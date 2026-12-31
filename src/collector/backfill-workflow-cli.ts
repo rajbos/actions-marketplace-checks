@@ -52,7 +52,7 @@ export async function runBackfillWorkflowCli(
     if (kind === 'version-refresh') {
       const limit = integer(values.limit, 0);
       if (limit === null) throw new Error('Version refresh requires --limit');
-      extra.push('--limit', String(limit));
+      extra.push('--limit', String(limit), '--exclusive-lock-held');
     } else {
       extra.push('--exclusive-lock-held');
       for (const key of ['max-runtime-minutes', 'max-single-wait-minutes'] as const) {

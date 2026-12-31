@@ -7,6 +7,7 @@ import { runCreationWorkflowCli } from '../collector/creation-workflow-cli.js';
 import { runLocalMirrorRetries } from '../collector/local-mirror-retry.js';
 import { runReportCli } from '../collector/report-cli.js';
 import { runStatusSchemaCli } from '../collector/status-schema-cli.js';
+import { runRequestMirrorsCli, runUpstreamRecheckCli } from '../collector/upstream-maintenance-cli.js';
 import type { CollectorPipelineDependencies } from '../collector/collector-pipeline.js';
 
 function expectCode(actual: number, expected: number, stage: string): void {
@@ -54,6 +55,15 @@ export async function runOfflineSmoke(directory: string): Promise<void> {
   expectCode(await runStatusSchemaCli(['--status', status], {}), 0, 'status schema');
   expectCode(await runReportCli(['--status', status, '--output-directory', join(directory, 'report'), '--alerts-fixture', alerts], {},
     async () => { throw new Error('Unexpected GitHub request'); }, now(), async () => { throw new Error('Unexpected blob request'); }), 0, 'report');
+
+  const maintenance = join(directory, 'maintenance-fixture.json');
+  await writeFile(maintenance, JSON.stringify([{ name: 'o_back', upstreamFound: false }, { name: 'o_unmirrored', upstreamFound: true }]));
+  const lookups = async () => ({ stoppedReason: null, request: async ({ url }: { url: string }) =>
+    ({ kind: 'success' as const, etag: null, data: { full_name: url.replace(/^repos\//, '') } }) });
+  expectCode(await runUpstreamRecheckCli(['--status', maintenance, '--apply'], {}, lookups, now), 0, 'upstream recheck');
+  expectCode(await runRequestMirrorsCli(['--status', maintenance, '--apply'], {}, lookups, now), 0, 'mirror requests');
+  const requested = JSON.parse(await readFile(maintenance, 'utf8')) as Array<{ mirrorRequestedAt?: string }>;
+  if (requested.some((item) => !item.mirrorRequestedAt)) throw new Error('Expected a mirror request for both actions');
 
   const mirrorWork = join(directory, 'mirror'); await mkdir(mirrorWork);
   const queue = join(directory, 'mirror-retry-fixture.json');

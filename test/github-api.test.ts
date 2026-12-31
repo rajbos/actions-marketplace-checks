@@ -296,3 +296,52 @@ test('blocks untrusted links and propagates malformed data explicitly', async ()
   assert.equal((await malformed.request({ method: 'GET', url: 'repos/a/b' })).kind, 'error');
   await assert.rejects(client.request({ method: 'GET', url: 'https://example.test/x' }), /Unsupported GitHub API URL/);
 });
+
+test('retries a read that timed out at most twice and never repeats a write', async () => {
+  const timeout = () => new TypeError('fetch failed', { cause: new DOMException('timed out', 'TimeoutError') });
+  let calls = 0;
+  const failing = createClient(async () => { calls++; throw timeout(); });
+  assert.equal((await failing.request({ method: 'GET', url: 'repos/a/b' })).kind, 'error');
+  assert.equal(calls, 3);
+  calls = 0;
+  assert.equal((await failing.request({ method: 'PATCH', url: 'repos/a/b', body: '{}' })).kind, 'error');
+  assert.equal(calls, 1);
+  calls = 0;
+  const recovering = createClient(async () => { if (++calls === 1) throw timeout(); return success('{"id":1}'); });
+  assert.equal((await recovering.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+});
+
+test('follows redirects of renamed repositories within the API only', async () => {
+  const urls: string[] = [];
+  const redirect = (location: string) => createClient(async (request) => {
+    urls.push(request.url);
+    return urls.length === 1 ? { status: 301, body: '{}', headers: { location } } : success('{"full_name":"new/name"}');
+  });
+  const followed = await redirect('https://api.github.com/repositories/1').request({ method: 'GET', url: 'repos/a/b' });
+  assert.equal(followed.kind, 'success');
+  assert.deepEqual(urls, ['https://api.github.com/repos/a/b', 'https://api.github.com/repositories/1']);
+  for (const location of ['https://example.test/repositories/1', 'http://api.github.com/repositories/1']) {
+    urls.length = 0;
+    assert.equal((await redirect(location).request({ method: 'GET', url: 'repos/a/b' })).kind, 'error');
+    assert.equal(urls.length, 1);
+  }
+  urls.length = 0;
+  assert.notEqual((await redirect('https://api.github.com/repositories/1').request({ method: 'DELETE', url: 'repos/a/b' })).kind, 'success');
+  assert.equal(urls.length, 1);
+  let calls = 0;
+  const loop = createClient(async () => { calls++; return { status: 302, body: '{}', headers: { location: '/repos/a/b' } }; });
+  assert.equal((await loop.request({ method: 'GET', url: 'repos/a/b' })).kind, 'error');
+  assert.equal(calls, 6);
+});
+
+test('continues with a new token of the only App when the current one is about to expire', async () => {
+  const tokens: string[] = [];
+  const time = new Date('2026-01-01T00:50:00Z');
+  const client = new GitHubApiClient('token-1', now, {
+    transport: async (request) => { tokens.push(request.headers.Authorization!); return success('{}'); },
+    overview: async () => [app('1', 'token-2', 100)], wait: async () => {}, now: () => time, report: () => {},
+    jobBudgetSeconds: 340 * 60,
+  }, new Date('2026-01-01T01:00:00Z'), '1');
+  assert.equal((await client.request({ method: 'GET', url: 'repos/a/b' })).kind, 'success');
+  assert.deepEqual(tokens, [`Basic ${Buffer.from('x:token-2').toString('base64')}`]);
+});

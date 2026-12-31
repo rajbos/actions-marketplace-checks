@@ -9,6 +9,7 @@ import { collectRepositoryReleases, collectRepositoryTags } from './collect-repo
 import { collectSecretScanning } from './secret-scanning.js';
 import { collectImmutableReleaseSetting } from './immutable-release-setting.js';
 import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { upstreamMissIsRecent } from './upstream-status.js';
 
 export interface ExtendedPassResult {
   examined: number;
@@ -42,7 +43,7 @@ export async function collectExtendedPass(
       result.stopped = 'rate-limit';
       break;
     }
-    if (!action.upstreamFound) {
+    if (!action.upstreamFound || upstreamMissIsRecent(action, time)) {
       result.skipped++;
       continue;
     }
@@ -53,9 +54,11 @@ export async function collectExtendedPass(
       continue;
     }
     const { owner, repo } = coordinates;
-    if (repositoryMetadataNeedsRefresh(action, now()) || action.actionType?.actionType == null) {
+    const batch = batches.get(action.name);
+    // A batch result can also be there only to fill in the activity dates, so it is no reason for a REST call.
+    if (repositoryMetadataNeedsRefresh(action, now()) || action.actionType?.actionType == null || (batch && !batch.unknown)) {
       const hadInfo = Object.hasOwn(action, 'repoInfo');
-      let metadata = applyRepositoryBatchEntry(action, batches.get(action.name), now());
+      let metadata = applyRepositoryBatchEntry(action, batch, now());
       if (metadata === 'fallback' && !client.stoppedReason) {
         const rest = await collectRepositoryMetadata(action, owner, repo, client, startTime, now, report);
         metadata = rest === 'error' ? 'fallback' : rest;

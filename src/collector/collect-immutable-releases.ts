@@ -2,7 +2,7 @@ import type { CollectorAction } from './contracts.js';
 import type { GitHubApiClient } from './github-api.js';
 import { fetchImmutableReleaseObservations, fetchImmutableReleasePolicy } from './immutable-release-fetch.js';
 import {
-  mergeReleaseObservations, policyChangedAt, releaseCoverage, releaseSummary,
+  mergeReleaseObservations, observationsNeedRefresh, policyChangedAt, releaseCoverage, releaseSummary,
   type ReleaseCoverage, type ReleaseObservation,
 } from './immutable-releases.js';
 
@@ -32,12 +32,11 @@ function isCoverage(value: unknown): value is ReleaseCoverage {
     (value.latestReleaseImmutable === null || typeof value.latestReleaseImmutable === 'string') && typeof value.summary === 'string';
 }
 
-function stale(value: unknown, now: Date, wholeDays: boolean): boolean {
+function stale(value: unknown, now: Date): boolean {
   if (typeof value !== 'string') return true;
   const timestamp = Date.parse(value);
   if (!Number.isFinite(timestamp)) return true;
-  const days = (now.getTime() - timestamp) / 86_400_000;
-  return (wholeDays ? Math.trunc(days) : days) > 30;
+  return (now.getTime() - timestamp) / 86_400_000 > 30;
 }
 
 export async function collectImmutableReleases(
@@ -45,7 +44,7 @@ export async function collectImmutableReleases(
   startTime: Date, now: () => Date, report: (message: string) => void,
 ): Promise<number> {
   let updated = 0;
-  if (!Object.hasOwn(action, 'immutableReleasePolicy') || stale(action.immutableReleasePolicyCheckedAt, now(), false)) {
+  if (!Object.hasOwn(action, 'immutableReleasePolicy') || stale(action.immutableReleasePolicyCheckedAt, now())) {
     const policy = await fetchImmutableReleasePolicy(client, owner, repo, startTime, now());
     const previous = typeof action.immutableReleasePolicy === 'string' ? action.immutableReleasePolicy : null;
     action.immutableReleasePolicyChangedAt = policyChangedAt(previous, policy.status, policy.checkedAt, action.immutableReleasePolicyChangedAt ?? null);
@@ -61,7 +60,7 @@ export async function collectImmutableReleases(
     return updated;
   }
   let observations: ReleaseObservation[] = existing ?? [];
-  if (stale(action.immutableReleaseObservationsCheckedAt, now(), true)) {
+  if (observationsNeedRefresh(action, now())) {
     const fetched = await fetchImmutableReleaseObservations(client, owner, repo, startTime, now, observations, report);
     if (fetched.kind === 'success') {
       observations = mergeReleaseObservations(observations, fetched.releases, fetched.checkedAt, fetched.source);

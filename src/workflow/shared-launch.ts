@@ -15,12 +15,14 @@ import { runSemverCli } from '../collector/semver-cli.js';
 import { runInvalidCleanupCli } from '../collector/cleanup-invalid-cli.js';
 import { runCleanupReconcileCli } from '../collector/cleanup-reconcile-cli.js';
 import { runApiUpsertCli } from '../collector/api-upsert-cli.js';
+import { runRequestMirrorsCli, runUpstreamRecheckCli } from '../collector/upstream-maintenance-cli.js';
 
 type Runner = (args: string[], env: NodeJS.ProcessEnv) => Promise<number>;
 type Task = typeof runSharedStateTask;
 type DirectRunners = Record<'collector' | 'dependabot' | 'scorecard' | 'description' |
   'ai-description' | 'release-refresh' | 'report' | 'status-schema' | 'environment' | 'semver' |
-  'cleanup-invalid' | 'cleanup-reconcile' | 'api-upsert' | 'dependabot-direct' | 'scorecard-direct', Runner>;
+  'cleanup-invalid' | 'cleanup-reconcile' | 'api-upsert' | 'dependabot-direct' | 'scorecard-direct' |
+  'upstream-recheck' | 'request-mirrors', Runner>;
 
 const directRunners: DirectRunners = {
   collector: runWorkflowCli, dependabot: runDependabotCli, scorecard: (args) => runScorecardCli(args),
@@ -30,6 +32,8 @@ const directRunners: DirectRunners = {
   'cleanup-invalid': runInvalidCleanupCli, 'cleanup-reconcile': runCleanupReconcileCli,
   'api-upsert': runApiUpsertCli, 'dependabot-direct': runDependabotCli,
   'scorecard-direct': (args) => runScorecardCli(args),
+  'upstream-recheck': (args, env) => runUpstreamRecheckCli(args, env),
+  'request-mirrors': (args, env) => runRequestMirrorsCli(args, env),
 };
 
 function replaceStatus(args: string[], statusPath: string): string[] {

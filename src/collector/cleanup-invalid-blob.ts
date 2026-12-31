@@ -26,7 +26,7 @@ function blobFromManifest(raw: unknown): Extract<BlobVersion, { kind: 'found' }>
 export async function prepareBlobInvalidCleanup(options: {
   workDirectory: string; owner: string; limit: number; client: Client;
   storage: ConditionalBlobStorage; sasUrl: string; fileName: string;
-}): Promise<{ runDirectory: string; planHash: string; selected: number; notVisible: number }> {
+}): ReturnType<typeof prepareInvalidCleanup> {
   const temp = await mkdtemp(join(tmpdir(), 'cleanup-blob-baseline-'));
   try {
     const snapshot = join(temp, 'status.json');

@@ -17,7 +17,11 @@ export type GitHubTransport = (request: GitHubHttpRequest) => Promise<GitHubHttp
 
 export const fetchGitHub: GitHubTransport = async (request) => {
   apiUrl(request.url);
-  const init: RequestInit = { method: request.method, headers: request.headers, redirect: 'manual' };
+  const init: RequestInit = {
+    method: request.method, headers: request.headers, redirect: 'manual',
+    // Without a limit one hanging connection blocks the whole job. This covers the response body too.
+    signal: AbortSignal.timeout(100_000),
+  };
   if (request.body !== undefined) init.body = request.body;
   const response = await fetch(request.url, init);
   return {
@@ -79,6 +83,19 @@ function nextPage(link: string | undefined): string | null {
     if (match) return apiUrl(match[1]!);
   }
   return null;
+}
+
+function isTimeout(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || isTimeout(error.cause));
+}
+
+/** Renamed repositories redirect. Only follow that within the API, because the token goes along. */
+function redirectTarget(location: string | undefined, from: string): string | null {
+  if (!location) return null;
+  try {
+    const target = new URL(location, from);
+    return target.origin === 'https://api.github.com' && !target.username && !target.password ? target.toString() : null;
+  } catch { return null; }
 }
 
 function errorMessage(body: string): string {
@@ -168,14 +185,23 @@ export class GitHubApiClient {
     this.cachedOverview = null;
   }
 
+  private expiresSoon(): boolean {
+    return this.tokenExpiresAt !== null && this.tokenExpiresAt - this.dependencies.now().getTime() <= 15 * 60_000;
+  }
+
   private async checkExpiration(): Promise<string | null> {
-    const apps = await this.overview();
+    // The overview creates a new token for every App, so only ask for it when it can matter.
+    if (this.tokenExpiresAt !== null && !this.expiresSoon()) return null;
+    const apps = await this.overview(this.expiresSoon());
     const current = apps.find((app) => this.activeAppId !== null ? app.appId === this.activeAppId : app.token === this.token);
     if (this.tokenExpiresAt === null && current?.minutesUntilExpiration != null) {
       this.tokenExpiresAt = this.dependencies.now().getTime() + current.minutesUntilExpiration * 60_000;
     }
-    if (this.tokenExpiresAt !== null && this.tokenExpiresAt - this.dependencies.now().getTime() <= 15 * 60_000) {
-      const replacement = selectBestApp(apps, this.rate.tried);
+    if (this.expiresSoon()) {
+      // A new token of the current App is fine as well, also when that App was already tried for its quota.
+      const renewed = current && current.token !== this.token && current.remaining > 0 &&
+        (current.minutesUntilExpiration === null || current.minutesUntilExpiration > 15) ? current : null;
+      const replacement = selectBestApp(apps, this.rate.tried) ?? renewed;
       if (!replacement || replacement.token === this.token || !replacement.token.trim()) {
         return 'All available GitHub App tokens expire within 15 minutes';
       }
@@ -219,6 +245,8 @@ export class GitHubApiClient {
     }
     let url: string | null = apiUrl(options.url);
     let retries = 0;
+    let timeouts = 0;
+    let redirects = 0;
     let backoff = 5;
     let data: unknown = undefined;
     let firstEtag: string | null = null;
@@ -247,12 +275,25 @@ export class GitHubApiClient {
       let response: GitHubHttpResponse;
       try {
         response = await this.dependencies.transport(request);
-      } catch {
+      } catch (error) {
+        // Only a read can be repeated safely: a write that timed out may have been processed.
+        if (isTimeout(error) && options.method.toUpperCase() === 'GET' && timeouts++ < 2) {
+          this.dependencies.report(`GitHub request timed out for ${new URL(url).pathname}, trying again`);
+          continue;
+        }
         this.dependencies.report(`GitHub request failed for ${new URL(url).pathname}`);
         return { kind: 'error', status: 0, message: 'GitHub transport failed', url };
       }
       if (response.status === 304 && options.conditional && pageCount === 0) {
         return { kind: 'not-modified', etag: options.etag ?? null };
+      }
+      if ([301, 302, 307, 308].includes(response.status) && options.method.toUpperCase() === 'GET' &&
+          options.expectedStatus === undefined) {
+        const target = redirectTarget(header(response.headers, 'location'), url);
+        if (target && redirects++ < 5) {
+          url = target;
+          continue;
+        }
       }
       const message = errorMessage(response.body);
       const isPrimary = message.startsWith('API rate limit exceeded for user ID') ||

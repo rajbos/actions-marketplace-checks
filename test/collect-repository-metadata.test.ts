@@ -30,7 +30,7 @@ test('preserves previous release date on unknown while refreshing metadata', asy
   assert.equal(api.requests[0]!.etag, '"old"');
 });
 
-test('only confirmed 404 marks the upstream missing, while 304 refreshes its timestamp', async () => {
+test('only a 404 on three days marks the upstream missing, while 304 refreshes its timestamp', async () => {
   const action: CollectorAction = { name: 'o_r', repoInfo: { etag: '"old"', archived: true } };
   const unchanged = client([{ kind: 'not-modified', etag: '"old"' }]);
   assert.equal(await collectRepositoryMetadata(action, 'o', 'r', unchanged, start, () => now, () => {}), 'updated');
@@ -38,7 +38,11 @@ test('only confirmed 404 marks the upstream missing, while 304 refreshes its tim
   const denied = client([{ kind: 'error', status: 403, message: 'failed', url: 'test' }]);
   assert.equal(await collectRepositoryMetadata(action, 'o', 'r', denied, start, () => now, () => {}), 'error');
   assert.equal(action.upstreamFound, undefined);
-  const missing = client([{ kind: 'error', status: 404, message: 'failed', url: 'test' }]);
-  assert.equal(await collectRepositoryMetadata(action, 'o', 'r', missing, start, () => now, () => {}), 'not-found');
+  for (const day of [1, 2, 3]) {
+    assert.equal(action.upstreamFound, undefined);
+    const time = new Date(Date.UTC(2026, 2, day, 12));
+    const missing = client([{ kind: 'error', status: 404, message: 'failed', url: 'test' }]);
+    assert.equal(await collectRepositoryMetadata(action, 'o', 'r', missing, new Date(time.getTime() - 60_000), () => time, () => {}), 'not-found');
+  }
   assert.equal(action.upstreamFound, false);
 });

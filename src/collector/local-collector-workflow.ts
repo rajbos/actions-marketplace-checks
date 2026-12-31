@@ -6,7 +6,9 @@ import {
   consolidateLocalCollectorRun, hashFile, isTrivyFailure, readRunManifest, withCollectorChunkLock, withStatusLock,
 } from './local-collector-run.js';
 import type { CollectorPipelineDependencies } from './collector-pipeline.js';
+import { clearStaleContainerScan } from './collect-container-scan.js';
 import { runLocalCollector } from './local-collector.js';
+import { resetWrongUpstreamStatus } from './upstream-status.js';
 import { mergeMarketplaceStatus } from './marketplace-status.js';
 import { prioritizedRepos } from './prioritization.js';
 import { readCollectorStatus, readJsonArray, readMarketplaceActions } from './status-reader.js';
@@ -71,7 +73,11 @@ export async function prepareLocalCollectorWorkflow(
   const now = context.now();
   if (!Number.isFinite(now.getTime())) throw new Error('Invalid collection time');
   const marketplace = await readMarketplaceActions(marketplacePath);
-  const prepared = await mergeMarketplaceStatus(structuredClone(baseline), marketplace, dependencies.client, context.report);
+  const prepared = await mergeMarketplaceStatus(structuredClone(baseline), marketplace, dependencies.client, context.report, { now: context.now });
+  // A chunk only returns its own actions, so changes to all the others have to be made here.
+  for (const action of prepared) clearStaleContainerScan(action);
+  const reset = resetWrongUpstreamStatus(prepared, now);
+  if (reset) context.report(`Reset the upstream status of ${reset} actions that were looked up under a wrong name`);
   const preparedPath = join(runDirectory, 'prepared.json');
   await writeStatusFile(preparedPath, prepared);
   const preparedHash = await hashFile(preparedPath);

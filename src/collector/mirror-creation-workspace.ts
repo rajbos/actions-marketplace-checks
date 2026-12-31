@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assertGitSuccess, runGitWithRetry, validRepositoryPart, type GitRun } from './mirror-git-workspace.js';
+import { assertGitSuccess, MirrorGitError, runGitWithRetry, validRepositoryPart, type GitRun } from './mirror-git-workspace.js';
 import { validMirrorBranch } from './mirror-sync.js';
 
 export interface MirrorCreationWorkspace {
@@ -51,7 +51,8 @@ export async function openMirrorCreationWorkspace(
     async initialize() {
       branch = (await checked(['symbolic-ref', '--short', 'HEAD'], 'Read upstream branch')).stdout.trim();
       if (!validMirrorBranch(branch)) throw new Error('Invalid upstream branch');
-      if (!await dependencies.disableActions()) dependencies.report('Could not disable GitHub Actions before initial mirror push');
+      // The push of a new mirror would start the workflows of the upstream repository.
+      if (!await dependencies.disableActions()) throw new MirrorGitError('Disable GitHub Actions', 'nothing was pushed to the new mirror');
       await checked(['push', '--set-upstream', 'origin', `HEAD:refs/heads/${branch}`], 'Push initial mirror');
     },
     async injectCodeql() {

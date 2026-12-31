@@ -59,7 +59,7 @@ export function createOllamaClient(
     },
     async generate(readme: string, actionYml: string): Promise<{ kind: 'success'; text: string } | { kind: 'error' }> {
       const prompt = promptTemplate.replace(/\{README_CONTENT\}|\{ACTION_YML_CONTENT\}/g,
-        (placeholder) => placeholder === '{README_CONTENT}' ? readme : actionYml);
+        (placeholder) => placeholder === '{README_CONTENT}' ? (readme.trim() ? readme : '(this repository has no README)') : actionYml);
       const body = JSON.stringify({
         model, stream: false, messages: [{ role: 'user', content: prompt }],
         options: { temperature: 0.5, num_predict: 300 },

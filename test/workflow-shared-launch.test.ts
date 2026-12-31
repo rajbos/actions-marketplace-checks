@@ -18,6 +18,7 @@ test('shared tasks use locked status and preserve operation flags and exit statu
     'cleanup-invalid': runner('cleanup-invalid'), 'cleanup-reconcile': runner('cleanup-reconcile'),
     'api-upsert': runner('api-upsert'), 'dependabot-direct': runner('dependabot-direct'),
     'scorecard-direct': runner('scorecard-direct'),
+    'upstream-recheck': runner('upstream-recheck'), 'request-mirrors': runner('request-mirrors'),
   };
   const task: typeof runSharedStateTask = async (options, execute) => {
     assert.equal(options.fileName, 'combined.json');
@@ -52,6 +53,8 @@ test('shared tasks use locked status and preserve operation flags and exit statu
         '--confirm-api-write', '--legacy-writers-stopped']],
     ['dependabot-direct', ['--status', '@shared'], 'dependabot-direct', ['--status', 'locked.json']],
     ['scorecard-direct', ['--status', '@shared'], 'scorecard-direct', ['--status', 'locked.json']],
+    ['upstream-recheck', ['--status', '@shared', '--apply'], 'upstream-recheck', ['--status', 'locked.json', '--apply']],
+    ['request-mirrors', ['--status', '@shared', '--apply'], 'request-mirrors', ['--status', 'locked.json', '--apply']],
   ];
   for (const [command, args, name, expected] of cases) {
     assert.equal(await runSharedLaunch(command, [...wrapper, ...args], env, task, runners), 4);

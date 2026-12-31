@@ -10,6 +10,7 @@ const base: CollectorAction = {
   name: 'fresh',
   owner: 'owner',
   mirrorFound: true,
+  upstreamFound: true,
   actionType: { actionType: 'Node' },
   repoInfo: { updated_at: ago(1), lastFetched: ago(1) },
   repoSize: 1,
@@ -51,6 +52,11 @@ test('repo priority matches PowerShell for representative fresh, retry and stale
     { ...base, name: 'retry-capped', actionType: null, actionDefinitionRetry: { attempts: 3, lastAttempt: ago(4), repoUpdatedAt: null } },
     { ...base, name: 'retry-due', actionType: { actionType: 'Node' }, actionDefinitionRetry: { attempts: 1, lastAttempt: ago(2), repoUpdatedAt: null } },
     { ...base, name: 'old-tags', tagInfo: [{ tag: 'v1' }], tagInfoCheckedAt: ago(32), releaseInfo: [{ tag: 'v1' }], releaseInfoCheckedAt: ago(32) },
+    { ...base, name: 'recent-miss', repoInfo: null, upstreamMissCount: 1, upstreamLastMissAt: ago(0.1) },
+    { ...base, name: 'old-miss', repoInfo: null, upstreamMissCount: 2, upstreamLastMissAt: ago(5) },
+    { ...base, name: 'gone', upstreamFound: false, upstreamAvailable: false },
+    { ...base, name: 'dependents-retry-waiting', dependents: null, dependentsRetry: { lastAttempt: ago(10), statusCode: 404 } },
+    { ...base, name: 'dependents-retry-due', dependents: null, dependentsRetry: { lastAttempt: ago(8), statusCode: 500 } },
   ];
   const script = `
 $data = [Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -58,7 +64,7 @@ $script:fixedNow = [datetime]$data.now
 function Get-Date { return $script:fixedNow }
 $path = Join-Path (Get-Location) '.github\\workflows\\library.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
-foreach ($name in @('Get-RepoPriorityScore','Get-DependentsRefreshPriority','Test-ActionDefinitionRetryDue','Test-ActionDefinitionRetryRevisionChanged','Test-ImmutableReleasesNeedsRefresh','ConvertTo-SafeUtcDateTime')) {
+foreach ($name in @('Get-RepoPriorityScore','Get-DependentsRefreshPriority','Test-ActionDefinitionRetryDue','Test-ActionDefinitionRetryRevisionChanged','Test-ImmutableReleasesNeedsRefresh','Test-ImmutableReleaseObservationsNeedsRefresh','Test-UpstreamMissIsRecent','Test-DependentsRetryDue','ConvertTo-SafeUtcDateTime')) {
   $defs = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $name }, $true)
   if ($defs.Count -ne 1) { throw "Expected one definition for $name" }
   Invoke-Expression $defs[0].Extent.Text

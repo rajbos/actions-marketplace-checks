@@ -19,6 +19,16 @@ export interface BlobResponse {
   etag?: string;
 }
 
+/**
+ * The answer can arrive before the upload file was even opened. Deleting that file while it is being
+ * opened gives an error event that nothing handles, so wait until the stream is really closed.
+ */
+export async function closeUploadBody(body: Readable): Promise<void> {
+  body.on('error', () => {}); // An error that matters already reached the request itself.
+  body.destroy();
+  if (!body.closed) await new Promise<void>((resolve) => { body.once('close', () => resolve()); });
+}
+
 export type BlobTransport = (request: BlobRequest) => Promise<BlobResponse>;
 
 export function blobUrl(sasUrl: string, fileName: string, folder: string | null): string {
@@ -154,7 +164,7 @@ export class BlobStorage {
           this.report(`Failed to upload ${fileName}: HTTP ${response.status}`);
           return false;
         } finally {
-          body.destroy();
+          await closeUploadBody(body);
         }
       } catch {
         this.report(`Failed to upload ${fileName}`);

@@ -12,7 +12,7 @@ test('reads the unique repository tab, including zero and HTML entities', async 
   }, (message) => messages.push(message));
   for (const count of ['1,234', '0', '1234']) {
     page = `<div>999 Repositories</div><a href="?dependent_type=REPOSITORY&amp;package_id=abc"><svg></svg>${count}&#32;Repositories</a><a href="?dependent_type=PACKAGE">12 Packages</a>`;
-    assert.equal(await lookup.getCount('owner', 'repo'), count);
+    assert.deepEqual(await lookup.getCount('owner', 'repo'), { kind: 'success', count });
   }
   assert.deepEqual(messages, []);
 });
@@ -27,7 +27,7 @@ test('missing, malformed and ambiguous tabs return unknown and report the failur
     '<a href="?dependent_type=REPOSITORY">1 Repositories</a><a href="?dependent_type=REPOSITORY">2 Repositories</a>',
   ]) {
     page = value;
-    assert.equal(await lookup.getCount('owner', 'repo'), '');
+    assert.deepEqual(await lookup.getCount('owner', 'repo'), { kind: 'failed', statusCode: 200 });
   }
   assert.equal(messages.length, 3);
 });
@@ -42,8 +42,8 @@ test('403 and 429 stop further lookups for returned and thrown responses', async
         if (throws) throw new DependentRequestError(status, 'rate limited');
         return { status, body: '' };
       }, (message) => messages.push(message));
-      assert.equal(await lookup.getCount('owner', 'repo'), '');
-      assert.equal(await lookup.getCount('other', 'repo'), '');
+      assert.deepEqual(await lookup.getCount('owner', 'repo'), { kind: 'stopped' });
+      assert.deepEqual(await lookup.getCount('other', 'repo'), { kind: 'stopped' });
       assert.equal(requests, 1);
       assert.equal(messages.length, 1);
     }
@@ -58,8 +58,8 @@ test('other failures are reported without stopping subsequent requests', async (
     if (requests === 1) throw new Error('network failure');
     return { status: 200, body: '<a href="?dependent_type=REPOSITORY">0 Repositories</a>' };
   }, (message) => messages.push(message));
-  assert.equal(await lookup.getCount('owner', 'repo'), '');
-  assert.equal(await lookup.getCount('owner', 'repo'), '0');
+  assert.deepEqual(await lookup.getCount('owner', 'repo'), { kind: 'failed', statusCode: null });
+  assert.deepEqual(await lookup.getCount('owner', 'repo'), { kind: 'success', count: '0' });
   assert.match(messages[0]!, /network failure/);
 });
 
@@ -92,7 +92,8 @@ ConvertTo-Json -InputObject $result -Compress
   const actual: string[] = [];
   for (const fixture of pages) {
     page = fixture;
-    actual.push(await lookup.getCount('owner', 'repo'));
+    const result = await lookup.getCount('owner', 'repo');
+    actual.push(result.kind === 'success' ? result.count : '');
   }
   assert.deepEqual(actual, JSON.parse(result.stdout));
 });

@@ -5,7 +5,8 @@ export function getUpstreamCoordinates(name: string): { owner: string; repo: str
   const index = name.indexOf('_');
   if (index < 0) return null;
   const owner = name.slice(0, index);
-  const repo = name.slice(index + 1).replaceAll('_', '/');
+  // Only the first underscore is the separator: a repository name can contain more of them.
+  const repo = name.slice(index + 1);
   return owner && repo ? { owner, repo } : null;
 }
 
@@ -74,8 +75,7 @@ export async function collectMirrorMetadata(
   if (size === null) {
     const upstream = getUpstreamCoordinates(action.name);
     if (upstream) {
-      const repoPath = upstream.repo.split('/').map(encodeURIComponent).join('/');
-      const fallback = await client.request({ method: 'GET', url: `repos/${encodeURIComponent(upstream.owner)}/${repoPath}` });
+      const fallback = await client.request({ method: 'GET', url: `repos/${encodeURIComponent(upstream.owner)}/${encodeURIComponent(upstream.repo)}` });
       if (fallback.kind === 'success') {
         const upstreamSize = object(fallback.data)?.size;
         if (typeof upstreamSize === 'number' && Number.isFinite(upstreamSize) && upstreamSize >= 0) size = upstreamSize;

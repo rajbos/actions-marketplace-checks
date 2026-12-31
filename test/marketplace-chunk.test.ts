@@ -42,7 +42,8 @@ test('resolves forkedRepoName when a marketplace entry also has a different name
   ], ['owner_repo']), /Ambiguous/);
 });
 
-test('resolves a repository URL after the legacy duplicate owner prefix is removed', () => {
-  const result = selectMarketplaceChunk([{ repoUrl: 'https://github.com/github/github_safe-settings' }], ['github_safe-settings']);
+test('keeps an owner prefix that is part of the repository name', () => {
+  const result = selectMarketplaceChunk([{ repoUrl: 'https://github.com/github/github_safe-settings' }], ['github_github_safe-settings', 'github_safe-settings']);
   assert.equal(result.selected.length, 1);
+  assert.deepEqual(result.notFound, ['github_safe-settings']);
 });

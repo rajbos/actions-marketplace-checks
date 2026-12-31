@@ -18,12 +18,14 @@ function timestamp(value: unknown): number | null {
 }
 
 export function selectMirrorsToUpdate(
-  actions: readonly CollectorAction[], limit: number, now: Date, coolOffHours = 24,
+  actions: readonly CollectorAction[], limit: number, now: Date, coolOffHours = 24, maxRequested = 40,
 ): CollectorAction[] {
   if (!Number.isSafeInteger(limit) || limit < 0 || !Number.isFinite(now.getTime()) ||
-      !Number.isFinite(coolOffHours) || coolOffHours < 0) throw new Error('Invalid mirror selection configuration');
+      !Number.isFinite(coolOffHours) || coolOffHours < 0 ||
+      !Number.isSafeInteger(maxRequested) || maxRequested < 0) throw new Error('Invalid mirror selection configuration');
   const eligible = actions.flatMap((action) => {
-    if (action.mirrorFound !== true || action.upstreamAvailable === false) return [];
+    // Must have a mirror, or be waiting for one.
+    if ((action.mirrorFound !== true && action.mirrorRequestedAt == null) || action.upstreamAvailable === false) return [];
     const synced = timestamp(action.lastSynced);
     const attempt = timestamp(action.lastSyncAttempt);
     if (action.lastSyncError && attempt !== null && attempt > now.getTime() - coolOffHours * hour) return [];
@@ -40,5 +42,17 @@ export function selectMirrorsToUpdate(
     Number(a.hasSynced) - Number(b.hasSynced) ||
     (a.synced ?? Infinity) - (b.synced ?? Infinity) ||
     nameOrder.compare(a.action.name, b.action.name));
-  return eligible.slice(0, limit).map(({ action }) => action);
+  const sorted = eligible.map(({ action }) => action);
+  const requested = sorted.filter((action) => action.mirrorRequestedAt != null).slice(0, Math.min(maxRequested, limit));
+  const others = sorted.filter((action) => action.mirrorRequestedAt == null).slice(0, limit - requested.length);
+  // Creating a mirror is slow, so spread the requested ones over the list and with that over the chunks.
+  const total = requested.length + others.length;
+  const selected: CollectorAction[] = [];
+  let requestedIndex = 0, otherIndex = 0;
+  for (let position = 0; position < total; position++) {
+    const next = requestedIndex < requested.length && requestedIndex * total <= position * requested.length
+      ? requested[requestedIndex++] : others[otherIndex++];
+    if (next) selected.push(next);
+  }
+  return selected;
 }

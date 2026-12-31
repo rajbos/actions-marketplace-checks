@@ -116,6 +116,13 @@ export function validateStatusAction(value: unknown, index: number): SchemaFindi
       if (convertedDate !== null || present(updated) && !/^\d{4}-\d{2}-\d{2}/.test(text(updated))) {
         warn(`repoInfo.updated_at has unexpected format: ${convertedDate ?? text(updated)}`);
       }
+      // The upstream activity dates are optional: absent and null are both valid.
+      for (const field of ['last_commit_at', 'latest_tag_at']) {
+        const date = property(repoInfo, field);
+        if (present(date) && !/^\d{4}-\d{2}-\d{2}/.test(text(date))) warn(`repoInfo.${field} has unexpected format: ${text(date)}`);
+      }
+      const tagName = property(repoInfo, 'latest_tag_name');
+      if (present(tagName) && typeof tagName !== 'string') warn(`repoInfo.latest_tag_name should be string, found: ${typeName(tagName)}`);
     } else warn(`repoInfo should be object, found: ${typeName(repoInfo)}`);
   }
   const immutable = get('immutableReleases');

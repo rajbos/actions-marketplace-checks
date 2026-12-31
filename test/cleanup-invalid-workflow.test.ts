@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runInvalidCleanupCli } from '../src/collector/cleanup-invalid-cli.js';
+import { prepareInvalidCleanup } from '../src/collector/cleanup-invalid-workflow.js';
 import type { GitHubRequest, GitHubResult } from '../src/collector/github-api.js';
 
 const initial = [
-  { name: 'o_missing', owner: 'o', upstreamFound: false, extra: { preserve: true } },
-  { name: 'o_unavailable', owner: 'o', upstreamFound: true, upstreamAvailable: false },
+  { name: 'o_missing', owner: 'o', upstreamFound: false, upstreamMissCount: 3, extra: { preserve: true } },
+  { name: 'o_unavailable', owner: 'o', upstreamFound: true, upstreamAvailable: false, upstreamMissCount: 3 },
   { name: 'o_healthy', owner: 'o', upstreamFound: true, mirrorFound: false },
   { name: 'o_unknown', owner: 'o', mirrorFound: true },
 ];
@@ -21,6 +22,7 @@ test('invalid cleanup connects planning, mocked deletion and status reconciliati
   const calls: string[] = [];
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       calls.push(`${request.method} ${request.url}`);
       const name = request.url.split('/').at(-1)!;
       if (request.method === 'GET') return {
@@ -56,6 +58,7 @@ test('changed cleanup candidates abort before deletion and fixture plans cannot 
   let deletes = 0;
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       if (request.method === 'DELETE') deletes++;
       return { kind: 'success', etag: null, data: { name: 'o_missing', id: 1, owner: { login: 'example' } } };
     },
@@ -85,6 +88,7 @@ test('run preserves unrelated changes and reports inaccessible candidates', asyn
   const deleted: string[] = [];
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
     request: async (request: GitHubRequest): Promise<GitHubResult> => {
+      if (request.url.startsWith('repos/o/')) return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
       const name = request.url.split('/').at(-1)!;
       if (request.method === 'GET' && name === 'o_missing') {
         return { kind: 'error', status: 404, url: request.url, message: 'Not Found' };
@@ -114,7 +118,8 @@ test('a fully confirmed run completes without deleting healthy entries', async (
   const status = join(root, 'status-fixture.json');
   await writeFile(status, JSON.stringify([initial[0], initial[2]]));
   const factory: Parameters<typeof runInvalidCleanupCli>[2] = async () => ({
-    request: async (request: GitHubRequest): Promise<GitHubResult> => request.method === 'GET'
+    request: async (request: GitHubRequest): Promise<GitHubResult> => request.url.startsWith('repos/o/')
+      ? { kind: 'error', status: 404, url: request.url, message: 'Not Found' } : request.method === 'GET'
       ? { kind: 'success', etag: null, data: { name: 'o_missing', id: 1, owner: { login: 'example' } } }
       : { kind: 'expected-status', matched: true },
   });
@@ -125,4 +130,36 @@ test('a fully confirmed run completes without deleting healthy entries', async (
   assert.equal(await runInvalidCleanupCli(['execute', '--status', status, '--run', run,
     '--plan-sha256', manifest.planHash, '--confirm-owner', 'example', '--execute', '--all-writers-stopped'], {}, factory), 0);
   assert.deepEqual(JSON.parse(await readFile(status, 'utf8')), [initial[2]]);
+});
+
+test('only plans mirrors whose upstream is confirmed gone', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'cleanup-invalid-lookup-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const status = join(root, 'status-fixture.json');
+  const candidate = (name: string, extra: object = {}) => ({ name, owner: 'o', upstreamFound: false, upstreamMissCount: 3, ...extra });
+  const actions = [
+    candidate('o_gone'), candidate('o_back'), candidate('o_moved'), candidate('o_broken'),
+    candidate('o_first-miss', { upstreamMissCount: null }),
+    // This name was once looked up as o/under/score, so its result cannot be trusted.
+    candidate('o_under_score'),
+  ];
+  await writeFile(status, JSON.stringify(actions));
+  const lookups: string[] = [];
+  const result = await prepareInvalidCleanup({
+    statusPath: status, workDirectory: root, owner: 'example', limit: 10, source: 'github',
+    client: { async request(request: GitHubRequest): Promise<GitHubResult> {
+      const name = request.url.split('/').at(-1)!;
+      if (!request.url.startsWith('repos/o/')) {
+        return { kind: 'success', etag: null, data: { name, id: actions.findIndex((item) => item.name === name) + 1, owner: { login: 'example' } } };
+      }
+      lookups.push(name);
+      if (name === 'back') return { kind: 'success', etag: null, data: { full_name: 'o/back' } };
+      if (name === 'moved') return { kind: 'success', etag: null, data: { full_name: 'other/moved' } };
+      return { kind: 'error', status: name === 'broken' ? 500 : 404, url: request.url, message: '' };
+    } },
+  });
+  assert.equal(result.selected, 1);
+  assert.deepEqual(result.kept, { exists: 2, unconfirmed: 1, unknown: 1 });
+  assert.deepEqual(lookups, ['gone', 'back', 'moved', 'broken', 'first-miss']);
+  assert.deepEqual(JSON.parse(await readFile(status, 'utf8')), actions);
 });

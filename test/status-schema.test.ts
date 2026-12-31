@@ -43,6 +43,7 @@ test('schema decisions match PowerShell on representative status fixtures', () =
       immutableReleaseObservationsCheckedAt: '2024-02-13T04:05:06.1234567Z' },
   ];
   const script = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $items = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) '.github\\workflows\\validate-status-schema.ps1'), [ref]$null, [ref]$null)
 $definition = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Test-ActionSchema' }, $true)
@@ -100,6 +101,7 @@ test('renders grouped warning and error summary like PowerShell', () => {
     { name: 'one' }, { name: 'two' }, { name: 'three' }, { name: 'four', dependents: 2 },
   ];
   const script = `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $items = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) '.github\\workflows\\validate-status-schema.ps1'), [ref]$null, [ref]$null)
 foreach ($name in @('Test-ActionSchema', 'Test-StatusJsonSchema')) {

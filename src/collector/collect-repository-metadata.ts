@@ -1,6 +1,7 @@
 import type { CollectorAction } from './contracts.js';
 import type { GitHubApiClient } from './github-api.js';
 import { fetchRepositoryMetadata } from './repository-metadata.js';
+import { addUpstreamMiss, clearUpstreamMisses } from './upstream-status.js';
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -24,9 +25,11 @@ export async function collectRepositoryMetadata(
     return 'error';
   }
   if (response.kind === 'not-found') {
-    action.upstreamFound = false;
+    if (addUpstreamMiss(action, now())) action.upstreamFound = false;
+    else report(`Upstream of ${action.name} was not found on ${String(action.upstreamMissCount)} days, checking again on another day`);
     return 'not-found';
   }
+  clearUpstreamMisses(action);
   if (response.kind === 'not-modified') {
     if (!previous) {
       report(`Cannot apply a 304 response without prior repository metadata for ${action.name}`);

@@ -10,6 +10,8 @@ import { hashFile, withCollectorRunLock } from './local-collector-run.js';
 import { pathsReferToSameFile, withLocalFileLocks } from './local-file-lock.js';
 import { readCollectorStatus } from './status-reader.js';
 import { writeJsonValue, writeStatusFile } from './status-file.js';
+import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { addUpstreamMiss, lookupUpstream, upstreamRecheckNeeded } from './upstream-status.js';
 
 type Client = Pick<GitHubApiClient, 'request'>;
 type ClientFactory = (env: NodeJS.ProcessEnv) => Promise<Client>;
@@ -19,7 +21,21 @@ function eligible(action: CollectorAction): boolean {
       action.name === '.' || action.name === '..') return false;
   const owner = action.owner;
   if ((typeof owner !== 'string' || !owner) && !/^[^_]+_/.test(action.name)) return false;
-  return action.upstreamFound === false || action.upstreamAvailable === false;
+  // Never delete a mirror on the result of a lookup under a wrong name. The collector resets those.
+  return (action.upstreamFound === false || action.upstreamAvailable === false) && !upstreamRecheckNeeded(action);
+}
+
+/**
+ * Looks the upstream up once more. It is only gone after it was missing on enough different days, and
+ * today counts as one of them. This only reads: `upstream-recheck` stores misses and restores records.
+ */
+async function upstreamIsGone(
+  action: CollectorAction, client: Client, now: Date,
+): Promise<'gone' | 'unconfirmed' | 'exists' | 'unknown'> {
+  const result = await lookupUpstream(client, getUpstreamCoordinates(action.name));
+  if (result.state === 'unknown') return 'unknown';
+  if (result.state !== 'gone') return 'exists';
+  return addUpstreamMiss(structuredClone(action), now) ? 'gone' : 'unconfirmed';
 }
 
 function statusIndex(actions: readonly CollectorAction[]): Map<string, CollectorAction> {
@@ -32,10 +48,13 @@ function statusIndex(actions: readonly CollectorAction[]): Map<string, Collector
   return result;
 }
 
+/** Mirrors that stay: the upstream still exists, was missing on too few days, or gave no clear answer. */
+export interface UpstreamKeptCounts { exists: number; unconfirmed: number; unknown: number }
+
 export async function prepareInvalidCleanup(options: {
   statusPath: string; workDirectory: string; owner: string; limit: number;
-  source: 'fixture' | 'github'; fixture?: unknown; client?: Client;
-}): Promise<{ runDirectory: string; planHash: string; selected: number; notVisible: number }> {
+  source: 'fixture' | 'github'; fixture?: unknown; client?: Client; now?: () => Date;
+}): Promise<{ runDirectory: string; planHash: string; selected: number; notVisible: number; kept: UpstreamKeptCounts }> {
   if (!validCleanupOwner(options.owner) || !Number.isSafeInteger(options.limit) || options.limit < 1 ||
       (options.source !== 'fixture' && options.source !== 'github') ||
       (options.source === 'github' && !options.client)) throw new Error('Invalid cleanup preparation options');
@@ -55,6 +74,7 @@ export async function prepareInvalidCleanup(options: {
   }
   const targets: unknown[] = [];
   let notVisible = 0;
+  const kept: UpstreamKeptCounts = { exists: 0, unconfirmed: 0, unknown: 0 };
   for (const candidate of candidates) {
     if (targets.length >= options.limit) break;
     let data: unknown;
@@ -71,6 +91,11 @@ export async function prepareInvalidCleanup(options: {
       }
       if (response.kind !== 'success') throw new Error('Could not verify an invalid cleanup target');
       data = response.data;
+      const state = await upstreamIsGone(candidate, options.client!, options.now?.() ?? new Date());
+      if (state !== 'gone') {
+        kept[state]++;
+        continue;
+      }
     }
     if (!data) { notVisible++; continue; }
     const verified = createCleanupAllPlan([data], options.owner, 1, options.source).targets[0]!;
@@ -82,9 +107,9 @@ export async function prepareInvalidCleanup(options: {
   const planHash = cleanupPlanHash(planBytes);
   await writeFile(join(runDirectory, 'plan.json'), planBytes, { flag: 'wx', mode: 0o600 });
   await writeJsonValue(join(runDirectory, 'run.json'), {
-    version: 1, kind: 'invalid-cleanup', planHash, baselineHash: await hashFile(baselinePath), notVisible,
+    version: 1, kind: 'invalid-cleanup', planHash, baselineHash: await hashFile(baselinePath), notVisible, kept,
   });
-  return { runDirectory, planHash, selected: plan.targets.length, notVisible };
+  return { runDirectory, planHash, selected: plan.targets.length, notVisible, kept };
 }
 
 export async function executeInvalidCleanup(options: {

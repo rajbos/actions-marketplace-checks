@@ -1,4 +1,5 @@
 import type { GitHubApiClient, GitHubResult } from './github-api.js';
+import { isNotFoundResponse } from './upstream-status.js';
 
 type CommitResult =
   | { kind: 'success'; sha: string; branch: string; pushedAt: string | null }
@@ -31,7 +32,7 @@ export async function fetchDefaultBranchCommit(
   let pushedAt: string | null = null;
   if (!branch?.trim()) {
     const metadata = await client.request({ method: 'GET', url: root });
-    if (metadata.kind === 'error' && metadata.status === 404) return { kind: 'not-found' };
+    if (isNotFoundResponse(metadata)) return { kind: 'not-found' };
     if (metadata.kind !== 'success') return { kind: 'error', reason: failureReason(metadata) };
     const data = object(metadata.data);
     if (!data) return { kind: 'error', reason: 'Invalid repository metadata' };

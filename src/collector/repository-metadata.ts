@@ -1,4 +1,5 @@
 import type { GitHubApiClient } from './github-api.js';
+import { isNotFoundResponse } from './upstream-status.js';
 
 export type RepositoryMetadataResult =
   | { kind: 'success'; archived: boolean | null; disabled: boolean | null; updatedAt: string;
@@ -26,7 +27,7 @@ export async function fetchRepositoryMetadata(
   const root = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   const response = await client.request({ method: 'GET', url: root, conditional: true, ...(etag === null ? {} : { etag }) });
   if (response.kind === 'not-modified') return response;
-  if (response.kind === 'error' && response.status === 404) return { kind: 'not-found' };
+  if (isNotFoundResponse(response)) return { kind: 'not-found' };
   if (response.kind !== 'success') {
     return { kind: 'error', reason: response.kind === 'stopped' ? response.reason : 'Repository request failed' };
   }

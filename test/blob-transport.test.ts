@@ -40,3 +40,25 @@ test('destroying an unread response cancels its underlying stream', async () => 
   await closed;
   assert.equal(cancelled, true);
 });
+
+test('retries temporary download failures, but no lasting failures and no uploads', async () => {
+  const url = 'https://storage.example/container?sig=redacted';
+  const run = async (method: 'GET' | 'PUT', results: Array<number | Error>) => {
+    const waits: number[] = [];
+    let calls = 0;
+    const transport = createBlobTransport(async () => {
+      const result = results[Math.min(calls++, results.length - 1)]!;
+      if (result instanceof Error) throw result;
+      return new Response('x', { status: result });
+    }, async (seconds) => { waits.push(seconds); });
+    const status = await transport({ method, url, ...(method === 'PUT' ? { body: Readable.from(['x']) } : {}) })
+      .then((response) => { response.body?.destroy(); return response.status; }, (error: Error) => error.message);
+    return { status, calls, waits };
+  };
+  assert.deepEqual(await run('GET', [new Error('reset'), 503, 429, 200]), { status: 200, calls: 4, waits: [2, 4, 8] });
+  assert.deepEqual(await run('GET', [404]), { status: 404, calls: 1, waits: [] });
+  assert.deepEqual(await run('GET', [500]), { status: 500, calls: 6, waits: [2, 4, 8, 16, 32] });
+  assert.deepEqual(await run('GET', [new Error('reset')]), { status: 'reset', calls: 6, waits: [2, 4, 8, 16, 32] });
+  assert.deepEqual(await run('PUT', [503]), { status: 503, calls: 1, waits: [] });
+  assert.deepEqual(await run('PUT', [new Error('reset')]), { status: 'reset', calls: 1, waits: [] });
+});

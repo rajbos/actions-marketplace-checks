@@ -4,7 +4,7 @@ import { copyFile, mkdtemp, rename, rm, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { blobUrl, type BlobTransport } from './blob-storage.js';
+import { blobUrl, closeUploadBody, type BlobTransport } from './blob-storage.js';
 
 export type BlobVersion =
   | { kind: 'found'; etag: string; resource: string }
@@ -77,7 +77,7 @@ export class ConditionalBlobStorage {
         if (response.status !== 201) throw new Error(`Conditional blob write failed (${response.status})`);
         return 'written';
       } finally {
-        body.destroy();
+        await closeUploadBody(body);
       }
     } finally {
       await rm(snapshot, { force: true });

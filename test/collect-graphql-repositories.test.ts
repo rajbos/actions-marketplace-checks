@@ -12,7 +12,9 @@ const entry = (data: Record<string, unknown> | null, overrides: Partial<Reposito
 
 test('prefetches only eligible stale upstreams in batches of at most 50', async () => {
   const actions: CollectorAction[] = Array.from({ length: 51 }, (_, index) => ({ name: `owner_repo${index}`, upstreamFound: true }));
-  actions.push({ name: 'owner_fresh', upstreamFound: true, repoInfo: { updated_at: 'date', lastFetched: now.toISOString() } });
+  actions.push({ name: 'owner_fresh', upstreamFound: true, repoInfo: { updated_at: 'date', lastFetched: now.toISOString(), last_commit_at: null } });
+  actions.push({ name: 'owner_backfill', upstreamFound: true, repoInfo: { updated_at: 'date', lastFetched: now.toISOString() } });
+  actions.push({ name: 'owner_missed-today', upstreamFound: true, upstreamMissCount: 1, upstreamLastMissAt: now.toISOString() });
   actions.push({ name: 'owner_missing', upstreamFound: false });
   const sizes: number[] = [];
   const client = { async request(request: GitHubRequest): Promise<GitHubResult> {
@@ -24,8 +26,8 @@ test('prefetches only eligible stale upstreams in batches of at most 50', async 
     return { kind: 'success', etag: null, data: { data } };
   } };
   const results = await prefetchRepositoryMetadata(actions, client, now, () => now, () => {});
-  assert.deepEqual(sizes, [50, 1]);
-  assert.equal(results.size, 51);
+  assert.deepEqual(sizes, [50, 2]);
+  assert.equal(results.size, 52);
   assert.equal(repositoryMetadataNeedsRefresh(actions[51]!, now), false);
 });
 
@@ -47,8 +49,11 @@ test('falls back for unknown or incomplete results, and marks only confirmed mis
   assert.equal(applyRepositoryBatchEntry(action, entry(null, { unknown: true }), now), 'fallback');
   assert.equal(applyRepositoryBatchEntry(action, entry({ isArchived: false }), now), 'fallback');
   assert.deepEqual(action, original);
-  assert.equal(applyRepositoryBatchEntry(action, entry(null, { notFound: true }), now), 'not-found');
-  assert.equal(action.upstreamFound, false);
+  for (const [day, found] of [[1, true], [1, true], [2, true], [3, false]] as const) {
+    const time = new Date(Date.UTC(2026, 2, day, 12));
+    assert.equal(applyRepositoryBatchEntry(action, entry(null, { notFound: true }), time), 'not-found');
+    assert.equal(action.upstreamFound, found);
+  }
 });
 
 test('does not interpret a partial GraphQL release error as no release', () => {

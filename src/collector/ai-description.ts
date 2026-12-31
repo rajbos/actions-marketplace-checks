@@ -2,10 +2,28 @@ import type { CollectorAction } from './contracts.js';
 import { validateDescriptionBackfillBudget } from './description-backfill.js';
 import type { GitHubApiClient, GitHubResult } from './github-api.js';
 import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { parseStatusDate } from './upstream-status.js';
 
-export function selectAiDescriptionActions(actions: readonly CollectorAction[]): CollectorAction[] {
-  return actions.filter((action) => action.aiDescriptionGeneratedAt == null ||
-    String(action.aiDescriptionGeneratedAt).trim() === '');
+const failedRetryDays = 7;
+const checkpointMinutes = 10;
+
+function blank(value: unknown): boolean {
+  return value == null || String(value).trim() === '';
+}
+
+function descriptionDue(action: CollectorAction, now: Date): boolean {
+  // A checked record without a description but with a model comes from a version that took a rate limit
+  // for missing content. Those are checked once more.
+  if (!blank(action.aiDescriptionGeneratedAt) && (!blank(action.aiDescription) || blank(action.aiDescriptionModel))) return false;
+  const failedAt = parseStatusDate(action.aiDescriptionFailedAt);
+  return failedAt === null || now.getTime() - failedAt >= failedRetryDays * 86_400_000;
+}
+
+/** The records that were never checked come first. */
+export function selectAiDescriptionActions(actions: readonly CollectorAction[], now: Date): CollectorAction[] {
+  const due = actions.filter((action) => descriptionDue(action, now));
+  return [...due.filter((action) => blank(action.aiDescriptionGeneratedAt)),
+    ...due.filter((action) => !blank(action.aiDescriptionGeneratedAt))];
 }
 
 function decodeReadme(data: unknown): string | null {
@@ -34,11 +52,21 @@ export async function generateAiDescriptions(
     maxRuntimeMinutes: number;
     maxSingleWaitMinutes: number;
   },
-): Promise<{ candidates: number; processed: number; generated: number; noSignal: number; errors: number; stopped: string | null }> {
+): Promise<{ candidates: number; processed: number; generated: number; noSignal: number; errors: number; stopped: string | null;
+  errorReasons: Array<{ reason: string; count: number; example: string }> }> {
   validateDescriptionBackfillBudget(startTime, dependencies.maxRuntimeMinutes, dependencies.maxSingleWaitMinutes);
   if (!dependencies.model.trim()) throw new Error('AI description model is required');
-  const selected = selectAiDescriptionActions(actions);
-  const summary = { candidates: selected.length, processed: 0, generated: 0, noSignal: 0, errors: 0, stopped: null as string | null };
+  const selected = selectAiDescriptionActions(actions, startTime);
+  const summary = { candidates: selected.length, processed: 0, generated: 0, noSignal: 0, errors: 0, stopped: null as string | null,
+    errorReasons: [] as Array<{ reason: string; count: number; example: string }> };
+  const fail = (action: CollectorAction, reason: string) => {
+    summary.errors++;
+    action.aiDescriptionFailedAt = dependencies.now().toISOString();
+    const known = summary.errorReasons.find((entry) => entry.reason === reason);
+    if (known) known.count++;
+    else summary.errorReasons.push({ reason, count: 1, example: action.name });
+    dependencies.report(`${reason} for ${action.name}`);
+  };
   let lastCheckpoint = startTime.getTime();
   for (const action of selected) {
     const time = dependencies.now();
@@ -56,7 +84,7 @@ export async function generateAiDescriptions(
       const repo = upstream.repo.split('/').map(encodeURIComponent).join('/');
       const root = `repos/${encodeURIComponent(upstream.owner)}/${repo}`;
       const readme = await client.request({ method: 'GET', url: `${root}/readme` });
-      if (readme.kind === 'stopped') { summary.stopped = readme.reason; break; }
+      if (readme.kind === 'stopped') { summary.processed--; summary.stopped = readme.reason; break; }
       let fetchFailed = failed(readme);
       let readmeText = '';
       if (readme.kind === 'success') {
@@ -68,7 +96,7 @@ export async function generateAiDescriptions(
       const file = action.actionType?.fileFound;
       if (typeof file === 'string' && ['action.yml', 'action.yaml'].includes(file.toLowerCase())) {
         const metadata = await client.request({ method: 'GET', url: `${root}/contents/${file}` });
-        if (metadata.kind === 'stopped') { summary.stopped = metadata.reason; break; }
+        if (metadata.kind === 'stopped') { summary.processed--; summary.stopped = metadata.reason; break; }
         fetchFailed ||= failed(metadata);
         if (metadata.kind === 'success') {
           const data = metadata.data;
@@ -76,24 +104,23 @@ export async function generateAiDescriptions(
           if (typeof downloadUrl !== 'string' || !downloadUrl) fetchFailed = true;
           else {
             const downloaded = await client.request({ method: 'GET', url: downloadUrl });
-            if (downloaded.kind === 'stopped') { summary.stopped = downloaded.reason; break; }
+            if (downloaded.kind === 'stopped') { summary.processed--; summary.stopped = downloaded.reason; break; }
             if (downloaded.kind === 'success' && typeof downloaded.data === 'string') actionText = downloaded.data;
             else fetchFailed = true;
           }
         }
       }
-      if (!readmeText.trim() && !actionText.trim()) {
-        if (fetchFailed) {
-          summary.errors++;
-          dependencies.report(`Could not fetch source material for ${action.name}`);
-        } else if (action.aiDescription != null &&
+      if (fetchFailed) {
+        fail(action, 'Could not fetch source material');
+      } else if (!readmeText.trim() && !actionText.trim()) {
+        if (action.aiDescription != null &&
             (typeof action.aiDescription !== 'string' || action.aiDescription.trim())) {
-          summary.errors++;
-          dependencies.report(`Cannot replace existing AI description without source material for ${action.name}`);
+          fail(action, 'Cannot replace existing AI description without source material');
         } else {
           action.aiDescription = null;
           action.aiDescriptionGeneratedAt = dependencies.now().toISOString();
-          action.aiDescriptionModel = dependencies.model;
+          action.aiDescriptionModel = null;
+          delete action.aiDescriptionFailedAt;
           summary.noSignal++;
         }
       } else {
@@ -110,16 +137,16 @@ export async function generateAiDescriptions(
           action.aiDescription = result.text.trim();
           action.aiDescriptionGeneratedAt = dependencies.now().toISOString();
           action.aiDescriptionModel = dependencies.model;
+          delete action.aiDescriptionFailedAt;
           summary.generated++;
         } else {
-          summary.errors++;
-          dependencies.report(`AI description generation failed for ${action.name}`);
+          fail(action, 'AI description generation failed');
         }
       }
     }
     const checkpointAt = dependencies.now().getTime();
     if (!Number.isFinite(checkpointAt)) throw new Error('Invalid collection time');
-    if (summary.processed % 100 === 0 || checkpointAt - lastCheckpoint >= 60_000) {
+    if (checkpointAt - lastCheckpoint >= checkpointMinutes * 60_000) {
       await dependencies.checkpoint();
       lastCheckpoint = checkpointAt;
     }

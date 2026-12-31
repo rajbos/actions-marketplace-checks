@@ -93,14 +93,17 @@ test('uses create-if-absent and refuses to overwrite a concurrently created acti
   assert.equal(reads, 2);
 });
 
-test('preserves append-only history and refuses incompatible concurrent additions', async () => {
+test('never drops release history and keeps the additions of both sides', async () => {
   const appended = { ...base, immutableReleaseObservations: [{ id: 1 }, { id: 2 }] };
-  const noWrite: ConditionalActionClient = {
+  let written: unknown;
+  const client: ConditionalActionClient = {
     async read() { return { kind: 'found', payload: { ...base, immutableReleaseObservations: [{ id: 1 }, { id: 3 }] }, etag: '"2"' }; },
-    async write() { throw new Error('Unexpected write'); },
+    async write(payload) { written = payload.immutableReleaseObservations; return 'written'; },
   };
-  assert.equal((await conditionalUpsertAction(base, { ...base, immutableReleaseObservations: [] }, noWrite)).kind, 'conflict');
-  assert.equal((await conditionalUpsertAction(base, appended, noWrite)).kind, 'conflict');
+  assert.equal((await conditionalUpsertAction(base, { ...base, immutableReleaseObservations: [] }, client)).kind, 'conflict');
+  assert.equal(written, undefined);
+  assert.equal((await conditionalUpsertAction(base, appended, client)).kind, 'written');
+  assert.deepEqual(written, [{ id: 1 }, { id: 3 }, { id: 2 }]);
 });
 
 test('refuses missing, unknown or unverified array replacements before reading', async () => {

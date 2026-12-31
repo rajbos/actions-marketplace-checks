@@ -9,7 +9,7 @@ import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storag
 
 const env = { COLLECTOR_BLOB_SAS_URL: 'https://storage.example.test/container?sig=fixture' };
 const cases = [
-  { kind: 'version-refresh', args: ['--limit', '3'], expected: ['--limit', '3'] },
+  { kind: 'version-refresh', args: ['--limit', '3'], expected: ['--limit', '3', '--exclusive-lock-held'] },
   { kind: 'description-backfill', args: ['--max-runtime-minutes', '50'], expected: ['--exclusive-lock-held', '--max-runtime-minutes', '50'] },
   { kind: 'ai-description', args: ['--prompt', 'prompt.txt'], expected: ['--exclusive-lock-held', '--prompt', 'prompt.txt'] },
 ] as const;

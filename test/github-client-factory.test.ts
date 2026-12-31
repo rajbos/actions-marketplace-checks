@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createGitHubClient } from '../src/collector/github-client-factory.js';
 import type { GitHubHttpRequest } from '../src/collector/github-api.js';
 
-test('wires issued token expiry, overview and authenticated requests without network access', async () => {
+test('wires issued token expiry and authenticated requests without network access', async () => {
   const now = new Date('2026-03-01T12:00:00Z');
   const requests: GitHubHttpRequest[] = [];
   let issues = 0;
@@ -21,7 +21,8 @@ test('wires issued token expiry, overview and authenticated requests without net
   assert.deepEqual(await client.request({ method: 'GET', url: 'repos/o/r' }), {
     kind: 'success', data: { ok: true }, etag: null,
   });
-  assert.equal(issues, 2);
-  assert.equal(requests[0]!.url, 'https://api.github.com/rate_limit');
-  assert.equal(requests[1]!.headers.Authorization, `Basic ${Buffer.from('x:issued-1').toString('base64')}`);
+  assert.equal(issues, 1);
+  // The token is valid long enough, so there is no reason to create a new one for every App.
+  assert.deepEqual(requests.map((request) => request.url), ['https://api.github.com/repos/o/r']);
+  assert.equal(requests[0]!.headers.Authorization, `Basic ${Buffer.from('x:issued-1').toString('base64')}`);
 });

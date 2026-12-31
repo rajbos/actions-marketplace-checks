@@ -27,6 +27,11 @@ export function parseAiDescriptionArgs(args: string[]): {
   return { statusPath: values.status, promptPath: values.prompt, maxRuntimeMinutes, maxSingleWaitMinutes };
 }
 
+/** One bad record is no reason to fail: with an empty backlog it can be the whole run. */
+export function aiDescriptionExitCode(result: { generated: number; errors: number }): number {
+  return result.generated === 0 && result.errors >= 10 ? 1 : 0;
+}
+
 export async function runAiDescriptionCli(args: string[], env: NodeJS.ProcessEnv): Promise<number> {
   const options = parseAiDescriptionArgs(args);
   const now = () => new Date();
@@ -49,7 +54,10 @@ export async function runAiDescriptionCli(args: string[], env: NodeJS.ProcessEnv
     report(`AI description generation stopped: ${result.stopped}`);
     return 1;
   }
-  return result.errors ? 1 : 0;
+  for (const { reason, count, example } of [...result.errorReasons].sort((a, b) => b.count - a.count)) {
+    report(`- ${count}x: ${reason} (for example ${example})`);
+  }
+  return aiDescriptionExitCode(result);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

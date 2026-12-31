@@ -5,6 +5,8 @@ export interface Release {
   resolvedCommitSha?: string | null;
   releaseTargetCommitish?: string | null;
   tagReleaseMismatch?: boolean | null;
+  /** Only set when GitHub reported it. */
+  immutabilityState?: string | null;
 }
 
 export interface ReleaseObservation extends Release {
@@ -40,6 +42,32 @@ function latestObservations(observations: readonly ReleaseObservation[]): Map<nu
   return latest;
 }
 
+function isKnownState(value: string | null | undefined): boolean {
+  return isStatus(value, 'immutable') || isStatus(value, 'notImmutable');
+}
+
+function publishedTime(release: Pick<Release, 'publishedAt'>): number {
+  const time = release.publishedAt == null ? NaN : Date.parse(release.publishedAt);
+  return Number.isFinite(time) ? time : -Infinity;
+}
+
+const newestFirst = (a: Pick<Release, 'publishedAt'>, b: Pick<Release, 'publishedAt'>): number => {
+  const first = publishedTime(a), second = publishedTime(b);
+  return first === second ? 0 : second > first ? 1 : -1;
+};
+
+/**
+ * Releases are observed again after 30 days, but after one day while some of them are still "unknown":
+ * GitHub reports the immutable flag on every release, so one new check resolves those.
+ */
+export function observationsNeedRefresh(action: Record<string, unknown>, now: Date): boolean {
+  const checkedAt = action.immutableReleaseObservationsCheckedAt;
+  const time = typeof checkedAt === 'string' ? Date.parse(checkedAt) : NaN;
+  if (!Number.isFinite(time)) return true;
+  const coverage = action.immutableReleaseCoverage as { unknownCount?: unknown } | null | undefined;
+  return (now.getTime() - time) / 86_400_000 > (Number(coverage?.unknownCount) > 0 ? 1 : 30);
+}
+
 function isStatus(value: string | null | undefined, expected: string): boolean {
   return value?.toLowerCase() === expected.toLowerCase();
 }
@@ -54,6 +82,9 @@ export function mergeReleaseObservations(
   const latest = latestObservations(history);
   const seen = new Set<number | string>();
   const additions: ReleaseObservation[] = [];
+  // Old histories are all "unknown". Only the releases that count for the coverage get an extra entry
+  // to correct that, so long histories do not double in size.
+  const newest = new Set([...current ?? []].sort(newestFirst).slice(0, 10).map((release) => key(release.releaseId)));
 
   for (const release of current ?? []) {
     const id = key(release.releaseId);
@@ -61,13 +92,17 @@ export function mergeReleaseObservations(
     const prior = latest.get(id);
     const gainedSha = prior != null && prior.resolvedCommitSha == null && release.resolvedCommitSha != null;
     const gainedMismatch = prior != null && prior.tagReleaseMismatch == null && release.tagReleaseMismatch != null;
-    if (!prior || isStatus(prior.status, 'deleted') || gainedSha || gainedMismatch) {
+    const reported = isKnownState(release.immutabilityState) ? release.immutabilityState! : null;
+    const state = reported ?? (prior ? prior.immutabilityState : 'unknown');
+    const stateChanged = prior != null && !isStatus(state, prior.immutabilityState ?? '') &&
+      (isKnownState(prior.immutabilityState) || newest.has(id));
+    if (!prior || isStatus(prior.status, 'deleted') || gainedSha || gainedMismatch || stateChanged) {
       const metadataOnly = prior != null && !isStatus(prior.status, 'deleted');
       additions.push({
         releaseId: release.releaseId,
         tagName: release.tagName,
         publishedAt: release.publishedAt,
-        immutabilityState: prior ? prior.immutabilityState : 'unknown',
+        immutabilityState: state,
         status: 'present',
         observedAt,
         source,
@@ -95,13 +130,9 @@ export function mergeReleaseObservations(
 
 export function releaseCoverage(observations: readonly ReleaseObservation[] | null, limit = 10): ReleaseCoverage {
   if (!Number.isInteger(limit) || limit < 0 || limit > 10) throw new RangeError('Release limit must be between 0 and 10');
-  const publishedTime = (observation: ReleaseObservation): number => {
-    const time = observation.publishedAt == null ? NaN : Date.parse(observation.publishedAt);
-    return Number.isFinite(time) ? time : -Infinity;
-  };
   const selected = [...latestObservations(observations ?? []).values()]
     .filter((entry) => !isStatus(entry.status, 'deleted'))
-    .sort((a, b) => publishedTime(b) - publishedTime(a))
+    .sort(newestFirst)
     .slice(0, limit);
   const immutableCount = selected.filter((entry) => isStatus(entry.immutabilityState, 'immutable')).length;
   const notImmutableCount = selected.filter((entry) => isStatus(entry.immutabilityState, 'notImmutable')).length;

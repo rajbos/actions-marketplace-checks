@@ -90,6 +90,7 @@ export async function fetchImmutableReleaseObservations(
     releases.push({
       releaseId: data.id, tagName: data.tag_name ?? null, publishedAt: data.published_at ?? null,
       releaseTargetCommitish: data.target_commitish ?? null,
+      ...(typeof data.immutable === 'boolean' ? { immutabilityState: data.immutable ? 'immutable' : 'notImmutable' } : {}),
     });
   }
   const latest = new Map<string, ReleaseObservation>();

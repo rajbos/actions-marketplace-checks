@@ -2,6 +2,7 @@ import type { CollectorPipelineDependencies, CollectorPipelineResult } from './c
 import { runCollectorPipeline } from './collector-pipeline.js';
 import { bootstrapMirrorStatus } from './bootstrap-status.js';
 import { mergeMarketplaceStatus } from './marketplace-status.js';
+import { resetWrongUpstreamStatus } from './upstream-status.js';
 import { readCollectorStatus, readMarketplaceActions } from './status-reader.js';
 import { writeJsonArray, writeStatusFile } from './status-file.js';
 import type { TrivyMetrics } from './collect-container-scan.js';
@@ -42,7 +43,10 @@ export async function runLocalCollector(
     status = await bootstrapMirrorStatus(options.mirrorOrganization, dependencies.client);
   }
   if (options.baselineStatusPath) await writeStatusFile(options.baselineStatusPath, status);
-  if (marketplace) status = await mergeMarketplaceStatus(status, marketplace, dependencies.client, dependencies.report);
+  if (marketplace) {
+    status = await mergeMarketplaceStatus(status, marketplace, dependencies.client, dependencies.report, { now: dependencies.now });
+    resetWrongUpstreamStatus(status, dependencies.now());
+  }
   const metrics: TrivyMetrics = { failures: [], skipped: 0 };
   let pipelineError: unknown;
   try {

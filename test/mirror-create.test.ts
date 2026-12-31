@@ -7,6 +7,7 @@ function fixture() {
   const dependencies: MirrorCreationDependencies = {
     async sourceExists(owner, repo) { calls.push(`source:${owner}/${repo}`); return { kind: 'exists' }; },
     async mirrorExists(name) { calls.push(`mirror:${name}`); return { kind: 'missing' }; },
+    async mirrorIsEmpty() { return { kind: 'success', empty: false }; },
     async createRepository(name) { calls.push(`create:${name}`); return { kind: 'success' }; },
     async initialize(_owner, _repo, name) { calls.push(`initialize:${name}`); return { kind: 'success' }; },
     async injectCodeql(_owner, _repo, name) { calls.push(`inject:${name}`); return { kind: 'success' }; },
@@ -44,6 +45,34 @@ test('recognizes a concurrent create and avoids initialization when a mirror exi
   assert.deepEqual(await createMirror('owner', 'repo', f.dependencies), { kind: 'success' });
   assert.equal(checks, 2);
   assert.deepEqual(f.calls, ['source:owner/repo']);
+});
+
+test('initializes an existing mirror that has no commits yet', async () => {
+  const f = fixture();
+  f.dependencies.mirrorExists = async () => ({ kind: 'exists' });
+  f.dependencies.mirrorIsEmpty = async () => ({ kind: 'success', empty: true });
+  assert.deepEqual(await createMirror('owner', 'repo', f.dependencies), { kind: 'success' });
+  assert.ok(f.calls.includes('initialize:owner_repo'));
+  assert.ok(!f.calls.includes('create:owner_repo'));
+});
+
+test('leaves an existing mirror alone when it has commits or cannot be inspected', async () => {
+  const f = fixture();
+  f.dependencies.mirrorExists = async () => ({ kind: 'exists' });
+  assert.deepEqual(await createMirror('owner', 'repo', f.dependencies), { kind: 'success' });
+  f.dependencies.mirrorIsEmpty = async () => ({ kind: 'error', message: 'unknown' });
+  assert.deepEqual(await createMirror('owner', 'repo', f.dependencies), { kind: 'error', message: 'unknown' });
+  assert.ok(!f.calls.some((call) => call.startsWith('initialize:')));
+});
+
+test('does not initialize a mirror that another run just created and is still filling', async () => {
+  const f = fixture();
+  let checks = 0;
+  f.dependencies.mirrorExists = async () => ++checks === 1 ? { kind: 'missing' } : { kind: 'exists' };
+  f.dependencies.createRepository = async () => ({ kind: 'error', message: 'conflict' });
+  f.dependencies.mirrorIsEmpty = async () => ({ kind: 'success', empty: true });
+  assert.equal((await createMirror('owner', 'repo', f.dependencies)).kind, 'error');
+  assert.ok(!f.calls.some((call) => call.startsWith('initialize:')));
 });
 
 test('does not suppress initialization failure and reports optional injection failure', async () => {

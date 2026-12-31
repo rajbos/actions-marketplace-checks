@@ -41,7 +41,7 @@ export async function runInvalidCleanupCli(
       workDirectory: values.work, owner: values.owner, limit: Number(values.limit), client: await factory(env),
       storage: storageFactory(), sasUrl: env.BLOB_SAS_TOKEN, fileName: values['blob-name'],
     });
-    console.log(`Invalid cleanup run: ${result.runDirectory}; ${result.selected} selected, ${result.notVisible} not visible; plan SHA-256 ${result.planHash}`);
+    console.log(`Invalid cleanup run: ${result.runDirectory}; ${result.selected} selected, ${result.notVisible} not visible, kept ${JSON.stringify(result.kept)}; plan SHA-256 ${result.planHash}`);
     return result.notVisible ? 1 : 0;
   }
   if (positionals[0] === 'execute-blob') {
@@ -77,7 +77,7 @@ export async function runInvalidCleanupCli(
         fixture: JSON.parse((await readFile(values.fixture!, 'utf8')).replace(/^\uFEFF/, '')) as unknown,
       }),
     });
-    console.log(`Invalid cleanup run: ${result.runDirectory}; ${result.selected} selected, ${result.notVisible} not visible; plan SHA-256 ${result.planHash}`);
+    console.log(`Invalid cleanup run: ${result.runDirectory}; ${result.selected} selected, ${result.notVisible} not visible, kept ${JSON.stringify(result.kept)}; plan SHA-256 ${result.planHash}`);
     return result.notVisible ? 1 : 0;
   }
   if (positionals[0] !== 'execute' || !values.run?.trim() || !values['plan-sha256'] ||

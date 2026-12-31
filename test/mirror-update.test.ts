@@ -75,7 +75,7 @@ test('records the final retry or creation error and queues failed creation', asy
 
 test('skips malformed names without consuming the processing limit and records upstream failures', async () => {
   const bad: CollectorAction = { name: 'invalid' };
-  const missing: CollectorAction = { name: 'o_a' };
+  const missing: CollectorAction = { name: 'o_a', upstreamMissCount: 2, upstreamLastMissAt: '2026-01-01T00:00:00Z' };
   const untouched: CollectorAction = { name: 'o_b' };
   const deps = dependencies([{ kind: 'error', errorType: 'upstream_not_found', message: 'not found' }]);
   const result = await updateMirrors([bad, missing, untouched], 1, deps);
@@ -108,4 +108,36 @@ test('chunk mode timestamps unchanged mirrors and honors a sticky stop', async (
   const second = await updateMirrors([{ name: 'o_b' }], 1, deps, 'chunk');
   assert.equal(second.processed, 0);
   assert.equal(second.stopped, 'rate limit');
+});
+
+test('one missing upstream lookup does not mark the upstream as gone', async () => {
+  const action: CollectorAction = { name: 'o_a' };
+  const deps = dependencies([{ kind: 'error', errorType: 'upstream_not_found', message: 'not found' }]);
+  await updateMirrors([action], 1, deps);
+  assert.notEqual(action.upstreamAvailable, false);
+  assert.equal(action.upstreamMissCount, 1);
+});
+
+test('stops starting mirrors at the deadline without reporting a failure', async () => {
+  let minutes = 0;
+  const deps = dependencies([{ kind: 'success', mergeType: 'none', mirrorSha: 'a' }]);
+  deps.now = () => new Date(minutes * 60_000);
+  const sync = deps.sync;
+  deps.sync = async (...args) => { minutes += 30; return sync(...args); };
+  const result = await updateMirrors([{ name: 'o_a' }, { name: 'o_b' }], 2, { ...deps, deadline: new Date(22 * 60_000) });
+  assert.equal(result.processed, 1);
+  assert.equal(result.stopped, null);
+  assert.equal(result.timeLimitReached, true);
+});
+
+test('gives up on a requested mirror after three failures', async () => {
+  const action: CollectorAction = { name: 'o_a', mirrorRequestedAt: '2026-02-01T00:00:00Z', mirrorFound: false };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.ok(action.mirrorRequestedAt);
+    const deps = dependencies([{ kind: 'error', errorType: 'mirror_not_found', message: 'missing' }]);
+    deps.create = async () => ({ kind: 'error', message: 'creation denied' });
+    await updateMirrors([action], 1, deps);
+    assert.equal(action.mirrorRequestFailures, attempt);
+  }
+  assert.equal(action.mirrorRequestedAt, null);
 });

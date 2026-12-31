@@ -18,7 +18,7 @@ const total = (items: Map<string, number>): number => [...items.values()].reduce
 const safe = (value: string): string => value.replaceAll('|', '&#124;').replaceAll('\r', ' ').replaceAll('\n', ' ');
 const repo = (name: string): string => {
   const index = name.indexOf('_');
-  return index < 0 ? '' : `${name.slice(0, index)}/${name.slice(index + 1).replaceAll('_', '/')}`;
+  return index < 0 ? '' : `${name.slice(0, index)}/${name.slice(index + 1)}`;
 };
 
 function chart(title: string, count: number, data: VulnerabilityCounts): string[] {

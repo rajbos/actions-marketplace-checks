@@ -1,4 +1,5 @@
-import { splitRepositoryUrl, valueFor } from './marketplace-status.js';
+import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { valueFor } from './marketplace-status.js';
 import { scanJsonArray } from './status-reader.js';
 import type { SemverCheckResult, SemverIssue } from './semver-checker.js';
 
@@ -60,7 +61,7 @@ export async function selectSemverActions(path: string, count: number): Promise<
     const owner = text(get(action, 'owner')), name = text(get(action, 'name'));
     const repoInfo = object(get(action, 'repoInfo'));
     if (!owner || !name || !repoInfo || get(repoInfo, 'archived') || get(repoInfo, 'disabled')) return;
-    const coordinates = splitRepositoryUrl(`${owner}/${name}`) ?? { owner, repo: name };
+    const coordinates = getUpstreamCoordinates(name) ?? { owner, repo: name };
     const rawDate = get(repoInfo, 'updated_at');
     const updated = typeof rawDate === 'string' ? Date.parse(rawDate) : NaN;
     if (rawDate != null && rawDate !== '' && !Number.isFinite(updated)) throw new Error('Invalid semver repository update date');

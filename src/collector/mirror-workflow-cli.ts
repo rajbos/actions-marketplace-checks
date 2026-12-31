@@ -36,6 +36,7 @@ export async function runMirrorWorkflowCli(
       status: { type: 'string' }, work: { type: 'string' }, limit: { type: 'string' }, chunks: { type: 'string' },
       run: { type: 'string' }, chunk: { type: 'string' }, queue: { type: 'string' },
       organization: { type: 'string' }, injection: { type: 'string' },
+      'max-runtime-minutes': { type: 'string', default: '22' },
     },
   });
   if (positionals.length !== 1) throw new Error('Expected prepare, chunk or consolidate');
@@ -63,8 +64,11 @@ export async function runMirrorWorkflowCli(
   if (positionals[0] !== 'chunk' || !values.run || !values.queue || !values.organization || !values.injection || id === null) {
     throw new Error('Chunk requires --run, --chunk, --queue, --organization and --injection');
   }
+  const minutes = number(values['max-runtime-minutes'], 1);
+  if (minutes === null) throw new Error('--max-runtime-minutes must be a positive integer');
+  const deadline = new Date(now().getTime() + minutes * 60_000);
   const dependencies = await runtimeFactory(env, values.organization, values.injection, now, report);
-  const result = await runLocalMirrorWorkflowChunk(values.run, id, values.queue, dependencies);
+  const result = await runLocalMirrorWorkflowChunk(values.run, id, values.queue, { ...dependencies, deadline });
   report(`Mirror chunk ${id}${result.complete ? ' complete' : ' incomplete'}`);
   return result.complete ? 0 : 1;
 }

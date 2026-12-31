@@ -2,6 +2,8 @@ import type { CollectorAction } from './contracts.js';
 import type { GitHubApiClient } from './github-api.js';
 import { fetchRepoMetadataBatch, type RepositoryBatchEntry, type RepositoryPair } from './graphql-repositories.js';
 import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { graphqlFieldFailed, upstreamActivityDates } from './activity-dates.js';
+import { addUpstreamMiss, clearUpstreamMisses, upstreamMissIsRecent } from './upstream-status.js';
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -21,7 +23,9 @@ export async function prefetchRepositoryMetadata(
 ): Promise<Map<string, RepositoryBatchEntry>> {
   const candidates: RepositoryPair[] = [];
   for (const action of actions) {
-    if (!action.upstreamFound || !repositoryMetadataNeedsRefresh(action, now())) continue;
+    if (!action.upstreamFound || upstreamMissIsRecent(action, now())) continue;
+    // Records from before the activity dates existed get them as soon as they are selected for any reason.
+    if (!repositoryMetadataNeedsRefresh(action, now()) && Object.hasOwn(object(action.repoInfo) ?? {}, 'last_commit_at')) continue;
     const coordinates = getUpstreamCoordinates(action.name);
     if (coordinates) candidates.push({ ...coordinates, name: action.name });
   }
@@ -43,11 +47,12 @@ export function applyRepositoryBatchEntry(
 ): 'updated' | 'not-found' | 'fallback' {
   if (!entry || entry.unknown) return 'fallback';
   if (entry.notFound) {
-    action.upstreamFound = false;
+    if (addUpstreamMiss(action, now)) action.upstreamFound = false;
     return 'not-found';
   }
   const data = entry.data;
   if (!data || typeof data.updatedAt !== 'string' || !data.updatedAt) return 'fallback';
+  clearUpstreamMisses(action);
   const previous = object(action.repoInfo);
   const result: Record<string, unknown> = {
     ...previous,
@@ -55,17 +60,12 @@ export function applyRepositoryBatchEntry(
     disabled: typeof data.isDisabled === 'boolean' ? data.isDisabled : previous?.disabled ?? null,
     updated_at: data.updatedAt,
     lastFetched: now.toISOString(),
+    ...upstreamActivityDates(data, entry.errors),
   };
-  const releaseError = entry.errors.some((error) => {
-    const path = object(error)?.path;
-    return Array.isArray(path) && path[1] === 'latestRelease';
-  });
-  if (Object.hasOwn(data, 'latestRelease') && !releaseError) {
-    const latest = object(data.latestRelease);
-    if (data.latestRelease === null) result.latest_release_published_at = null;
-    else if (latest && (typeof latest.publishedAt === 'string' || latest.publishedAt === null)) {
-      result.latest_release_published_at = latest.publishedAt;
-    }
+  const latest = object(data.latestRelease);
+  if (typeof latest?.publishedAt === 'string') result.latest_release_published_at = latest.publishedAt;
+  else if ((data.latestRelease === null || latest?.publishedAt === null) && !graphqlFieldFailed(entry.errors, 'latestRelease')) {
+    result.latest_release_published_at = null;
   }
   action.repoInfo = result;
   return 'updated';

@@ -3,9 +3,9 @@ import test from 'node:test';
 import { mergeMarketplaceStatus, splitRepositoryUrl } from '../src/collector/marketplace-status.js';
 import type { GitHubRequest, GitHubResult } from '../src/collector/github-api.js';
 
-test('extracts repository coordinates and removes duplicate owner prefixes', () => {
-  assert.deepEqual(splitRepositoryUrl('https://github.com/github/github_safe-settings/path'), { owner: 'github', repo: 'safe-settings' });
-  assert.deepEqual(splitRepositoryUrl('owner/owner-action/path'), { owner: 'owner', repo: 'action' });
+test('extracts repository coordinates and keeps owner prefixes', () => {
+  assert.deepEqual(splitRepositoryUrl('https://github.com/github/github_safe-settings/path'), { owner: 'github', repo: 'github_safe-settings' });
+  assert.deepEqual(splitRepositoryUrl('owner/owner-action/path'), { owner: 'owner', repo: 'owner-action' });
   assert.equal(splitRepositoryUrl('owner'), null);
   assert.equal(splitRepositoryUrl('https://example.test/owner/repo'), null);
   assert.equal(splitRepositoryUrl('http://github.com/owner/repo'), null);
@@ -41,11 +41,23 @@ test('verifies derived marketplace repository before recording it', async () => 
   assert.equal((action as Record<string, unknown>).RepoUrl, 'https://github.com/publisher/action-name');
 });
 
-test('does not create derived repositories on failed checks and propagates stopped requests', async () => {
+test('does not create derived repositories on failed checks and continues without them when requests stop', async () => {
   const action = { Url: 'https://github.com/marketplace/actions/action-name', Publisher: 'publisher' };
   const failed = { async request(): Promise<GitHubResult> { return { kind: 'error', status: 404, message: 'not found', url: 'test' }; } };
   assert.deepEqual(await mergeMarketplaceStatus([], [action], failed, () => {}), []);
-  await assert.rejects(mergeMarketplaceStatus([], [action], {
+  const reports: string[] = [];
+  assert.deepEqual(await mergeMarketplaceStatus([], [action, { RepoUrl: 'o/r' }], {
     async request() { return { kind: 'stopped', reason: 'rate limit' }; },
-  }, () => {}), /rate limit/);
+  }, (message) => reports.push(message)), [{ name: 'o_r', owner: null, dependabot: null, verified: null }]);
+  assert.match(reports.join(), /rate limit/);
+});
+
+test('stops looking up derived repositories at the time limit', async () => {
+  let minutes = 0, requests = 0;
+  const actions = ['a', 'b', 'c'].map((slug) => ({ Url: `https://github.com/marketplace/actions/${slug}`, Publisher: 'p' }));
+  const result = await mergeMarketplaceStatus([], actions, {
+    async request() { requests++; minutes += 10; return { kind: 'success', etag: null, data: {} }; },
+  }, () => {}, { now: () => new Date(minutes * 60_000), random: () => 0 });
+  assert.equal(requests, 2);
+  assert.deepEqual(result.map((action) => action.name), ['p_a', 'p_b']);
 });

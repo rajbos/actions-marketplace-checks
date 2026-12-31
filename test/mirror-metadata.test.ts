@@ -8,8 +8,8 @@ const now = new Date('2026-03-01T12:00:00Z');
 const start = new Date('2026-03-01T11:50:00Z');
 const client = (result: GitHubResult) => ({ async request() { return result; } });
 
-test('decodes mirror action names using the existing underscore convention', () => {
-  assert.deepEqual(getUpstreamCoordinates('owner_repo_sub'), { owner: 'owner', repo: 'repo/sub' });
+test('decodes mirror action names and keeps underscores in the repository name', () => {
+  assert.deepEqual(getUpstreamCoordinates('owner_repo_sub'), { owner: 'owner', repo: 'repo_sub' });
   assert.equal(getUpstreamCoordinates('invalid'), null);
 });
 

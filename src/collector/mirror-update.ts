@@ -1,5 +1,6 @@
 import type { CollectorAction } from './contracts.js';
 import { getUpstreamCoordinates } from './mirror-metadata.js';
+import { addMirrorRequestFailure, addUpstreamMiss, clearUpstreamMisses, completeMirrorRequest } from './upstream-status.js';
 
 export type MirrorSyncResult =
   | { kind: 'success'; mergeType: 'none' | 'initial_sync' | 'merge' | 'force_update'; mirrorSha?: string }
@@ -13,6 +14,8 @@ export interface MirrorUpdateDependencies {
   report: (message: string) => void;
   stoppedReason?: () => string | null;
   progress?: (summary: MirrorUpdateSummary) => void;
+  /** Start no more mirrors after this time, so the results so far are still saved. */
+  deadline?: Date;
 }
 
 export interface MirrorUpdateSummary {
@@ -25,6 +28,7 @@ export interface MirrorUpdateSummary {
   skipped: number;
   mirrorsCreated: number;
   stopped: string | null;
+  timeLimitReached?: true;
   failedRepos: Array<{ name: string; errorType: string; errorMessage: string }>;
 }
 
@@ -50,6 +54,12 @@ export async function updateMirrors(
       dependencies.progress?.(summary);
       break;
     }
+    if (dependencies.deadline && dependencies.now().getTime() >= dependencies.deadline.getTime()) {
+      summary.timeLimitReached = true;
+      dependencies.report(`Time limit reached after ${summary.processed} mirrors, the next run continues`);
+      dependencies.progress?.(summary);
+      break;
+    }
     action.mirrorFound ??= true;
     action.upstreamFound ??= true;
     const upstream = getUpstreamCoordinates(action.name);
@@ -70,6 +80,8 @@ export async function updateMirrors(
         summary.mirrorsCreated++;
         created = true;
         action.mirrorFound = true;
+        clearUpstreamMisses(action);
+        completeMirrorRequest(action);
         result = await dependencies.sync(action.name, upstream, null);
       } else {
         action.mirrorFound = false;
@@ -81,17 +93,20 @@ export async function updateMirrors(
       if (result.mergeType === 'none' && !(mode === 'chunk' && created)) summary.upToDate++;
       else summary.synced++;
       if (mode === 'chunk' || result.mergeType !== 'none' || created) action.lastSynced = timestamp(dependencies.now);
+      clearUpstreamMisses(action);
+      completeMirrorRequest(action);
       if (result.mirrorSha) action.mirrorCommitSha = result.mirrorSha;
       if (Object.hasOwn(action, 'lastSyncError')) action.lastSyncError = null;
     } else {
       if (result.errorType === 'upstream_not_found') {
         summary.upstreamNotFound++;
-        action.upstreamAvailable = false;
+        if (addUpstreamMiss(action, dependencies.now())) action.upstreamAvailable = false;
       } else if (result.errorType === 'merge_conflict' || /merge conflict/i.test(result.message)) {
         summary.conflicts++;
       } else {
         summary.failed++;
       }
+      if (result.errorType !== 'upstream_not_found' && !dependencies.stoppedReason?.()) addMirrorRequestFailure(action);
       action.lastSyncError = result.message;
       action.lastSyncErrorType = result.errorType;
       action.lastSyncAttempt = timestamp(dependencies.now);

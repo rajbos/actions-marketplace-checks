@@ -3,7 +3,7 @@ import { constants, createReadStream } from 'node:fs';
 import { copyFile, mkdtemp, open, readdir, rename, rm, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { blobUrl, type BlobTransport } from './blob-storage.js';
+import { blobUrl, closeUploadBody, type BlobTransport } from './blob-storage.js';
 import { canonicalPath } from './local-file-lock.js';
 import { scanOrganizationActions } from './organization-scan-reader.js';
 
@@ -132,7 +132,7 @@ export async function uploadOrganizationScan(
       response.body?.destroy();
       if (response.status !== 200 && response.status !== 201) throw new Error(`Organization scan blob upload failed (HTTP ${response.status})`);
     } finally {
-      body.destroy();
+      await closeUploadBody(body);
     }
   } finally {
     await rm(snapshot, { force: true });

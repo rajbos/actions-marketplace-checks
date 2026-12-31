@@ -64,7 +64,7 @@ test('prepares, executes and consolidates creation chunks with a shared failure 
     await writeFile(statusPath, '[{"name":"o_existing","custom":true}]');
     await writeFile(marketplacePath, JSON.stringify([
       { name: 'display/a', forkedRepoName: 'o_a', repoUrl: 'o/a' },
-      { repoUrl: 'https://github.com/o/o_b' },
+      { repoUrl: 'https://github.com/o/b' },
     ]));
     await writeFile(namesPath, '["o_a","o_b"]');
     const now = () => new Date('2026-03-01T12:00:00Z');

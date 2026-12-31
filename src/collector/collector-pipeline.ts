@@ -33,8 +33,9 @@ export async function runCollectorPipeline(
   const startTime = dependencies.now();
   if (!Number.isFinite(startTime.getTime())) throw new Error('Invalid collection time');
   const names = requestedNames?.length ? requestedNames : prioritizedRepos(actions, limit, startTime).map((action) => action.name);
-  const selectedNames = new Set(names.map((name) => name.toLowerCase()));
-  const selected = actions.filter((action) => selectedNames.has(action.name.toLowerCase()));
+  // Follow the order of the names, so the highest priority is processed first when a budget runs out.
+  const byName = new Map(actions.map((action) => [action.name.toLowerCase(), action]));
+  const selected = [...new Set(names.map((name) => name.toLowerCase()))].flatMap((name) => byName.get(name) ?? []);
   let initial: InitialPassResult;
   try {
     initial = await collectInitialPass(

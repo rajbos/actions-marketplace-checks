@@ -7,7 +7,7 @@ export function createDependentTransport(fetcher: typeof fetch = fetch): (url: s
       if (target.origin !== 'https://github.com' || target.username || target.password) {
         throw new Error('Unsupported dependents URL');
       }
-      const response = await fetcher(target, { redirect: 'manual' });
+      const response = await fetcher(target, { redirect: 'manual', signal: AbortSignal.timeout(100_000) });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get('location');
         if (!location) return { status: response.status, body: '' };

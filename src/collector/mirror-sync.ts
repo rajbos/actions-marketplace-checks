@@ -73,7 +73,13 @@ export async function syncMirror(operations: MirrorSyncOperations): Promise<Mirr
     const after = await workspace.head();
     if (!after) throw new Error('Missing mirror HEAD after sync');
     if (!empty && !force && before === after) return { kind: 'success', mergeType: 'none', mirrorSha: after };
-    if (!await workspace.disableActions()) operations.report('Could not disable GitHub Actions before mirror push');
+    if (!await workspace.disableActions()) {
+      // Actions is enabled by default on a new mirror. An existing one was disabled before its first push.
+      if (empty) {
+        return { kind: 'error', errorType: 'actions_not_disabled', message: 'Could not disable GitHub Actions, so nothing was pushed to the empty mirror' };
+      }
+      operations.report('Could not disable GitHub Actions before mirror push');
+    }
     await workspace.push(branch, force);
     return { kind: 'success', mergeType: empty ? 'initial_sync' : force ? 'force_update' : 'merge', mirrorSha: after };
   } catch (error) {

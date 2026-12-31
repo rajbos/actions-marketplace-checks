@@ -4,7 +4,7 @@ export function splitMirroredActions(actions: readonly CollectorAction[], number
   if (!Number.isInteger(numberOfChunks) || numberOfChunks <= 0) {
     throw new Error('numberOfChunks must be a positive integer');
   }
-  const names = actions.filter((action) => action.mirrorFound === true).map((action) => action.name);
+  const names = actions.filter((action) => action.mirrorFound === true || action.mirrorRequestedAt != null).map((action) => action.name);
   if (names.length === 0) return [];
   const size = Math.ceil(names.length / numberOfChunks);
   const chunks: string[][] = [];

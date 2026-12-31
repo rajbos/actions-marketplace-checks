@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import { ConditionalBlobStorage } from '../src/collector/conditional-blob-storage.js';
-import type { BlobTransport } from '../src/collector/blob-storage.js';
+import { closeUploadBody, type BlobTransport } from '../src/collector/blob-storage.js';
 
 const sas = 'https://storage.example.test/container?sig=fixture-secret';
 const resource = 'https://storage.example.test/container/status/fixture.json';
@@ -86,4 +87,12 @@ test('preserves the prior local file when a download stream fails', async (t) =>
   await assert.rejects(storage.download(sas, 'fixture.json', target),
     (error: Error) => error.message.includes('stream failed') && !error.message.includes('fixture-secret'));
   assert.equal(await readFile(target, 'utf8'), '[previous]');
+});
+
+test('closing an upload that was never read survives a file that cannot be opened anymore', async () => {
+  // Without waiting for the close this is an unhandled error event, which ends the whole process.
+  const body = createReadStream(join(tmpdir(), 'conditional-blob-does-not-exist', 'content'));
+  await closeUploadBody(body);
+  assert.equal(body.closed, true);
+  await closeUploadBody(body);
 });

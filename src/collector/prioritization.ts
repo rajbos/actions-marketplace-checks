@@ -1,6 +1,8 @@
 import { actionDefinitionRetryDue } from './action-definition-retry.js';
 import type { CollectorAction } from './contracts.js';
 import { dependentsRefreshPriority } from './dependents.js';
+import { observationsNeedRefresh } from './immutable-releases.js';
+import { upstreamMissIsRecent } from './upstream-status.js';
 
 const dayMs = 24 * 60 * 60 * 1000;
 
@@ -36,36 +38,43 @@ function staleWholeDays(value: unknown, now: Date, days: number): boolean {
 
 export function repoPriorityScore(action: CollectorAction, now: Date): number {
   let score = 0;
-  if (!Object.hasOwn(action, 'owner')) score += 100;
-  if (!action.mirrorFound) score += 90;
+  // Only score what processing can fix. Otherwise repos that no longer exist keep the highest scores.
+  const hasOwner = Object.hasOwn(action, 'owner');
+  const hasMirrorFound = Object.hasOwn(action, 'mirrorFound');
+  const mirrorMissing = hasMirrorFound && !action.mirrorFound;
+  const initialPassRuns = hasOwner || !mirrorMissing;
+  const extendedPassRuns = Boolean(action.upstreamFound) && !upstreamMissIsRecent(action, now);
+  if (!hasOwner && initialPassRuns) score += 100;
+  if (!hasMirrorFound) score += 90;
   const retryDue = actionDefinitionRetryDue(action, now);
-  if ((action.actionType?.actionType == null && (action.actionDefinitionRetry == null || retryDue)) || retryDue) score += 80;
+  if (!mirrorMissing && ((action.actionType?.actionType == null && action.actionDefinitionRetry == null) || retryDue)) score += 80;
 
   const repoInfo = object(action.repoInfo);
-  if (repoInfo?.updated_at == null) {
+  if (!extendedPassRuns) {
+    // Nothing refreshes repoInfo.
+  } else if (repoInfo?.updated_at == null) {
     score += 50;
   } else if (repoInfo.lastFetched == null || stale(repoInfo.lastFetched, now, 14)) {
     score += 20;
   }
-  if (!Object.hasOwn(action, 'repoSize')) score += 40;
-  score += dependentsRefreshPriority(action, now);
+  if (!Object.hasOwn(action, 'repoSize') && initialPassRuns) score += 40;
+  if (initialPassRuns) score += dependentsRefreshPriority(action, now);
 
   const fundingInfo = object(action.fundingInfo);
-  if (fundingInfo?.lastChecked && staleWholeDays(fundingInfo.lastChecked, now, 30)) score += 10;
-  if (present(action.tagInfo) && (!action.tagInfoCheckedAt || staleWholeDays(action.tagInfoCheckedAt, now, 30))) score += 15;
-  if (present(action.releaseInfo) && (!action.releaseInfoCheckedAt || staleWholeDays(action.releaseInfoCheckedAt, now, 30))) score += 15;
+  if (extendedPassRuns && initialPassRuns && fundingInfo?.lastChecked && staleWholeDays(fundingInfo.lastChecked, now, 30)) score += 10;
+  if (extendedPassRuns && present(action.tagInfo) && (!action.tagInfoCheckedAt || staleWholeDays(action.tagInfoCheckedAt, now, 30))) score += 15;
+  if (extendedPassRuns && present(action.releaseInfo) && (!action.releaseInfoCheckedAt || staleWholeDays(action.releaseInfoCheckedAt, now, 30))) score += 15;
 
-  if (!Object.hasOwn(action, 'immutableReleasePolicy') || action.immutableReleasePolicyCheckedAt == null ||
-      stale(action.immutableReleasePolicyCheckedAt, now, 30)) score += 20;
-  if (action.immutableReleases == null || action.immutableReleasesCheckedAt == null ||
-      stale(action.immutableReleasesCheckedAt, now, 30)) score += 20;
-  if (action.immutableReleaseObservationsCheckedAt == null ||
-      stale(action.immutableReleaseObservationsCheckedAt, now, 30)) score += 15;
-  if (Object.hasOwn(action, 'immutableReleaseObservations') && action.immutableReleaseCoverage == null) score += 15;
-  if ((action.immutableReleasePolicy != null || action.immutableReleaseCoverage != null) &&
+  if (initialPassRuns && (!Object.hasOwn(action, 'immutableReleasePolicy') || action.immutableReleasePolicyCheckedAt == null ||
+      stale(action.immutableReleasePolicyCheckedAt, now, 30))) score += 20;
+  if (extendedPassRuns && (action.immutableReleases == null || action.immutableReleasesCheckedAt == null ||
+      stale(action.immutableReleasesCheckedAt, now, 30))) score += 20;
+  if (extendedPassRuns && initialPassRuns && observationsNeedRefresh(action, now)) score += 15;
+  if (initialPassRuns && Object.hasOwn(action, 'immutableReleaseObservations') && action.immutableReleaseCoverage == null) score += 15;
+  if (initialPassRuns && (action.immutableReleasePolicy != null || action.immutableReleaseCoverage != null) &&
       action.immutableReleaseSummary == null) score += 15;
 
-  if (typeof action.actionType?.actionDockerType === 'string' &&
+  if (extendedPassRuns && typeof action.actionType?.actionDockerType === 'string' &&
       action.actionType.actionDockerType.toLowerCase() === 'dockerfile') {
     const scan = object(action.actionType.containerScan);
     if (!scan || present(scan.scanError) || !scan.lastScanned || stale(scan.lastScanned, now, 7)) score += 25;
