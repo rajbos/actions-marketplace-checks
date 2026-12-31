@@ -37,6 +37,18 @@ shared-state routing, retained infrastructure, and deliberate differences.
 Non-smoke commands can perform privileged operations; use explicit fixture
 paths for local testing, not repository production datasets.
 
+### Tests and coverage in CI
+
+| Status check | Runs | Minimum coverage |
+|---|---|---|
+| `typescript-tests` | `pnpm test:coverage` | 90% lines, 80% branches, 85% functions (in `package.json`) |
+| `pester-tests` | `./tests/Invoke-PesterWithCoverage.ps1` | 32% of all commands in `.github/workflows/*.ps1` (in that script) |
+
+Both checks report on every pull request to `main`, so a ruleset can require
+them. `pester-tests` passes without running when no `.ps1` file changed. The
+minimums are just below the current coverage: raise them when it goes up. The
+result is in the job summary, and the full report is an artifact.
+
 Offline coverage includes connected entrypoints and selected PowerShell-source
 parity comparisons for dependent pages, immutable releases, priority, rate limits,
 action definitions, mirror comparisons, refresh decisions, report dates, schema
@@ -69,6 +81,9 @@ validation and production trigger migration remain separate rollout gates.
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | Staged cleanup and confirmed-deletion reconciliation. |
 | `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Explicit plan, journal and execute/recovery path. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
+| `upstream-recheck.yml` / `upstream-recheck.ps1` | Dry run by default, on a local status file or shared state. |
+| `request-missing-mirrors.yml` / `request-missing-mirrors.ps1` | Dry run by default, on a local status file or shared state. |
+| `data-freshness.yml` / `data-freshness.ps1` | Not ported: standalone monitoring that can stay in PowerShell. |
 | `validate-blob-token.yml` | Explicit opt-in blob-access validator. |
 | `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch. |
 | `validate-status-schema.yml` / `validate-status-schema.ps1` | Streaming validator with timestamp parity fixtures. |

@@ -49,6 +49,8 @@ The validator scans workflow YAML and requires `powershell-yaml`; it attempts to
 node --test './.github/workflows/node-scripts/test/upload-to-api.test.js'
 ```
 
+CI also enforces a minimum code coverage. Check it with `pwsh -File ./tests/Invoke-PesterWithCoverage.ps1` and `pnpm test:coverage`.
+
 The `pester-tests.yml` CI workflow downloads `actions.json` from Azure Blob Storage before running Pester. That workflow therefore includes a live storage read beyond the fixture-based test execution.
 
 ## Live operations and security

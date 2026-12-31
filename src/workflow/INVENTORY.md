@@ -31,7 +31,10 @@ artifacts; it does not switch existing jobs or demonstrate production parity.
 | `validate-node-versions.yml` inline manifest check | `node-versions` | Manifest fetch requires explicit opt-in; the existing job is not replaced. |
 | `validate-blob-token.yml` inline blob checks | `blob-validate` | Explicit read confirmation is required; the manual fixture does not exercise credentials or storage. |
 | `api-upsert.yml`: `api-upsert.ps1` | `api-upsert` | Requires an actual pre-update baseline, current status, output path, write limit, `--confirm-api-write`, `--legacy-writers-stopped` and conditional API origin/key. Conditional writes/conflicts differ from legacy unconditional upserts; the existing job is not switched. |
-| `validate-npm-install.yml`, `pester-tests.yml`, `validate-workflow-pwsh.yml` | No application launcher | These are validation/infrastructure jobs, not TypeScript application entrypoints. |
+| `upstream-recheck.yml`: `upstream-recheck.ps1` | `upstream-recheck` | Works on a local status file or, through the shared wrapper, on the combined state. Changes nothing without `--apply`. The blob download, merge and API upload steps of the live job are not wired. |
+| `request-missing-mirrors.yml`: `request-missing-mirrors.ps1` | `request-mirrors` | Same as above. `mirror` picks the requested mirrors up. |
+| `data-freshness.yml`: `data-freshness.ps1` | None | Not ported. It watches the age of the published data and keeps one GitHub issue up to date. It does not depend on the collector, so it can stay in PowerShell. |
+| `validate-npm-install.yml`, `pester-tests.yml`, `typescript-collector-tests.yml`, `validate-workflow-pwsh.yml` | No application launcher | These are validation/infrastructure jobs, not TypeScript application entrypoints. |
 
 `library.ps1`, `functions*.ps1`, `dependents.ps1`, token-manager scripts and
 `cleanup-stale-container-scans.ps1` are helpers or non-workflow standalone
@@ -67,8 +70,8 @@ In this mode `collector` accepts only `collect`; `dependabot execute` and
 --kind description-backfill|ai-description|version-refresh` selects the
 corresponding direct CLI. `description`, `ai-description`, `release-refresh`,
 `report`, `status-schema`, `environment`, `semver`, `api-upsert`,
-`dependabot-direct`, `scorecard-direct`, `cleanup-reconcile`, and
-local `cleanup-invalid prepare|execute` also accept shared mode. All remaining arguments
+`dependabot-direct`, `scorecard-direct`, `cleanup-reconcile`,
+`upstream-recheck`, `request-mirrors`, and local `cleanup-invalid prepare|execute` also accept shared mode. All remaining arguments
 are passed to the direct CLI unchanged; in particular description commands
 still need their own `--exclusive-lock-held` after the separator. Collector's
 own `--work` and any conditional-API confirmations must also appear after the
@@ -80,6 +83,29 @@ also take the mutex and conditionally republish the state. API upsert still
 requires an independently supplied, correct pre-update baseline; the lock
 does not manufacture one or establish conditional endpoint availability. Do not mix this
 protocol with legacy or standalone status writers.
+
+## Deliberate differences from the PowerShell scripts
+
+- Merging: both keep the fields of one measurement together, and keep the release
+  observations of both sides. When both sides changed the same field, PowerShell
+  picks one and TypeScript reports a conflict and publishes nothing.
+- `cleanup-invalid prepare` looks every upstream up again and only plans mirrors
+  that are confirmed gone. It writes no status: `upstream-recheck` stores the
+  misses and restores records.
+- `mirror chunk` stops starting mirrors after `--max-runtime-minutes` (22). That
+  is a complete chunk, and the rest is picked up by the next run.
+- An existing mirror without commits is initialized again by `creation`.
+
+## How far this can be tested
+
+| Level | State |
+|---|---|
+| Unit tests, and comparisons with the PowerShell functions | In CI, with a minimum coverage |
+| All stages connected with synthetic data (`smoke`) | Locally and in the manual `typescript-migration.yml` |
+| Read-only run on a copy of real data, compared with the PowerShell output | Not available yet. This is the next step |
+| Real GitHub App, blob, git, Trivy, Scorecard and version module access | Never run. Needs a test container and a test organization |
+| Conditional API writes | Blocked until the backend has the authoritative read and conditional write routes |
+| Production jobs calling the launcher | No job does. Needs the matrix and artifact wiring, and the combined state initialized while the old writers are stopped |
 
 The fixture intentionally tests a missing mirror and an incomplete mirror
 chunk, followed by a successful delayed retry and a separate creation. It

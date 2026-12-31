@@ -30,7 +30,8 @@
     "report:workflow": "node dist/src/collector/report-cli.js",
     "semver:workflow": "node dist/src/collector/semver-cli.js",
     "status:validate": "node dist/src/collector/status-schema-cli.js",
-    "test": "pnpm build && node --test dist/test/*.test.js"
+    "test": "pnpm build && node --test dist/test/*.test.js",
+    "test:coverage": "pnpm build && node -e \"fs.mkdirSync('coverage',{recursive:true})\" && node --test --experimental-test-coverage --test-coverage-include=dist/src/** --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=85 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info dist/test/*.test.js"
   },
   "dependencies": {
     "entities": "6.0.1",
