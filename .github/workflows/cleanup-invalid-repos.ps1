@@ -8,6 +8,7 @@ Param (
 . $PSScriptRoot/library.ps1
 
 $resolvedToken = $access_token
+$tokenResult = $null    # Only set for a GitHub App token, which can be renewed
 
 if ([string]::IsNullOrWhiteSpace($resolvedToken)) {
     try {
@@ -31,6 +32,10 @@ Test-AccessTokens -accessToken $access_token -numberOfReposToDo $numberOfReposTo
 # Constants
 $MaxDisplayReposToCleanup = 15  # Maximum number of repos to display in "to cleanup" list
 $MaxDisplayReposCleaned = 10    # Maximum number of repos to display in "cleaned" and "invalid" lists
+# The job stops after 120 minutes. Deleted repos leave the status file only after the last
+# deletion, so stop deleting (and waiting for rate limits) in time to save the result.
+$deletionDeadline = (Get-Date).AddMinutes(85)
+$MaxConsecutiveUnauthorized = 3 # Stop deleting after this many 401 responses in a row
 
 function Test-RepoExists {
     Param (
@@ -95,6 +100,7 @@ function GetReposToCleanup {
     $countBothUpstreamMissingAndEmpty = 0  # Both conditions met
     $countSkippedDueToUpstreamAvailable = 0  # Skipped: upstream exists but mirror missing
     $countSkippedDueToMirrorExists = 0  # Skipped: mirror exists AND upstream exists
+    $countSkippedUpstreamRecheck = 0  # Skipped: upstream was possibly looked up under a wrong name
     
     foreach ($repo in $status) {
         # Detect invalid entries (owner null/empty or name '_' or empty)
@@ -170,6 +176,13 @@ function GetReposToCleanup {
         # Check both upstreamFound=false (from initial discovery) and upstreamAvailable=false (from sync failures)
         $upstreamMissing = ($repo.upstreamFound -eq $false -or $repo.upstreamAvailable -eq $false)
         
+        # Never delete a mirror on the result of a lookup under a wrong name. repoInfo.ps1 resets these.
+        if ($upstreamMissing -and (Test-UpstreamRecheckNeeded -action $repo)) {
+            $countSkippedUpstreamRecheck++
+            $validStatus.Add($repo) | Out-Null
+            continue
+        }
+
         # Criterion 2: Empty repo with no content (repoSize is 0 or null AND no tags/releases)
         # (Note: mirrorFound = true cases are already filtered out above)
         $isEmpty = (($null -eq $repo.repoSize -or $repo.repoSize -eq 0) -and
@@ -209,6 +222,8 @@ function GetReposToCleanup {
                 owner = $repo.owner
                 reason = $reason
                 upstreamFullName = $upstreamFullName
+                upstreamMissCount = $repo.upstreamMissCount
+                upstreamLastMissAt = $repo.upstreamLastMissAt
             }) | Out-Null
             
             # Keep full original repo object for status file saving
@@ -235,6 +250,7 @@ function GetReposToCleanup {
     Write-Host "  Skipped (not eligible for cleanup):"
     Write-Host "    - Upstream available, mirror missing (will be created): [$countSkippedDueToUpstreamAvailable]"
     Write-Host "    - Mirror and upstream both exist (will be synced): [$countSkippedDueToMirrorExists]"
+    Write-Host "    - Upstream must be checked again: [$countSkippedUpstreamRecheck]"
     if ($invalidEntries.Count -gt 0) {
         Write-Host "    - Invalid entries (removed from status): [$($invalidEntries.Count)]"
         # Overwrite status file once with valid entries + entries to be cleaned (so they remain until deletion completes)
@@ -272,6 +288,7 @@ function GetReposToCleanup {
             totalEligible = $totalEligibleForCleanup
             skippedUpstreamAvailable = $countSkippedDueToUpstreamAvailable
             skippedMirrorExists = $countSkippedDueToMirrorExists
+            skippedUpstreamRecheck = $countSkippedUpstreamRecheck
             invalidEntries = $invalidEntries.Count
             originalStatusCount = $status.Count
         }
@@ -279,17 +296,159 @@ function GetReposToCleanup {
     }
 }
 
+function GetMirrorNames {
+    <#
+    .SYNOPSIS
+    Returns the names of all repos in the mirror organization. Throws when the list is not complete.
+    #>
+    Param (
+        $owner,
+        $access_token,
+        $deadline
+    )
+
+    $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $page = 0
+    if ($deadline) {
+        $script:ApiCallDeadline = $deadline.ToUniversalTime()
+    }
+    try {
+        do {
+            $page++
+            $countBefore = $names.Count
+            # maxResultCount 1 stops ApiCall after this page. Its own paging nests a call for every
+            # page and keeps all the repo details in memory, while only the names are needed here.
+            # Oldest first, so that a mirror created in the meantime does not shift the pages.
+            $url = "/orgs/$owner/repos?per_page=100&page=$page&sort=created&direction=asc"
+            $result = ApiCall -method GET -url $url -access_token $access_token -maxResultCount 1 -returnErrorInfo $true
+            foreach ($item in $result) {
+                if ($item -is [hashtable] -and $item.Error) {
+                    throw "page [$page] failed: $($item.Message)"
+                }
+                if ($item.name) {
+                    $names.Add($item.name) | Out-Null
+                }
+            }
+            # ApiCall returns nothing when it gives up on a rate limit, which looks like the last page
+            if ($global:RateLimitExceeded) {
+                throw "rate limit exceeded at page [$page]"
+            }
+        } while ($names.Count -gt $countBefore)
+    }
+    finally {
+        $script:ApiCallDeadline = $null
+    }
+
+    if ($names.Count -eq 0) {
+        throw "no repos found in [$owner]"
+    }
+    return ,$names
+}
+
+function SelectReposWithMirror {
+    <#
+    .SYNOPSIS
+    Keeps only the repos that exist in the mirror organization. Selects nothing when that is not known.
+    #>
+    Param (
+        $repos,
+        $owner,
+        $access_token,
+        $deadline
+    )
+
+    try {
+        $mirrorNames = GetMirrorNames -owner $owner -access_token $access_token -deadline $deadline
+    }
+    catch {
+        Write-Host "::warning::Nothing is deleted, the list of mirrors could not be loaded: $($_.Exception.Message). The next run tries again."
+        return @{ repos = @(); withoutMirror = $null }
+    }
+
+    $existing = @($repos | Where-Object { $mirrorNames.Contains($_.name) })
+    $withoutMirror = $repos.Count - $existing.Count
+    Write-Host "Found [$($mirrorNames.Count)] mirrors in [$owner]: [$($existing.Count)] repos can be deleted, [$withoutMirror] have no mirror and stay in the status file"
+    return @{ repos = $existing; withoutMirror = $withoutMirror }
+}
+
+function SelectReposWithoutUpstream {
+    <#
+    .SYNOPSIS
+    Keeps only the repos whose upstream is really gone, by looking each of them up.
+    .DESCRIPTION
+    One failed lookup marks an upstream as missing for good, while it may have been renamed or only
+    unavailable for a while. A repo without a clear answer is not selected, and neither is a repo that
+    was not found on too few different days.
+    #>
+    Param (
+        $repos,
+        $access_token,
+        $deadline
+    )
+
+    $missing = @()
+    $unconfirmed = @()  # Not found, but not yet on enough different days
+    $available = @()  # Still found under the same name, so the mirror can be synced again
+    $renamedCount = 0
+    $unknownCount = 0
+    if ($deadline) {
+        $script:ApiCallDeadline = $deadline.ToUniversalTime()
+    }
+    try {
+        foreach ($repo in $repos) {
+            $upstream = $repo.upstreamFullName
+            $result = Get-UpstreamState -fullName $upstream -access_token $access_token
+            switch ($result.state) {
+                "available" {
+                    Write-Host "Keeping [$($repo.name)]: upstream [$upstream] still exists"
+                    $available += $repo
+                }
+                "renamed" {
+                    Write-Host "Keeping [$($repo.name)]: upstream [$upstream] is now [$($result.fullName)]"
+                    $renamedCount++
+                }
+                "gone" {
+                    if (Add-UpstreamMiss -action $repo) {
+                        $missing += $repo
+                    }
+                    else {
+                        Write-Host "Keeping [$($repo.name)]: upstream [$upstream] was not found on [$($repo.upstreamMissCount)] of [$script:UpstreamMissesNeeded] days"
+                        $unconfirmed += $repo
+                    }
+                }
+                default {
+                    Write-Host "Keeping [$($repo.name)]: could not check upstream [$upstream] $($result.message)"
+                    $unknownCount++
+                }
+            }
+        }
+    }
+    finally {
+        $script:ApiCallDeadline = $null
+    }
+
+    if ($unknownCount -gt 0) {
+        Write-Host "::warning::Could not check the upstream of [$unknownCount] repos, so their mirrors are kept. The next run tries again."
+    }
+    Write-Host "Looked up [$($repos.Count)] upstream repos: [$($missing.Count)] are gone, [$($unconfirmed.Count)] were not found but need another check on a later day, [$($available.Count)] still exist, [$renamedCount] were renamed or moved, [$unknownCount] could not be checked"
+    return @{ repos = $missing; unconfirmed = $unconfirmed; available = $available; renamedCount = $renamedCount; unknownCount = $unknownCount }
+}
+
 function RemoveRepos {
     Param (
         $repos,
         $owner,
         $dryRun,
-        $maxCount
+        $maxCount,
+        $deadline,
+        $tokenInfo = $null, # GitHub App token to renew before it expires. Without it, $access_token is used as is
+        $maxUnauthorized = 3
     )
 
     $i = 1
     $repoCount = $repos.Count
     $deletedCount = 0
+    $unauthorizedCount = 0  # Consecutive 401 responses
     $cleanedRepos = New-Object System.Collections.ArrayList
     
     if ($dryRun) {
@@ -302,6 +461,28 @@ function RemoveRepos {
         if ($maxCount -and $deletedCount -ge $maxCount) {
             break
         }
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
+            break
+        }
+        if (-not $dryRun -and $global:RateLimitExceeded) {
+            Write-Host "::warning::Cleanup stopped by the rate limit after [$deletedCount] repos. The next run continues."
+            break
+        }
+        if (-not $dryRun -and $unauthorizedCount -ge $maxUnauthorized) {
+            Write-Host "::warning::Cleanup stopped after [$unauthorizedCount] unauthorized responses in a row, [$deletedCount] repos were deleted. The next run continues."
+            break
+        }
+        if (-not $dryRun -and $null -ne $tokenInfo) {
+            try {
+                $tokenInfo = Update-GitHubAppToken -tokenInfo $tokenInfo -force ($unauthorizedCount -gt 0)
+                $access_token = $tokenInfo.Token
+            }
+            catch {
+                Write-Host "::warning::Cleanup stopped after [$deletedCount] repos, no new token available: $($_.Exception.Message). The next run continues."
+                break
+            }
+        }
         $repoName = $repo.name
         Write-Host "$($i)/$($repoCount) Would delete repo [$($owner)/$($repoName)]"
         Write-Host "  Reason: $($repo.reason)"
@@ -309,13 +490,35 @@ function RemoveRepos {
         if (-not $dryRun) {
             $url = "/repos/$owner/$repoName"
             try {
-                ApiCall -method DELETE -url $url -access_token $access_token
-                Write-Host "  Successfully deleted [$owner/$repoName]"
-                $cleanedRepos.Add($repo) | Out-Null
-                $deletedCount++
+                if ($deadline) {
+                    $script:ApiCallDeadline = $deadline.ToUniversalTime()
+                }
+                $result = ApiCall -method DELETE -url $url -access_token $access_token -returnErrorInfo $true
+                $unauthorizedCount = if ($result.Error -and $result.StatusCode -eq 401) { $unauthorizedCount + 1 } else { 0 }
+                if ($result.DeadlineReached) {
+                    # Waiting for the rate limit would take too long, so the next calls would fail as well
+                    Write-Host "::warning::Cleanup stopped at its time limit after [$deletedCount] repos. The next run continues."
+                    break
+                }
+                elseif ($result.Error) {
+                    Write-Host "  Error deleting [$owner/$repoName]: $($result.Message)"
+                }
+                elseif ($global:RateLimitExceeded) {
+                    # ApiCall returns nothing when it gives up on a rate limit, so this repo was not
+                    # deleted. The check at the start of the loop stops this run.
+                    Write-Host "  Stopped deleting [$owner/$repoName]: rate limit exceeded"
+                }
+                else {
+                    Write-Host "  Successfully deleted [$owner/$repoName]"
+                    $cleanedRepos.Add($repo) | Out-Null
+                    $deletedCount++
+                }
             }
             catch {
                 Write-Host "  Error deleting [$owner/$repoName]: $($_.Exception.Message)"
+            }
+            finally {
+                $script:ApiCallDeadline = $null
             }
         }
         else {
@@ -338,7 +541,9 @@ function RemoveRepos {
 function RemoveReposFromStatus {
     Param (
         $repos,
-        $statusFile
+        $statusFile,
+        $availableRepos = @(), # Repos whose upstream exists after all: these are no longer marked as missing
+        $unconfirmedRepos = @() # Repos not found on too few days: store the new count
     )
     
     Write-Host "Removing [$($repos.Count)] repos from status file"
@@ -354,6 +559,19 @@ function RemoveReposFromStatus {
     # Filter out the repos to cleanup
     $updatedStatus = $status | Where-Object { $repoNamesToRemove -notcontains $_.name }
     
+    $availableNames = @($availableRepos | ForEach-Object { $_.name })
+    foreach ($entry in ($updatedStatus | Where-Object { $availableNames -contains $_.name })) {
+        Restore-UpstreamRecord -action $entry
+    }
+    $unconfirmedByName = @{}
+    foreach ($repo in $unconfirmedRepos) {
+        $unconfirmedByName[$repo.name] = $repo
+    }
+    foreach ($entry in ($updatedStatus | Where-Object { $unconfirmedByName.ContainsKey("$($_.name)") })) {
+        Set-ActionField -action $entry -name "upstreamMissCount" -value $unconfirmedByName[$entry.name].upstreamMissCount
+        Set-ActionField -action $entry -name "upstreamLastMissAt" -value $unconfirmedByName[$entry.name].upstreamLastMissAt
+    }
+
     $removedCount = $status.Count - $updatedStatus.Count
     Write-Host "Status file updated: [$($status.Count)] repos -> [$($updatedStatus.Count)] repos (removed $removedCount actions)"
     
@@ -387,6 +605,21 @@ $reposToCleanup = $cleanupResult.repos
 $invalidEntries = $cleanupResult.invalidEntries
 $categories = $cleanupResult.categories
 $statusFileSize = $cleanupResult.fileSize
+
+# Most entries with a missing upstream have no mirror, so there is nothing to delete for them.
+$reposWithoutMirror = 0
+if ($reposToCleanup.Count -gt 0) {
+    $selection = SelectReposWithMirror -repos $reposToCleanup -owner $owner -access_token $access_token -deadline $deletionDeadline
+    $reposToCleanup = $selection.repos
+    $reposWithoutMirror = $selection.withoutMirror
+}
+
+# The status file can be wrong about the upstream, and a deleted mirror does not come back by itself
+$upstreamCheck = @{ repos = @(); unconfirmed = @(); available = @(); renamedCount = 0; unknownCount = 0 }
+if ($reposToCleanup.Count -gt 0) {
+    $upstreamCheck = SelectReposWithoutUpstream -repos $reposToCleanup -access_token $access_token -deadline $deletionDeadline
+    $reposToCleanup = $upstreamCheck.repos
+}
 
 # Format file size for display
 $fileSizeFormatted = if ($statusFileSize -ge 1MB) {
@@ -428,11 +661,18 @@ Write-Message -message "|----------|------:|-------------|" -logToSummary $true
 Write-Message -message "| **Eligible for Cleanup** | **$(DisplayIntWithDots $categories.totalEligible)** | **Total repos that can be cleaned up** |" -logToSummary $true
 Write-Message -message "| → Upstream missing (has content) | $(DisplayIntWithDots $categories.upstreamMissingOnly) | Upstream repo deleted, our mirror has content |" -logToSummary $true
 Write-Message -message "| → Both upstream missing & empty | $(DisplayIntWithDots $categories.bothUpstreamMissingAndEmpty) | Upstream deleted and mirror is empty |" -logToSummary $true
+$withoutMirrorText = if ($null -eq $reposWithoutMirror) { "unknown" } else { DisplayIntWithDots $reposWithoutMirror }
+Write-Message -message "| → Of these, without a mirror | $withoutMirrorText | Nothing to delete, the entry is kept |" -logToSummary $true
+Write-Message -message "| → Of these, not found on too few days | $(DisplayIntWithDots $upstreamCheck.unconfirmed.Count) | The mirror is kept until [$script:UpstreamMissesNeeded] misses on different days |" -logToSummary $true
+Write-Message -message "| → Of these, upstream still exists | $(DisplayIntWithDots $upstreamCheck.available.Count) | Marked as missing by mistake, will be synced again |" -logToSummary $true
+Write-Message -message "| → Of these, upstream renamed or moved | $(DisplayIntWithDots $upstreamCheck.renamedCount) | The mirror is kept |" -logToSummary $true
+Write-Message -message "| → Of these, upstream not checked | $(DisplayIntWithDots $upstreamCheck.unknownCount) | The mirror is kept, the next run tries again |" -logToSummary $true
 Write-Message -message "| | | |" -logToSummary $true
-$totalSkipped = $categories.skippedUpstreamAvailable + $categories.skippedMirrorExists
+$totalSkipped = $categories.skippedUpstreamAvailable + $categories.skippedMirrorExists + $categories.skippedUpstreamRecheck
 Write-Message -message "| **Not Eligible for Cleanup** | **$(DisplayIntWithDots $totalSkipped)** | **Skipped - will be processed by other workflows** |" -logToSummary $true
 Write-Message -message "| → Mirror missing (upstream exists) | $(DisplayIntWithDots $categories.skippedUpstreamAvailable) | Upstream available, mirror will be created |" -logToSummary $true
 Write-Message -message "| → Mirror and upstream both exist | $(DisplayIntWithDots $categories.skippedMirrorExists) | Mirror and upstream exist, will be synced |" -logToSummary $true
+Write-Message -message "| → Upstream must be checked again | $(DisplayIntWithDots $categories.skippedUpstreamRecheck) | Was looked up under a wrong name |" -logToSummary $true
 if ($categories.invalidEntries -gt 0) {
     $afterCount = $categories.originalStatusCount - $categories.invalidEntries
     Write-Message -message "| → Invalid entries | $(DisplayIntWithDots $categories.invalidEntries) | $(DisplayIntWithDots $categories.originalStatusCount) → $(DisplayIntWithDots $afterCount) actions (removed $(DisplayIntWithDots $categories.invalidEntries)) |" -logToSummary $true
@@ -451,7 +691,7 @@ if ($invalidEntries.Count -gt 0) {
     $index = 1
     foreach ($entry in ($invalidEntries | Select-Object -First $MaxDisplayReposCleaned)) {
         $name = if ([string]::IsNullOrEmpty($entry.name)) { "(empty)" } else { $entry.name }
-        $owner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
+        $displayOwner = if ([string]::IsNullOrEmpty($entry.owner)) { "(empty)" } else { $entry.owner }
         $reason = ""
         if ($null -eq $entry) {
             $reason = "Null entry"
@@ -473,7 +713,7 @@ if ($invalidEntries.Count -gt 0) {
             $link = "[$($entry.owner)/$($entry.name)]($repoUrl)"
         }
         
-        Write-Message -message "| $index | $name | $owner | $reason | $link |" -logToSummary $true
+        Write-Message -message "| $index | $name | $displayOwner | $reason | $link |" -logToSummary $true
         $index++
     }
     Write-Message -message "" -logToSummary $true
@@ -511,18 +751,18 @@ $totalCleaned = 0
 $totalRemovedFromStatus = 0
 $cleanedRepos = @()
 if ($reposToCleanup.Count -gt 0) {
-    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo
+    $cleanupResult = RemoveRepos -repos $reposToCleanup -owner $owner -dryRun $dryRun -maxCount $numberOfReposToDo -deadline $deletionDeadline -tokenInfo $tokenResult -maxUnauthorized $MaxConsecutiveUnauthorized
     $totalCleaned = $cleanupResult.count
     $cleanedRepos = $cleanupResult.repos
-    
-    if (-not $dryRun) {
-        # Update status file to remove deleted repos
-        # Use the actual cleaned repos (not the original list)
-        $totalRemovedFromStatus = RemoveReposFromStatus -repos $cleanedRepos -statusFile $statusFile
-    }
 }
 else {
     Write-Host "No repos found to cleanup"
+}
+
+if (-not $dryRun -and ($cleanedRepos.Count -gt 0 -or $upstreamCheck.available.Count -gt 0 -or $upstreamCheck.unconfirmed.Count -gt 0)) {
+    # Update status file to remove deleted repos
+    # Use the actual cleaned repos (not the original list)
+    $totalRemovedFromStatus = RemoveReposFromStatus -repos $cleanedRepos -statusFile $statusFile -availableRepos $upstreamCheck.available -unconfirmedRepos $upstreamCheck.unconfirmed
 }
 
 # Add cleaned repos summary

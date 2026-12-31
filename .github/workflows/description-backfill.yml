@@ -17,6 +17,8 @@ name: Description backfill
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/description-backfill.yml
       - .github/workflows/description-backfill.ps1
@@ -62,6 +64,8 @@ jobs:
             Write-Error "Failed to download status.json from blob storage"
             exit 1
           }
+          # Starting point for finding out what this job changed
+          Copy-Item status.json status-baseline.json
 
       - shell: pwsh
         name: Backfill descriptions
@@ -72,12 +76,21 @@ jobs:
           Install-ModuleWithRetry -ModuleName "powershell-yaml"
           & "${{ github.workspace }}/.github/workflows/description-backfill.ps1"
 
-      - name: Upload updated status.json as artifact
+      # Hand over only what this job changed. Its full copy is outdated by the time it is saved and
+      # would undo what other workflows saved in the meantime.
+      - name: Collect the status changes
+        if: always()
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+
+      - name: Upload the status changes as artifact
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: status-updated
-          path: status.json
+          name: status-changes
+          path: status-changes.json
           retention-days: 1
 
   upload-changes:
@@ -88,6 +101,7 @@ jobs:
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
 
@@ -103,10 +117,10 @@ jobs:
             exit 1
           }
 
-      - name: Download updated status from previous job
+      - name: Download the status changes from previous job
         uses: actions/download-artifact@v8
         with:
-          name: status-updated
+          name: status-changes
           path: updated-data/
 
       - name: Merge changes from processing job
@@ -118,87 +132,32 @@ jobs:
           Write-Message -message "# Consolidating Description Backfill Changes" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          # Tracks whether we actually merged any updated forks - stays $false
-          # when the processing job produced no output (e.g. it failed before
-          # writing any descriptions), so the API upload step can skip itself
-          # instead of always spending an upload call for nothing.
-          $hasChanges = $false
-
-          # Load current status from blob storage
-          try {
-              $jsonContent = Get-Content status.json -Raw
-              $jsonContent = $jsonContent -replace '^\uFEFF', ''
-              $currentStatus = $jsonContent | ConvertFrom-Json
-          } catch {
-              Write-Error "Failed to parse current status.json: $($_.Exception.Message)"
-              exit 1
-          }
-
-          Write-Message -message "Loaded current status from blob storage with [$(DisplayIntWithDots $currentStatus.Count)] forks" -logToSummary $true
-
-          # Load updated status from processing job
-          $updatedStatusFile = "updated-data/status.json"
-          if (Test-Path $updatedStatusFile) {
-              try {
-                  $updatedContent = Get-Content $updatedStatusFile -Raw
-                  $updatedContent = $updatedContent -replace '^\uFEFF', ''
-                  $updatedStatus = $updatedContent | ConvertFrom-Json
-                  Write-Message -message "Loaded updated status from processing job with [$(DisplayIntWithDots $updatedStatus.Count)] forks" -logToSummary $true
-              } catch {
-                  Write-Error "Failed to parse updated status.json: $($_.Exception.Message)"
-                  exit 1
-              }
-
-              # Create hashtable for fast lookup
-              $statusByName = @{}
-              foreach ($item in $currentStatus) {
-                  $statusByName[$item.name] = $item
-              }
-
-              # Merge updates - copy all properties from updated forks
-              $mergeCount = 0
-              foreach ($updatedFork in $updatedStatus) {
-                  if ($statusByName.ContainsKey($updatedFork.name)) {
-                      # Update existing entry - copy all properties from updated fork
-                      $existing = $statusByName[$updatedFork.name]
-
-                      foreach ($prop in $updatedFork.PSObject.Properties) {
-                          $propName = $prop.Name
-                          $propValue = $prop.Value
-
-                          $existingProp = $existing.PSObject.Properties[$propName]
-                          if ($existingProp) {
-                              $existingProp.Value = $propValue
-                          } else {
-                              $existing | Add-Member -Name $propName -Value $propValue -MemberType NoteProperty -Force
-                          }
-                      }
-                      $mergeCount++
-                  } else {
-                      # Add new entry
-                      $statusByName[$updatedFork.name] = $updatedFork
-                      $mergeCount++
-                  }
-              }
-
-              Write-Message -message "Merged [$(DisplayIntWithDots $mergeCount)] fork updates into current status" -logToSummary $true
-
-              # Convert back to array and save
-              $mergedStatus = $statusByName.Values
-              Write-Message -message "Saving merged status with [$(DisplayIntWithDots $mergedStatus.Count)] forks" -logToSummary $true
-              SaveStatus -existingForks $mergedStatus
-
-              $hasChanges = $mergeCount -gt 0
-          } else {
-              Write-Message -message "No updated status.json found from processing job - nothing to merge (the processing job likely failed before producing output)" -logToSummary $true
-          }
+          # Stays $false when the processing job changed nothing (e.g. it failed before writing any
+          # descriptions), so the API upload step can skip itself.
+          $hasChanges = Update-StatusFileWithChanges -partialStatusFiles "updated-data/status-changes.json" -addNewRecords
 
           Write-Message -message "" -logToSummary $true
           Write-Message -message "✓ Consolidation complete" -logToSummary $true
 
           "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+      - name: Upload status.json to blob storage
+        if: always() && steps.merge.outputs.has-changes == 'true'
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to upload status.json to blob storage"
+            exit 1
+          }
+
+      # The API update comes after the saves and cannot fail the job: api-upsert.yml
+      # sends anything that is missed here.
       - name: Setup Node.js for API updates
+        continue-on-error: true
         if: steps.merge.outputs.has-changes == 'true'
         uses: actions/setup-node@v7
         with:
@@ -207,14 +166,21 @@ jobs:
           scope: '@devops-actions'
 
       - name: Install npm package for API updates
+        id: api-client
+        continue-on-error: true
         if: steps.merge.outputs.has-changes == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
         run: |
-          npm install @devops-actions/actions-marketplace-client
+          if ! npm install @devops-actions/actions-marketplace-client; then
+            echo "::warning title=API update skipped::Could not install the API client package. The data of this run is saved, but not sent to the API."
+            echo "⚠️ API update skipped: could not install the API client package" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Update API storage with consolidated data
-        if: always() && steps.merge.outputs.has-changes == 'true'
+        if: always() && steps.api-client.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
         env:
           AZ_FUNCTION_URL: ${{ vars.AZ_FUNCTION_URL }}
@@ -264,16 +230,3 @@ jobs:
           }
 
           Write-Message -message "" -logToSummary $true
-
-      - name: Upload status.json to blob storage
-        if: always()
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Error "Failed to upload status.json to blob storage"
-            exit 1
-          }

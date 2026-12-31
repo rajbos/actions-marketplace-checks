@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 
 const {
+  uploadActions,
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   compareTagStringsDesc,
@@ -11,8 +12,11 @@ const {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  activityFieldsChanged,
   canUploadWithoutDependentLoss,
-  buildActionData
+  canUploadWithoutActivityLoss,
+  buildActionData,
+  listExistingActions
 } = require('../src/upload-to-api');
 
 test('dependent observations trigger uploads without a repository update, but unknown values do not', () => {
@@ -478,4 +482,226 @@ test('needsUpdate returns true on a policy-only refresh even when repoInfo.updat
     immutableReleaseSummary: 'Enabled; no recent-release coverage available'
   };
   assert.strictEqual(needsUpdate(existing, candidate), true);
+});
+
+const activity = {
+  updated_at: '2026-11-25T00:00:00Z',
+  last_commit_at: '2026-12-23T10:00:00Z',
+  latest_tag_name: 'v1.2.0',
+  latest_tag_at: '2026-12-23T11:00:00Z'
+};
+const withRepoInfo = repoInfo => ({ owner: 'o', name: 'n', repoInfo });
+
+test('needsUpdate uploads new or changed activity fields when updated_at is unchanged', () => {
+  const candidate = withRepoInfo(activity);
+  assert.strictEqual(needsUpdate(withRepoInfo({ updated_at: activity.updated_at }), candidate), true);
+  for (const [field, old] of [
+    ['last_commit_at', '2026-01-01T00:00:00Z'],
+    ['latest_tag_name', 'v1.1.0'],
+    ['latest_tag_at', '2026-01-01T00:00:00Z'],
+    ['latest_tag_at', null]
+  ]) {
+    assert.strictEqual(needsUpdate(withRepoInfo({ ...activity, [field]: old }), candidate), true, field);
+  }
+});
+
+test('activity fields do not cause repeated uploads once stored', () => {
+  for (const repoInfo of [
+    activity,
+    { ...activity, latest_tag_name: null, latest_tag_at: null },
+    { ...activity, last_commit_at: 'not-a-date' },
+    { updated_at: activity.updated_at }
+  ]) {
+    const stored = JSON.parse(JSON.stringify(buildActionData(withRepoInfo(repoInfo))));
+    assert.strictEqual(needsUpdate(stored, buildActionData(withRepoInfo(repoInfo), stored)), false);
+  }
+  const sameInstant = { ...activity, last_commit_at: '2026-12-23T12:00:00.0000000+02:00' };
+  assert.strictEqual(needsUpdate(withRepoInfo(activity), withRepoInfo(sameInstant)), false);
+});
+
+test('missing or null candidate activity values are not a change', () => {
+  const existing = withRepoInfo(activity);
+  assert.strictEqual(needsUpdate(existing, withRepoInfo({ updated_at: activity.updated_at })), false);
+  assert.strictEqual(needsUpdate(existing, withRepoInfo({ ...activity, latest_tag_name: null, latest_tag_at: null })), false);
+  assert.strictEqual(activityFieldsChanged(null, { owner: 'o', name: 'n' }), false);
+});
+
+test('buildActionData keeps stored activity values that the candidate has not collected', () => {
+  const candidate = withRepoInfo({ updated_at: '2026-12-26T00:00:00Z', latest_tag_name: null, latest_tag_at: null });
+  const result = buildActionData(candidate, withRepoInfo(activity)).repoInfo;
+  assert.strictEqual(result.updated_at, '2026-12-26T00:00:00Z');
+  assert.strictEqual(result.last_commit_at, activity.last_commit_at);
+  assert.strictEqual(result.latest_tag_name, null);
+  assert.strictEqual(result.latest_tag_at, null);
+  assert.strictEqual('last_commit_at' in candidate.repoInfo, false);
+  assert.strictEqual('last_commit_at' in buildActionData(candidate, null).repoInfo, false);
+});
+
+test('buildActionData keeps the whole stored repoInfo when the candidate has none', () => {
+  const stored = withRepoInfo({ ...activity, archived: true, disabled: false, latest_release_published_at: '2026-12-01T00:00:00Z' });
+  const result = buildActionData({ owner: 'o', name: 'n' }, stored);
+  assert.deepStrictEqual(result.repoInfo, stored.repoInfo);
+  assert.strictEqual(needsUpdate(stored, result), false);
+  assert.strictEqual('repoInfo' in buildActionData({ owner: 'o', name: 'n' }), false);
+});
+
+test('without the API list only candidates with all activity fields can be uploaded', () => {
+  const nullTags = withRepoInfo({ ...activity, latest_tag_name: null, latest_tag_at: null });
+  const uncollected = withRepoInfo({ updated_at: activity.updated_at });
+  assert.strictEqual(canUploadWithoutActivityLoss(withRepoInfo(activity), false), true);
+  assert.strictEqual(canUploadWithoutActivityLoss(nullTags, false), true);
+  assert.strictEqual(canUploadWithoutActivityLoss(uncollected, false), false);
+  assert.strictEqual(canUploadWithoutActivityLoss({ owner: 'o', name: 'n' }, false), false);
+  assert.strictEqual(canUploadWithoutActivityLoss(uncollected, true), true);
+});
+
+test('the reconciliation summary agrees with the upload decision', async t => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const Module = require('node:module');
+
+  const stored = withRepoInfo(activity);
+  const uploads = [];
+  const load = Module._load;
+  // The client package is private and not installed for tests
+  t.mock.method(Module, '_load', function (request, ...rest) {
+    if (request !== '@devops-actions/actions-marketplace-client') return load.call(this, request, ...rest);
+    return {
+      ActionsMarketplaceClient: class {
+        async upsertAction(action) { uploads.push(action); return { updated: true }; }
+      }
+    };
+  });
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [stored], nextCursor: null }));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'upload-test-'));
+  const file = path.join(dir, 'actions.json');
+  fs.writeFileSync(file, JSON.stringify([{ owner: 'o', name: 'n' }]));
+  const argv = process.argv;
+  process.argv = ['node', 'upload-to-api.js', 'https://example.invalid', 'key', file];
+  const lines = [];
+  const log = t.mock.method(console, 'log', line => lines.push(String(line)));
+  try {
+    await uploadActions();
+  } finally {
+    log.mock.restore();
+    process.argv = argv;
+    fs.rmSync(dir, { recursive: true });
+  }
+
+  const delta = JSON.parse(lines[lines.indexOf('__DELTA_STATS_START__') + 1]);
+  assert.strictEqual(uploads.length, 0);
+  assert.strictEqual(delta.actionsNeedingUpdates, 0);
+  assert.strictEqual(delta.actionsUpToDate, 1);
+});
+
+test('listExistingActions follows the cursor until the last page', async t => {
+  const urls = [];
+  const pages = [
+    { items: [{ owner: 'a', name: '1' }], nextCursor: 'x+/=' },
+    { items: [{ owner: 'b', name: '2' }], nextCursor: null }
+  ];
+  t.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url);
+    return Response.json(pages[urls.length - 1]);
+  });
+
+  const actions = await listExistingActions('https://example.invalid/');
+
+  assert.deepStrictEqual(actions.map(a => a.name), ['1', '2']);
+  assert.deepStrictEqual(urls, [
+    'https://example.invalid/api/actions/list?limit=1000',
+    'https://example.invalid/api/actions/list?limit=1000&cursor=x%2B%2F%3D'
+  ]);
+});
+
+test('listExistingActions never returns a partial list', async t => {
+  const first = () => Response.json({ items: [{ owner: 'a', name: '1' }], nextCursor: 'next' });
+  const cases = [
+    [() => new Response('', { status: 502 }), /HTTP 502 after \[1\]/],
+    [() => Response.json({ error: 'x' }), /unexpected response/],
+    [first, /same cursor twice/]
+  ];
+  for (const [second, expected] of cases) {
+    let calls = 0;
+    const mock = t.mock.method(globalThis, 'fetch', async () => (calls++ === 0 ? first() : second()));
+    await assert.rejects(listExistingActions('https://example.invalid'), expected);
+    mock.mock.restore();
+  }
+});
+
+test('getActionsCount reads the total from the stats endpoint', async t => {
+  const { getActionsCount } = require('../src/get-actions-count.js');
+  const replies = [
+    Response.json({ total: 40157 }),
+    Response.json({}),
+    new Response('', { status: 500 })
+  ];
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => replies.shift());
+
+  assert.strictEqual(await getActionsCount('https://example.invalid/'), 40157);
+  assert.strictEqual(fetchMock.mock.calls[0].arguments[0], 'https://example.invalid/api/actions/stats');
+  await assert.rejects(getActionsCount('https://example.invalid'), /no usable total/);
+  await assert.rejects(getActionsCount('https://example.invalid'), /HTTP 500/);
+});
+
+// The API returns stored records with their keys sorted
+function asStoredByApi(value) {
+  if (Array.isArray(value)) return value.map(asStoredByApi);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, asStoredByApi(value[key])]));
+  }
+  return value;
+}
+
+function scannedAction() {
+  return {
+    owner: 'o',
+    name: 'n',
+    repoInfo: { updated_at: '2026-12-01T00:00:00Z', archived: false },
+    actionType: { actionType: 'Node', exampleImplementation: { version: 1, status: 'unknown', evidence: [{ path: 'action.yml', gitBlobSha: 'abc' }] } },
+    immutableReleaseObservations: [{ releaseId: 1, tagName: 'v1', immutabilityState: 'unknown' }],
+    immutableReleaseObservationsCheckedAt: '2026-12-01T00:00:00Z',
+    immutableReleaseCoverage: { releasesConsidered: 1, immutableCount: 0, unknownCount: 1 }
+  };
+}
+
+test('needsUpdate ignores the key order of stored records', () => {
+  const candidate = scannedAction();
+  const stored = asStoredByApi(candidate);
+  assert.notStrictEqual(JSON.stringify(stored), JSON.stringify(candidate));
+  assert.strictEqual(needsUpdate(stored, candidate), false);
+});
+
+test('needsUpdate still sees a changed value or array order in records with another key order', () => {
+  const stored = asStoredByApi(scannedAction());
+
+  const observed = scannedAction();
+  observed.immutableReleaseObservations[0].immutabilityState = 'immutable';
+  assert.strictEqual(needsUpdate(stored, observed), true);
+
+  const covered = scannedAction();
+  covered.immutableReleaseCoverage.immutableCount = 1;
+  assert.strictEqual(needsUpdate(stored, covered), true);
+
+  const inspected = scannedAction();
+  inspected.actionType.exampleImplementation.evidence[0].gitBlobSha = 'def';
+  assert.strictEqual(needsUpdate(stored, inspected), true);
+
+  const twoReleases = scannedAction();
+  twoReleases.immutableReleaseObservations.push({ releaseId: 2, tagName: 'v2', immutabilityState: 'unknown' });
+  const reordered = { ...twoReleases, immutableReleaseObservations: [...twoReleases.immutableReleaseObservations].reverse() };
+  assert.strictEqual(needsUpdate(asStoredByApi(twoReleases), reordered), true);
+});
+
+test('needsUpdate compares the sent fields when updated_at is missing', () => {
+  const candidate = scannedAction();
+  delete candidate.repoInfo;
+  // The list endpoint adds fields of its own, which are not part of the upload
+  const stored = { ...asStoredByApi(candidate), etag: 'x', lastSyncedUtc: '2026-12-02T00:00:00Z' };
+  assert.strictEqual(needsUpdate(stored, candidate), false);
+  assert.strictEqual(needsUpdate(stored, { ...candidate, description: 'new' }), true);
+  assert.strictEqual(needsUpdate(stored, { ...candidate, repoInfo: { updated_at: '2026-12-01T00:00:00Z' } }), true);
 });

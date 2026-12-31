@@ -23,3 +23,11 @@ jobs:
 
       - name: Run workflow PowerShell validator
         run: pwsh -NoLogo -File .github/workflows/validate-workflow-pwsh.ps1
+
+      # pester-tests.yml only runs the suite for .ps1 changes, so run the check on
+      # workflow settings here
+      - name: Check that jobs writing status.json are queued
+        run: |
+          . ./.github/workflows/library.ps1
+          Install-ModuleWithRetry -ModuleName "powershell-yaml"
+          Invoke-Pester -Path ./tests/stateUpdateQueue.Tests.ps1 -Output Normal -CI

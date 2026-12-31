@@ -6,6 +6,9 @@ name: Analyze
 
 on:
   push:
+    # Only main: this runs against the live data with real secrets
+    branches:
+      - main
     paths:
       - .github/workflows/analyze.yml
       - .github/workflows/functions.ps1
@@ -71,6 +74,7 @@ jobs:
   prepare:
     name: Prepare work distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -176,7 +180,7 @@ jobs:
           # just the container-scan backlog.
           # Candidates are filtered on mirrorFound, not forkFound. Split-ForksIntoChunks and
           # CheckForInfoUpdateNeeded both refuse to do anything for a repo without a mirror, while
-          # Get-RepoPriorityScore *adds 90 points* when mirrorFound is missing or false. Selecting on
+          # Get-RepoPriorityScore *adds 90 points* when mirrorFound is missing. Selecting on
           # forkFound therefore filled the top-600 with exactly the repos the splitter then discarded,
           # so every run produced zero chunks (see run 35535875988: "Prioritized top [600] repos" is
           # immediately followed by "No forks to process (all have mirrorFound = false)").
@@ -245,6 +249,9 @@ jobs:
     # job succeeded. Skipping the job instead keeps a "nothing to do" run green.
     if: needs.prepare.outputs.has-repoinfo-work == 'true'
     runs-on: ubuntu-latest
+    # Chunks normally finish within 51 minutes. Without this a hung chunk holds up the consolidate
+    # job, and with that every later run, for the 6 hours GitHub allows by default.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -265,6 +272,8 @@ jobs:
             Write-Error "Failed to download status.json from blob storage"
             exit 1
           }
+          # Starting point for finding out what this job changed
+          Copy-Item status.json status-baseline.json
 
       - name: Download actions.json from blob storage
         shell: pwsh
@@ -346,12 +355,21 @@ jobs:
             -actionNames $actionNames `
             -chunkId $chunkId
 
-      - name: Upload partial status for repo info chunk ${{ matrix.chunk-id }}
+      # Hand over only what this job changed. Its full copy is outdated by the time it is saved and
+      # would undo what other workflows saved in the meantime.
+      - name: Collect the status changes
+        if: always()
+        shell: pwsh
+        run: |
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status-partial-repoinfo-${{ matrix.chunk-id }}.json" -outputFile "status-changes-repoinfo-${{ matrix.chunk-id }}.json"
+
+      - name: Upload status changes for repo info chunk ${{ matrix.chunk-id }}
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: status-partial-repoinfo-${{ matrix.chunk-id }}
-          path: status-partial-repoinfo-${{ matrix.chunk-id }}.json
+          name: status-changes-repoinfo-${{ matrix.chunk-id }}
+          path: status-changes-repoinfo-${{ matrix.chunk-id }}.json
           retention-days: 1
           if-no-files-found: warn
 
@@ -360,12 +378,14 @@ jobs:
     needs: [prepare, repo-info]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v7
 
@@ -393,14 +413,15 @@ jobs:
             exit 1
           }
 
-      - name: Download all partial status updates
+      - name: Download all status changes
         uses: actions/download-artifact@v8
         with:
-          pattern: status-partial-*
+          pattern: status-changes-*
           path: partial-updates/
           merge-multiple: true
 
       - name: Merge partial updates and save
+        id: merge
         shell: pwsh
         run: |
           . ./.github/workflows/library.ps1
@@ -408,33 +429,18 @@ jobs:
           Write-Message -message "# Consolidating Results from All Chunks" -logToSummary $true
           Write-Message -message "" -logToSummary $true
 
-          # Load current status
-          try {
-              $jsonContent = Get-Content status.json -Raw
-              $jsonContent = $jsonContent -replace '^\uFEFF', ''
-              $currentStatus = $jsonContent | ConvertFrom-Json
-          } catch {
-              Write-Error "Failed to parse status.json: $($_.Exception.Message)"
-              exit 1
-          }
-
-          Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] forks" -logToSummary $true
-
-          # Find all partial status files
-          $partialFiles = Get-ChildItem -Path "partial-updates" -Filter "status-partial-*.json" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          # Find all status changes files
+          $partialFiles = Get-ChildItem -Path "partial-updates" -Filter "status-changes-*.json" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           
           if ($partialFiles) {
-              Write-Message -message "Found [$(DisplayIntWithDots $partialFiles.Count)] partial status files to merge" -logToSummary $true
+              Write-Message -message "Found [$(DisplayIntWithDots $partialFiles.Count)] status changes files to merge" -logToSummary $true
               Write-Message -message "" -logToSummary $true
 
-              # Merge all partial updates
-              $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialFiles
-
-              # Save merged status
-              Write-Message -message "Saving merged status with [$(DisplayIntWithDots $mergedStatus.Count)] forks" -logToSummary $true
-              SaveStatus -existingForks $mergedStatus
+              # Apply the changes of all chunks and save
+              $hasChanges = Update-StatusFileWithChanges -partialStatusFiles $partialFiles
+              "has-changes=$($hasChanges.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
-              Write-Message -message "No partial status files found to merge" -logToSummary $true
+              Write-Message -message "No status changes files found to merge" -logToSummary $true
           }
 
           # Merge failed forks
@@ -620,7 +626,40 @@ jobs:
 
           Invoke-GitHubAppRateLimitCheckForConfiguredApps
 
+      - name: Upload status.json to blob storage
+        if: always() && steps.merge.outputs.has-changes == 'true'
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Warning "Failed to upload status.json to blob storage"
+            # Don't exit 1 here - we want to continue to upload failedForks.json
+          } else {
+            Write-Host "Successfully uploaded status.json to blob storage"
+          }
+
+      - name: Upload failedForks.json to blob storage
+        if: always()
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Set-FailedForksToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Warning "Failed to upload failedForks.json to blob storage"
+            # Don't exit 1 here - we still want the workflow to complete
+          } else {
+            Write-Host "Successfully uploaded failedForks.json to blob storage"
+          }
+
+      # The API update comes after the saves and cannot fail the job: api-upsert.yml
+      # sends anything that is missed here.
       - name: Setup Node.js for API updates
+        continue-on-error: true
         uses: actions/setup-node@v7
         with:
           node-version: '20'
@@ -628,13 +667,20 @@ jobs:
           scope: '@devops-actions'
 
       - name: Install npm package for API updates
+        id: api-client
+        continue-on-error: true
         env:
           NODE_AUTH_TOKEN: ${{ secrets.DEVOPS_ACTIONS_PACKAGE_DOWNLOAD }}
         run: |
-          npm install @devops-actions/actions-marketplace-client
+          if ! npm install @devops-actions/actions-marketplace-client; then
+            echo "::warning title=API update skipped::Could not install the API client package. The data of this run is saved, but not sent to the API."
+            echo "⚠️ API update skipped: could not install the API client package" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Update API storage with consolidated data
-        if: always()
+        if: always() && steps.api-client.outcome == 'success'
+        continue-on-error: true
         shell: pwsh
         env:
           AZ_FUNCTION_URL: ${{ vars.AZ_FUNCTION_URL }}
@@ -685,33 +731,3 @@ jobs:
           }
 
           Write-Message -message "" -logToSummary $true
-
-      - name: Upload status.json to blob storage
-        if: always()
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-StatusToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Warning "Failed to upload status.json to blob storage"
-            # Don't exit 1 here - we want to continue to upload failedForks.json
-          } else {
-            Write-Host "Successfully uploaded status.json to blob storage"
-          }
-
-      - name: Upload failedForks.json to blob storage
-        if: always()
-        shell: pwsh
-        env:
-          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
-        run: |
-          . ./.github/workflows/library.ps1
-          $result = Set-FailedForksToBlobStorage -sasToken $env:BLOB_SAS_TOKEN
-          if (-not $result) {
-            Write-Warning "Failed to upload failedForks.json to blob storage"
-            # Don't exit 1 here - we still want the workflow to complete
-          } else {
-            Write-Host "Successfully uploaded failedForks.json to blob storage"
-          }

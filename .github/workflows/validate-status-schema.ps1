@@ -66,6 +66,7 @@ class StatusJsonSchema {
 
     # Repository information (typically present)
     [object] $repoInfo  # Hashtable with disabled, archived, updated_at, latest_release_published_at
+    # and optionally last_commit_at, latest_tag_name, latest_tag_at (absent = not collected yet, null = none upstream)
     
     # Version information (can be string, array, or null)
     [object] $tagInfo
@@ -90,7 +91,18 @@ class StatusJsonSchema {
     
     # Dependents information (optional)
     [object] $dependents  # Hashtable with dependentsLastUpdated, dependents
+    [object] $dependentsRetry  # Last failed dependents lookup: lastAttempt, statusCode (null after a successful lookup)
     
+    # Lookups that did not find the upstream (optional). It counts as gone after misses on several different days
+    [object] $upstreamMissCount  # Can be int or null (null after a successful lookup)
+    [object] $upstreamLastMissAt  # Can be string (datetime) or null
+    [object] $upstreamRecheckedAt  # Last lookup of a repo marked as gone, by upstream-recheck.ps1 (optional)
+    [object] $mirrorRequestedAt  # Set while a repo waits for its mirror, null when it is there (optional)
+    [object] $mirrorRequestFailures  # Can be int or null: failed attempts to create that mirror (optional)
+    [object] $mirrorRequestCheckedAt  # Last lookup by request-missing-mirrors.ps1 that found no upstream to mirror (optional)
+
+    [object] $upstreamStatusResetAt  # When a missing upstream was reset once, after lookups under a wrong name (optional)
+
     # Verification status (typically present)
     [object] $verified  # Can be boolean or null
 
@@ -242,6 +254,16 @@ function Test-ActionSchema {
                 if ($action.repoInfo.updated_at -notmatch '^\d{4}-\d{2}-\d{2}') {
                     $warnings += "Object ${index} ($($action.name)): repoInfo.updated_at has unexpected format: $($action.repoInfo.updated_at)"
                 }
+            }
+            # Optional upstream activity dates; absent and null are both valid
+            foreach ($field in @("last_commit_at", "latest_tag_at")) {
+                $value = $action.repoInfo.$field
+                if ($null -ne $value -and $value -isnot [DateTime] -and $value -notmatch '^\d{4}-\d{2}-\d{2}') {
+                    $warnings += "Object ${index} ($($action.name)): repoInfo.$field has unexpected format: $value"
+                }
+            }
+            if ($null -ne $action.repoInfo.latest_tag_name -and $action.repoInfo.latest_tag_name -isnot [string]) {
+                $warnings += "Object ${index} ($($action.name)): repoInfo.latest_tag_name should be string, found: $($action.repoInfo.latest_tag_name.GetType().Name)"
             }
         }
         else {

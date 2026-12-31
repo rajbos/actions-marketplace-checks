@@ -211,6 +211,21 @@ function trimReleaseInfoToLatest(actionData, maxReleases) {
 }
 
 /**
+ * Compares two JSON values, ignoring the order of object keys (array order counts).
+ *
+ * The API stores its records with sorted keys, while status.json keeps the order
+ * PowerShell wrote them in. Comparing the plain JSON text therefore reports a
+ * change for identical data.
+ */
+function jsonEqual(a, b) {
+  const sortKeys = (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([x], [y]) => (x < y ? -1 : 1)))
+      : value;
+  return JSON.stringify(a, sortKeys) === JSON.stringify(b, sortKeys);
+}
+
+/**
  * Checks whether the append-only immutableReleaseObservations history differs
  * between what the API already has and the current status.json candidate.
  *
@@ -235,7 +250,7 @@ function immutableReleaseObservationsChanged(existingAction, candidateAction) {
 
   if (existingObservations.length > 0) {
     try {
-      if (JSON.stringify(existingObservations) !== JSON.stringify(candidateObservations)) {
+      if (!jsonEqual(existingObservations, candidateObservations)) {
         return true;
       }
     } catch (jsonError) {
@@ -318,7 +333,7 @@ function immutableReleaseCoverageChanged(existingAction, candidateAction) {
   }
 
   try {
-    return JSON.stringify(existingCoverage) !== JSON.stringify(candidateCoverage);
+    return !jsonEqual(existingCoverage, candidateCoverage);
   } catch (jsonError) {
     // If we can't safely compare, assume it changed so the coverage summary
     // is never silently left stale.
@@ -362,6 +377,65 @@ function immutableReleasePolicyChanged(existingAction, candidateAction) {
   return false;
 }
 
+// Upstream activity fields under repoInfo. Absent means "not collected", null
+// means "collected, but the upstream repo has none".
+const ACTIVITY_DATE_FIELDS = ['last_commit_at', 'latest_tag_at'];
+const ACTIVITY_FIELDS = [...ACTIVITY_DATE_FIELDS, 'latest_tag_name'];
+
+function activityValuesEqual(field, existingValue, candidateValue) {
+  if (existingValue === candidateValue) {
+    return true;
+  }
+  if (!existingValue || !ACTIVITY_DATE_FIELDS.includes(field)) {
+    return false;
+  }
+  // The same instant can be serialized differently ("Z" versus an offset). An
+  // unparseable date gives NaN, which never equals anything.
+  return Date.parse(existingValue) === Date.parse(candidateValue);
+}
+
+/**
+ * Checks whether the candidate knows an upstream activity value (last commit,
+ * latest tag) that the API does not have yet. These can change without
+ * repoInfo.updated_at changing.
+ *
+ * A missing or null candidate value never counts as a change, so an entry that
+ * was not collected yet cannot trigger an upload that wipes stored data.
+ *
+ * @param {object|null} existingAction - The action from API storage (or null if not exists)
+ * @param {object} candidateAction - The action from status.json
+ * @returns {boolean} - true if a known candidate value differs
+ */
+function activityFieldsChanged(existingAction, candidateAction) {
+  const existingRepoInfo = existingAction?.repoInfo ?? {};
+  const candidateRepoInfo = candidateAction?.repoInfo ?? {};
+
+  return ACTIVITY_FIELDS.some(field => {
+    const candidateValue = candidateRepoInfo[field] ?? null;
+    return candidateValue !== null &&
+      !activityValuesEqual(field, existingRepoInfo[field] ?? null, candidateValue);
+  });
+}
+
+/**
+ * Returns the candidate repoInfo, carrying over stored activity fields that the
+ * candidate has not collected. The API replaces the whole record on upsert, so
+ * leaving them out would erase them. An explicit null is kept as null. A candidate
+ * without any repoInfo keeps the stored one as a whole.
+ */
+function mergeRepoInfo(candidateRepoInfo, existingRepoInfo) {
+  if (!candidateRepoInfo) {
+    return existingRepoInfo;
+  }
+  const merged = { ...candidateRepoInfo };
+  for (const field of ACTIVITY_FIELDS) {
+    if (merged[field] === undefined && existingRepoInfo?.[field] !== undefined) {
+      merged[field] = existingRepoInfo[field];
+    }
+  }
+  return merged;
+}
+
 function hasDependentObservation(dependents) {
   return !!(dependents && dependents.dependentsLastUpdated &&
     /^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$/.test(String(dependents.dependents ?? '')));
@@ -372,10 +446,19 @@ function canUploadWithoutDependentLoss(action, existingListAvailable) {
 }
 
 /**
+ * Without the existing API records there is nothing to carry activity fields over
+ * from, so only candidates that have collected all of them (null included) are safe.
+ */
+function canUploadWithoutActivityLoss(action, existingListAvailable) {
+  return existingListAvailable ||
+    ACTIVITY_FIELDS.every(field => action.repoInfo?.[field] !== undefined);
+}
+
+/**
  * Checks if an action needs to be updated based on repoInfo.updated_at comparison
  * (or, failing that, whether the append-only immutableReleaseObservations history,
  * the derived immutableReleaseCoverage, the immutable-release policy fields,
- * a successful dependent-count observation, or
+ * a successful dependent-count observation, the upstream activity fields, or
  * the immutableReleaseSummary have changed - see the helpers above).
  *
  * @param {object|null} existingAction - The action from API storage (or null if not exists)
@@ -396,11 +479,14 @@ function needsUpdate(existingAction, candidateAction) {
       if (existingUpdated !== candidateUpdated) {
         return true;
       }
+      if (activityFieldsChanged(existingAction, candidateAction)) {
+        return true;
+      }
       if (immutableReleaseObservationsChanged(existingAction, candidateAction)) {
         return true;
       }
-      if (JSON.stringify(existingAction.actionType?.exampleImplementation ?? null) !==
-          JSON.stringify(candidateAction.actionType?.exampleImplementation ?? null)) {
+      if (!jsonEqual(existingAction.actionType?.exampleImplementation ?? null,
+          candidateAction.actionType?.exampleImplementation ?? null)) {
         return true;
       }
       const candidateDependents = candidateAction.dependents;
@@ -418,8 +504,10 @@ function needsUpdate(existingAction, candidateAction) {
     }
   }
 
-  // If either side is missing updated_at, assume it needs update
-  return true;
+  // Without updated_at on both sides, compare every field that would be sent.
+  // Always uploading these would use up the upload limit on unchanged entries.
+  return Object.keys(candidateAction).some(
+    field => !jsonEqual(existingAction[field] ?? null, candidateAction[field] ?? null));
 }
 
 /**
@@ -472,7 +560,8 @@ function buildActionData(action, existingAction = null) {
   if (action.aiDescription) actionData.aiDescription = action.aiDescription;
   if (action.aiDescriptionGeneratedAt) actionData.aiDescriptionGeneratedAt = action.aiDescriptionGeneratedAt;
   if (action.aiDescriptionModel) actionData.aiDescriptionModel = action.aiDescriptionModel;
-  if (action.repoInfo) actionData.repoInfo = action.repoInfo;
+  const repoInfo = mergeRepoInfo(action.repoInfo, existingAction?.repoInfo);
+  if (repoInfo) actionData.repoInfo = repoInfo;
   if (action.tagInfo) actionData.tagInfo = action.tagInfo;
   if (action.releaseInfo) actionData.releaseInfo = action.releaseInfo;
   if (action.forkFound !== undefined) actionData.forkFound = action.forkFound;
@@ -530,6 +619,53 @@ function buildActionData(action, existingAction = null) {
   trimReleaseInfoToLatest(actionData, 10);
 
   return actionData;
+}
+
+const LIST_PAGE_SIZE = 1000;
+const LIST_PAGE_TIMEOUT_MS = 120_000;
+
+/**
+ * Retrieves all stored actions page by page. Asking for everything in one request
+ * makes the API scan the whole table, which exceeds the gateway timeout (HTTP 502).
+ *
+ * Throws when any page fails: callers treat an action that is missing from the list
+ * as new, so a partial list would overwrite stored data.
+ *
+ * @param {string} apiUrl - The function app root, without the /api prefix
+ * @returns {Promise<object[]>} - All stored actions
+ */
+async function listExistingActions(apiUrl) {
+  const baseUrl = apiUrl.replace(/\/+$/, '') + '/api/actions/list?limit=' + LIST_PAGE_SIZE;
+  const actions = [];
+  const seenCursors = new Set();
+  let cursor = null;
+
+  do {
+    const url = cursor ? baseUrl + '&cursor=' + encodeURIComponent(cursor) : baseUrl;
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(LIST_PAGE_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      throw new Error('Listing actions failed with HTTP ' + response.status + ' after [' + actions.length + '] actions');
+    }
+
+    const body = await response.json();
+    if (!Array.isArray(body?.items)) {
+      throw new Error('Listing actions returned an unexpected response after [' + actions.length + '] actions');
+    }
+    for (const item of body.items) {
+      actions.push(item);
+    }
+
+    cursor = body.nextCursor || null;
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('Listing actions returned the same cursor twice after [' + actions.length + '] actions');
+    }
+    seenCursors.add(cursor);
+  } while (cursor);
+
+  return actions;
 }
 
 async function uploadActions() {
@@ -607,32 +743,28 @@ async function uploadActions() {
   try {
     console.log('Retrieving existing actions from API for comparison...');
     const listStart = Date.now();
-    const existingActions = await client.listActions();
+    const existingActions = await listExistingActions(apiUrl);
     const listDurationMs = Date.now() - listStart;
-    if (Array.isArray(existingActions)) {
-      existingListAvailable = true;
-      for (const existing of existingActions) {
-        if (!existing || !existing.owner || !existing.name) {
-          continue;
-        }
-        const key = existing.owner + '/' + existing.name;
-        existingIndex.set(key, existing);
+    existingListAvailable = true;
+    for (const existing of existingActions) {
+      if (!existing || !existing.owner || !existing.name) {
+        continue;
       }
-      const formattedDuration = formatDuration(listDurationMs);
-      console.log('Indexed [' + existingIndex.size + '] existing actions for comparison in [' + formattedDuration + '].');
-
-      // Emit structured stats so the PowerShell wrapper can surface this
-      // information in the GitHub Actions step summary.
-      console.log('__LIST_STATS_START__');
-      console.log(JSON.stringify({
-        existingCount: existingIndex.size,
-        listDurationMs: listDurationMs,
-        listDurationHuman: formattedDuration
-      }, null, 2));
-      console.log('__LIST_STATS_END__');
-    } else {
-      console.log('Existing actions list was not an array; skipping pre-comparison.');
+      const key = existing.owner + '/' + existing.name;
+      existingIndex.set(key, existing);
     }
+    const formattedDuration = formatDuration(listDurationMs);
+    console.log('Indexed [' + existingIndex.size + '] existing actions for comparison in [' + formattedDuration + '].');
+
+    // Emit structured stats so the PowerShell wrapper can surface this
+    // information in the GitHub Actions step summary.
+    console.log('__LIST_STATS_START__');
+    console.log(JSON.stringify({
+      existingCount: existingIndex.size,
+      listDurationMs: listDurationMs,
+      listDurationHuman: formattedDuration
+    }, null, 2));
+    console.log('__LIST_STATS_END__');
   } catch (error) {
     const summary = formatErrorForSummary(error);
     console.error('Warning: failed to retrieve existing actions for comparison: ' + summary);
@@ -662,6 +794,12 @@ async function uploadActions() {
     const existing = existingIndex.get(key);
     if (!canUploadWithoutDependentLoss(action, existingListAvailable)) {
       const error = 'Cannot preserve existing dependents because the API action list is unavailable';
+      console.error('  ✗ Failed: [' + key + '] ' + error);
+      results.push({ success: false, action: key, error });
+      continue;
+    }
+    if (!canUploadWithoutActivityLoss(action, existingListAvailable)) {
+      const error = 'Cannot preserve existing activity dates because the API action list is unavailable';
       console.error('  ✗ Failed: [' + key + '] ' + error);
       results.push({ success: false, action: key, error });
       continue;
@@ -764,7 +902,8 @@ async function uploadActions() {
     statusKeys.add(key);
     
     const existing = existingIndex.get(key);
-    if (needsUpdate(existing, action)) {
+    // Compare the same payload as the upload loop, so skipped entries count as up to date
+    if (needsUpdate(existing, buildActionData(action, existing))) {
       actionsNeedingUpdates++;
     } else {
       actionsUpToDate++;
@@ -813,6 +952,7 @@ if (require.main === module) {
 
 module.exports = {
   uploadActions,
+  listExistingActions,
   formatDuration,
   formatErrorForSummary,
   parseSemverLike,
@@ -821,10 +961,12 @@ module.exports = {
   immutableReleaseObservationsCheckedAtChanged,
   immutableReleaseCoverageChanged,
   immutableReleasePolicyChanged,
+  activityFieldsChanged,
   trimTagInfoToLatest,
   trimReleaseInfoToLatest,
   needsUpdate,
   canUploadWithoutDependentLoss,
+  canUploadWithoutActivityLoss,
   isValidAction,
   buildActionData
 };

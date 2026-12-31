@@ -455,6 +455,16 @@ There are at most three attempts for the same repository change date, at least
 in the processing status, and historical `Error downloading file` results are
 eligible for the same bounded retry.
 
+## Upstream Activity Dates
+
+`repoInfo.updated_at` and GitHub's `pushed_at` do not follow code changes on the default branch, so `repoInfo` also holds these optional fields, read from the upstream repo:
+
+- **last_commit_at**: committed date of the default branch head (merged PRs show up here)
+- **latest_tag_name** / **latest_tag_at**: the most recently dated tag, as a pair. The date is the tagger date for annotated tags and the commit date for lightweight tags. A moving tag such as `v4` or `latest` is ignored when it sits on the same commit as the version it stands for
+- **latest_release_published_at**: publish date of the latest GitHub release
+
+Dates are ISO 8601 in UTC. For the commit and tag fields, an absent field means it has not been collected yet, and `null` means the upstream repo has none (an empty repo, or no tags). They are only refreshed through the GraphQL batch; a failed call or the REST fallback keeps the stored values. The upload to the marketplace API also keeps stored values that an entry has not collected yet.
+
 ## Container Security Scanning
 
 For Docker-based actions that use a Dockerfile (not remote images), the system automatically runs [Trivy](https://trivy.dev/) security scans to detect vulnerabilities. The scan results are stored in the `actionType.containerScan` field in status.json with the following information:

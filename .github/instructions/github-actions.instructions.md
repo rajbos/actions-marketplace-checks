@@ -46,6 +46,7 @@ Repository-wide guidance is in the root [AGENTS.md](../../AGENTS.md). Keep this 
 	- `Split-ActionsIntoChunks` for marketplace action sets.
 	- `Split-ForksIntoChunks` for fork lists (`mirrorFound = true`).
 - Save per-chunk updates via `Save-PartialStatusUpdate` and merge later using `Merge-PartialStatusUpdates`.
+- A job that saves `status.json` after another job did the processing gets only the changed fields: keep the downloaded file as `status-baseline.json`, call `Save-StatusChanges` after processing and `Update-StatusFileWithChanges` in the saving job. Never copy a full `status.json` over the current one.
 
 ## Mirrors & Syncing
 - Mirrors in `actions-marketplace-validations` are named `<upstreamOwner>_<upstreamRepo>`.

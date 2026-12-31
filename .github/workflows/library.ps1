@@ -19,13 +19,16 @@ $script:LastAttemptedAppId = $null
 # Track consecutive rate limit reset detections to prevent infinite loops
 $script:ConsecutiveResetDetections = 0
 
-# Cache for the proactive token expiration check inside ApiCall.
-# Without this, Get-GitHubAppRateLimitOverview creates 3 new installation tokens on every
-# single ApiCall invocation, rapidly exhausting the ~1000/hour installation token creation
-# rate limit and causing the cycling loop seen in failing workflow runs.
-$script:ProactiveCheckOverview = $null
-$script:ProactiveCheckOverviewTime = [DateTime]::MinValue
-$script:ProactiveCheckOverviewTtlSeconds = 120  # refresh at most once per 2 minutes
+# GitHub App tokens created in this process, with their expiry and the token that replaced them.
+# ApiCall uses this to renew the token its caller holds. Global, because repoInfo-chunk.ps1 passes
+# its token to repoInfo.ps1, which loads this file again in its own script scope.
+if ($null -eq $global:GitHubAppTokens) {
+    $global:GitHubAppTokens = @{}
+}
+
+# Optional UTC time after which ApiCall stops waiting and retrying. Set by callers that have a time
+# budget; a deadline only fails the calls of that caller, it does not stop the run.
+$script:ApiCallDeadline = $null
 
 # default variables
 $forkOrg = "actions-marketplace-validations"
@@ -59,6 +62,74 @@ function Get-GitHubAppTokenManagerInstance {
     }
 
     return $script:GitHubAppTokenManagerInstance
+}
+
+function Update-GitHubAppToken {
+    <#
+    .SYNOPSIS
+    Returns the given token while it is still valid long enough, otherwise a new one.
+    .DESCRIPTION
+    Installation tokens expire after one hour. ApiCall does this for its caller, see
+    Resolve-GitHubAppToken. Call it directly to get a new token after a 401 (-force).
+    Throws when no new token can be created.
+    .PARAMETER tokenInfo
+    The result of GetTokenForOrganization, or of an earlier call to this function.
+    .PARAMETER force
+    Always create a new token, for example after a 401.
+    #>
+    Param (
+        [Parameter(Mandatory=$true)]
+        $tokenInfo,
+        [string] $organization = $env:APP_ORGANIZATION,
+        [int] $minMinutesUntilExpiration = 15,
+        [bool] $force = $false
+    )
+
+    $expiresSoon = $null -ne $tokenInfo.ExpiresAt -and (Test-TokenExpiration -expirationTime $tokenInfo.ExpiresAt -warningMinutes $minMinutesUntilExpiration)
+    if (-not $force -and -not $expiresSoon) {
+        return $tokenInfo
+    }
+
+    Write-Host "Requesting a new GitHub App token, the current one $(if ($force) { 'was rejected' } else { "expires at [$($tokenInfo.ExpiresAt.ToString('u'))]" })"
+    $manager = Get-GitHubAppTokenManagerInstance
+    if ($null -eq $manager) {
+        throw "No GitHub App is configured to create a new token"
+    }
+    $newToken = $manager.GetTokenForOrganization($organization)
+    # Calls that do not pass a token use this one
+    $env:GITHUB_TOKEN = $newToken.Token
+    return $newToken
+}
+
+function Resolve-GitHubAppToken {
+    <#
+    .SYNOPSIS
+    Returns the token to use for a call: the given one, or its replacement when it expires soon.
+    .DESCRIPTION
+    Callers keep passing the token they started with, so the replacement is remembered and reused
+    until that one expires soon as well. Tokens not created by Get-TokenFromApp are returned as is.
+    Throws when no new token can be created.
+    #>
+    Param (
+        [string] $access_token
+    )
+
+    $token = $access_token
+    while ($global:GitHubAppTokens.ContainsKey($token) -and $global:GitHubAppTokens[$token].ReplacedBy) {
+        $token = $global:GitHubAppTokens[$token].ReplacedBy
+    }
+
+    $tokenInfo = $global:GitHubAppTokens[$token]
+    if ($null -eq $tokenInfo) {
+        return $token
+    }
+
+    $organization = if ($tokenInfo.Organization) { $tokenInfo.Organization } else { $env:APP_ORGANIZATION }
+    $currentToken = (Update-GitHubAppToken -tokenInfo $tokenInfo -organization $organization).Token
+    if ($currentToken -ne $token) {
+        $tokenInfo.ReplacedBy = $currentToken
+    }
+    return $currentToken
 }
 
 <#
@@ -370,6 +441,11 @@ function Normalize-ActionDates {
 
         # Normalize repoInfo dates
         if ($action.repoInfo) {
+            foreach ($field in @("last_commit_at", "latest_tag_at")) {
+                if ($null -ne $action.repoInfo.$field) {
+                    $action.repoInfo.$field = ConvertTo-NormalizedDateTime -dateValue $action.repoInfo.$field
+                }
+            }
             if ($null -ne $action.repoInfo.updated_at) {
                 $normalized = ConvertTo-NormalizedDateTime -dateValue $action.repoInfo.updated_at
                 $action.repoInfo.updated_at = $normalized
@@ -398,6 +474,61 @@ function Normalize-ActionDates {
     }
 
     return , $actions
+}
+
+<#
+    .SYNOPSIS
+    Downloads a blob to a local file, retrying transient failures with exponential backoff.
+
+    .DESCRIPTION
+    Retries on HTTP 408, 429 and 5xx responses (e.g. 503 "The server is busy") and on failures
+    without an HTTP response (network errors). Other responses, such as 404 or 403, and the last
+    failure after all retries are thrown to the caller unchanged.
+
+    .PARAMETER blobUrl
+    The full blob URL including the SAS query. Never logged.
+
+    .PARAMETER localFilePath
+    The local file path where the downloaded file should be saved.
+
+    .PARAMETER maxRetries
+    The number of retries after the first attempt. Defaults to 5.
+
+    .PARAMETER initialDelaySeconds
+    The delay before the first retry; doubles for each next retry (2, 4, 8, 16, 32 seconds).
+#>
+function Invoke-BlobDownloadWithRetry {
+    Param (
+        [Parameter(Mandatory=$true)]
+        [string] $blobUrl,
+
+        [Parameter(Mandatory=$true)]
+        [string] $localFilePath,
+
+        [int] $maxRetries = 5,
+
+        [int] $initialDelaySeconds = 2
+    )
+
+    $delay = $initialDelaySeconds
+    for ($retry = 0; ; $retry++) {
+        try {
+            Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop | Out-Null
+            return
+        }
+        catch {
+            $response = $_.Exception.Response
+            $statusCode = if ($null -ne $response) { [int]$response.StatusCode } else { 0 }
+            $isTransient = $statusCode -in @(0, 408, 429) -or $statusCode -ge 500
+            if (-not $isTransient -or $retry -ge $maxRetries) {
+                throw
+            }
+
+            Write-Host "Blob download failed: $($_.Exception.Message) Retry $($retry + 1) of $maxRetries in $delay seconds..."
+            Start-Sleep -Seconds $delay
+            $delay *= 2
+        }
+    }
 }
 
 <#
@@ -443,7 +574,7 @@ function Get-ActionsJsonFromBlobStorage {
     Write-Host "Blob URL: ${baseUrl}/${script:actionsBlobFileName} (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
@@ -528,7 +659,7 @@ function Get-JsonFromBlobStorage {
     Write-Host "Blob URL: ${baseUrl}/status/$blobFileName (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
@@ -635,7 +766,7 @@ function Set-JsonToBlobStorage {
     $tempCompareFile = [System.IO.Path]::GetTempFileName()
     try {
         Write-Host "Downloading current version of $blobFileName from blob storage for comparison..."
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $tempCompareFile -UseBasicParsing -ErrorAction SilentlyContinue | Out-Null
+        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $tempCompareFile -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction SilentlyContinue | Out-Null
         
         if (Test-Path $tempCompareFile) {
             $remoteContent = [System.IO.File]::ReadAllBytes($tempCompareFile)
@@ -692,7 +823,8 @@ function Set-JsonToBlobStorage {
             "Content-Type" = "application/json"
         }
         
-        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing
+        # Sending the body counts towards TimeoutSec, so leave room for the large status file
+        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing -TimeoutSec 600 -OperationTimeoutSeconds 100
         
         if ($response.StatusCode -eq 201 -or $response.StatusCode -eq 200) {
             $message = "✓ Successfully uploaded $blobFileName ($fileSizeFormatted) to blob storage"
@@ -817,7 +949,8 @@ function Set-JsonToBlobStorageFolder {
             "Content-Type" = "application/json"
         }
         
-        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing
+        # Sending the body counts towards TimeoutSec, so leave room for the large status file
+        $response = Invoke-WebRequest -Uri $blobUrl -Method PUT -Body $localContent -Headers $headers -UseBasicParsing -TimeoutSec 600 -OperationTimeoutSeconds 100
         
         if ($response.StatusCode -eq 201 -or $response.StatusCode -eq 200) {
             $message = "✓ Successfully uploaded $blobFileName ($fileSizeFormatted) to blob storage folder '$folderPath'"
@@ -893,7 +1026,7 @@ function Get-JsonFromBlobStorageFolder {
     Write-Host "Blob URL: ${baseUrl}/${folderPath}/$blobFileName (SAS redacted)"
 
     try {
-        Invoke-WebRequest -Uri $blobUrl -Method GET -OutFile $localFilePath -UseBasicParsing | Out-Null
+        Invoke-BlobDownloadWithRetry -blobUrl $blobUrl -localFilePath $localFilePath
         
         if (Test-Path $localFilePath) {
             $fileSize = (Get-Item $localFilePath).Length
@@ -942,6 +1075,45 @@ function Get-ApiCallSuccessResult {
     return $response
 }
 
+function Wait-ForApiRetry {
+    <#
+    .SYNOPSIS
+    Sleeps before an API retry. Returns $false without sleeping when the wait would end after
+    $script:ApiCallDeadline, so the caller can give up instead.
+    #>
+    Param (
+        [double] $Seconds,
+        [double] $Milliseconds
+    )
+
+    $waitSeconds = $Seconds + ($Milliseconds / 1000)
+    if ($null -ne $script:ApiCallDeadline -and [DateTime]::UtcNow.AddSeconds($waitSeconds) -ge $script:ApiCallDeadline) {
+        return $false
+    }
+
+    if ($PSBoundParameters.ContainsKey('Milliseconds')) {
+        Start-Sleep -Milliseconds $Milliseconds
+    }
+    else {
+        Start-Sleep -Seconds $Seconds
+    }
+    return $true
+}
+
+function Get-ApiDeadlineResult {
+    Param (
+        [string] $url,
+        [bool] $returnErrorInfo
+    )
+
+    $message = "Stopped API call to [$url]: waiting or retrying would pass the deadline of the caller"
+    Write-Host $message
+    if ($returnErrorInfo) {
+        return @{ Error = $true; StatusCode = 0; Message = $message; Url = $url; DeadlineReached = $true }
+    }
+    return $null
+}
+
 function ApiCall {
     Param (
         $method,
@@ -971,7 +1143,9 @@ function ApiCall {
         # opt in keep getting the raw response body exactly as before. When opted in,
         # both the success and 304 paths return a hashtable: @{ NotModified; ETag; Data }
         [string] $etag = $null,
-        [bool] $returnETag = $false
+        [bool] $returnETag = $false,
+        # Redirects followed so far. Separate from $retryCount, so a redirect does not use up a retry.
+        [int] $redirectCount = 0
     )
     
     # Use the script-scoped HashSet to track tried apps across all API calls
@@ -984,6 +1158,11 @@ function ApiCall {
     # they were given - forwarding the advanced value would count this page twice and
     # stop pagination early when maxResultCount is set.
     $currentResultCountAtEntry = $currentResultCount
+
+    # Stop retrying once the caller's deadline has passed
+    if ($null -ne $script:ApiCallDeadline -and [DateTime]::UtcNow -ge $script:ApiCallDeadline) {
+        return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo)
+    }
 
     # Check if we've exceeded the maximum number of retries
     if ($retryCount -gt $maxRetries) {
@@ -1002,59 +1181,18 @@ function ApiCall {
     }
     
     # PROACTIVE TOKEN EXPIRATION CHECK
-    # Check if current token will expire soon and proactively rotate to a fresh one
-    # This prevents failures when tokens expire during long rate limit waits
-    $organization = $env:APP_ORGANIZATION
-    if (-not [string]::IsNullOrWhiteSpace($organization)) {
-        # Use a cached overview to avoid creating new installation tokens on every ApiCall invocation.
-        # Calling Get-GitHubAppRateLimitOverview uncached would create 3 new tokens per call, rapidly
-        # exhausting the installation token creation rate limit (~1000/hour) during long runs.
-        $proactiveCheckNow = [DateTime]::UtcNow
-        if ($null -eq $script:ProactiveCheckOverview -or ($proactiveCheckNow - $script:ProactiveCheckOverviewTime).TotalSeconds -ge $script:ProactiveCheckOverviewTtlSeconds) {
-            $script:ProactiveCheckOverview = Get-GitHubAppRateLimitOverview -organization $organization
-            $script:ProactiveCheckOverviewTime = $proactiveCheckNow
-        }
-        $overview = $script:ProactiveCheckOverview
-        if ($null -ne $overview -and $overview.Count -gt 0) {
-            # Find the token that matches our current access_token (if it's a GitHub App token)
-            $currentTokenInfo = $overview | Where-Object { $_.Token -eq $access_token } | Select-Object -First 1
-            
-            if ($null -ne $currentTokenInfo -and $null -ne $currentTokenInfo.MinutesUntilExpiration) {
-                $minMinutes = $currentTokenInfo.MinutesUntilExpiration
-                
-                # If current token will expire within 15 minutes, proactively switch to a fresher token
-                if ($minMinutes -le 15) {
-                    Write-Host "⚠️ Current token (app $($currentTokenInfo.AppId)) will expire in $minMinutes minutes - proactively rotating to fresh token"
-                    
-                    # Try to find a better token with more time remaining
-                    $betterToken = Select-BestGitHubAppTokenForOrganization -organization $organization -minMinutesUntilExpiration 15 -triedAppIds $triedAppIds
-                    
-                    if ($null -ne $betterToken -and $betterToken.Token -ne $access_token) {
-                        # Mark the current token as tried so we don't come back to it
-                        if ($null -ne $currentTokenInfo.AppId) {
-                            $triedAppIds.Add($currentTokenInfo.AppId) | Out-Null
-                        }
-                        
-                        Write-Host "✓ Switched to GitHub App id [$($betterToken.AppId)] with $($betterToken.MinutesUntilExpiration) minutes until expiration"
-                        $env:GITHUB_TOKEN = $betterToken.Token
-                        # Invalidate cache so the next call sees the new token
-                        $script:ProactiveCheckOverview = $null
-                        $script:ProactiveCheckOverviewTime = [DateTime]::MinValue
-                        # Retry the API call with the fresh token
-                        return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $betterToken.Token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount $retryCount -maxRetries $maxRetries -appSwitchCount ($appSwitchCount + 1) -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
-                    } elseif ($null -eq $betterToken) {
-                        # All tokens are expiring soon or exhausted - stop gracefully
-                        $message = "⚠️ All available GitHub App tokens will expire within 15 minutes. Stopping gracefully to prevent mid-execution failures."
-                        Write-Message -message $message -logToSummary $true
-                        Write-Warning $message
-                        $global:RateLimitExceeded = $true
-                        return $null
-                    }
-                }
-            }
-        }
+    # Installation tokens expire after one hour, which long runs and rate limit waits can pass
+    try {
+        $access_token = Resolve-GitHubAppToken -access_token $access_token
     }
-    
+    catch {
+        $message = "⚠️ The GitHub App token expires within 15 minutes and no new token is available: $($_.Exception.Message). Stopping gracefully to prevent mid-execution failures."
+        Write-Message -message $message -logToSummary $true
+        Write-Warning $message
+        $global:RateLimitExceeded = $true
+        return $null
+    }
+
     $headers = @{
         Authorization = GetBasicAuthenticationHeader -access_token $access_token
     }
@@ -1087,14 +1225,20 @@ function ApiCall {
             $url = "https://api.github.com/"+$url
         }
     }
+    # PowerShell drops the login when it follows a redirect, and GitHub answers a renamed repo with one. The
+    # request then counts for the limit of 60 an hour without a login, so redirects are followed below.
+    $maxRedirects = if ($method -eq "GET" -and $url.StartsWith('https://api.github.com/')) { 0 } else { 5 }
     try
     {
+        # Always pass timeouts: PowerShell waits forever by default, so one stalled connection
+        # hangs the whole job without logging anything. TimeoutSec covers the wait for the
+        # response headers, OperationTimeoutSeconds a response body that stops arriving.
         #$response = Invoke-RestMethod -Method $method -Uri $url -Headers $headers -Body $body -ContentType 'application/json'
         if ($method -eq "GET" -or $method -eq "DELETE") {
-            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -ErrorVariable $errvar -ErrorAction Continue
+            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -MaximumRedirection $maxRedirects -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
         }
         else {
-            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -Body $body -ContentType 'application/json' -ErrorVariable $errvar -ErrorAction Continue
+            $result = Invoke-WebRequest -Uri $url -Headers $headers -Method $method -Body $body -ContentType 'application/json' -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorVariable $errvar -ErrorAction Continue
         }
 
         if (!$url.StartsWith('https://raw.githubusercontent.com')) {
@@ -1165,6 +1309,13 @@ function ApiCall {
             if ($null -ne $pageErrorResult) {
                 return $pageErrorResult
             }
+        }
+
+        # A caller with a deadline has to know that its DELETE succeeded. The rate limit handling below
+        # would wait and send it again (404), or give up and lose the result. If the limit is really
+        # reached, the next call fails and handles that.
+        if ($method -eq "DELETE" -and $null -eq $expected -and $null -ne $script:ApiCallDeadline) {
+            return (Get-ApiCallSuccessResult -response $response -newEtag $newEtag -returnETag $returnETag)
         }
 
         $rateLimitRemaining = $result.Headers["X-RateLimit-Remaining"]
@@ -1257,7 +1408,7 @@ function ApiCall {
                                     $waitDisplay = Format-WaitTime -totalSeconds $shortestWaitAllApps
                                     Format-RateLimitErrorTable -remaining $rateLimitRemaining[0] -used $rateLimitUsed[0] -waitSeconds $shortestWaitAllApps -continueAt $appWithShortestWait.ContinueAt -errorType "Exceeded"
                                     Write-Host "All [$totalApps] configured GitHub Apps are out of calls. Waiting for [$shortestWaitAllApps] seconds ($waitDisplay) (earliest reset at [$($appWithShortestWait.ContinueAt)]) before re-checking."
-                                    Start-Sleep -Seconds $shortestWaitAllApps
+                                    if (-not (Wait-ForApiRetry -Seconds $shortestWaitAllApps)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                                     # Clear tried apps after waiting - give all apps a fresh chance after reset
                                     $triedAppIds.Clear()
                                     $script:LastAttemptedAppId = $null
@@ -1306,7 +1457,7 @@ function ApiCall {
                                 if ($waitSecondsAllApps -gt 0) {
                                     Format-RateLimitErrorTable -remaining $rateLimitRemaining[0] -used $rateLimitUsed[0] -waitSeconds $waitSecondsAllApps -continueAt $bestBeforeWait.ContinueAt -errorType "Exceeded"
                                     Write-Host "All untried GitHub Apps are out of rate limit. Waiting for [$waitSecondsAllApps] seconds (earliest reset at [$($bestBeforeWait.ContinueAt)]) before re-checking."
-                                    Start-Sleep -Seconds $waitSecondsAllApps
+                                    if (-not (Wait-ForApiRetry -Seconds $waitSecondsAllApps)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                                     # Clear tried apps after waiting - give all apps a fresh chance after reset
                                     $triedAppIds.Clear()
                                     $script:LastAttemptedAppId = $null
@@ -1386,7 +1537,7 @@ function ApiCall {
                 Write-Host ""
                 # Only wait for rate limit if requested
                 if ($waitForRateLimit) {
-                    Start-Sleep -Milliseconds $rateLimitReset.TotalMilliseconds
+                    if (-not (Wait-ForApiRetry -Milliseconds $rateLimitReset.TotalMilliseconds)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                 }
             }
             # prevent hitting max interval too fast
@@ -1428,6 +1579,27 @@ function ApiCall {
             return @{ NotModified = $true; ETag = $etag; Data = $null }
         }
 
+        # Never send the token to another host
+        if ($maxRedirects -eq 0 -and $caughtStatusCode -in 301, 302, 307, 308 -and $redirectCount -lt 5) {
+            $location = "$($_.Exception.Response.Headers.Location)"
+            if ($location.StartsWith('https://api.github.com/')) {
+                Write-Debug "ApiCall follows the redirect from [$url] to [$location]"
+                return ApiCall -method $method -url $location -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount $retryCount -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag -redirectCount ($redirectCount + 1)
+            }
+        }
+
+        # Timeouts are logged even when hideFailedCall is set, otherwise a slow API looks like a hang.
+        # Only GET is retried: a timed-out write may still have been applied on the server.
+        $isTimeout = $_.Exception -is [System.TimeoutException] -or $_.Exception -is [System.Threading.Tasks.TaskCanceledException]
+        if ($isTimeout) {
+            $maxTimeoutRetries = [math]::Min(2, $maxRetries)
+            $willRetry = $method -eq "GET" -and $retryCount -lt $maxTimeoutRetries
+            Write-Host "API call [$method $url] timed out: $($_.Exception.Message)$(if ($willRetry) { " Retry $($retryCount + 1) of $maxTimeoutRetries" })"
+            if ($willRetry) {
+                return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
+            }
+        }
+
         try {
             $messageData = $_.ErrorDetails.Message | ConvertFrom-Json
         }
@@ -1447,7 +1619,7 @@ function ApiCall {
 
         if ($messageData.message -eq "was submitted too quickly") {
             Write-Host "Rate limit exceeded, waiting for [$backOff] seconds before continuing"
-            Start-Sleep -Seconds $backOff
+            if (-not (Wait-ForApiRetry -Seconds $backOff)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
             GetRateLimitInfo -access_token $access_token -access_token_destination $access_token
             return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff ($backOff*2) -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
         }
@@ -1471,7 +1643,7 @@ function ApiCall {
                 }
             }
             Write-Host "Secondary rate limit exceeded, waiting for [$backOff] seconds before continuing"
-            Start-Sleep -Seconds $backOff
+            if (-not (Wait-ForApiRetry -Seconds $backOff)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
 
             return ApiCall -method $method -url $url -body $body -expected $expected -currentResultCount $currentResultCountAtEntry -backOff $backOff -maxResultCount $maxResultCount -hideFailedCall $hideFailedCall -returnErrorInfo $returnErrorInfo -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $waitForRateLimit -retryCount ($retryCount + 1) -maxRetries $maxRetries -appSwitchCount $appSwitchCount -maxAppSwitchCount $maxAppSwitchCount -triedAppIds $triedAppIds -etag $etag -returnETag $returnETag
         }
@@ -1536,7 +1708,7 @@ function ApiCall {
                             $message = "Cycled through all [$totalApps] GitHub Apps. Waiting [$shortestWait] seconds ($waitDisplay) for rate limit reset."
                             Write-Message -message $message -logToSummary $true
                             Write-Host $message
-                            Start-Sleep -Seconds $shortestWait
+                            if (-not (Wait-ForApiRetry -Seconds $shortestWait)) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                             # Clear tried apps after waiting - give all apps a fresh chance after reset
                             $triedAppIds.Clear()
                             $script:LastAttemptedAppId = $null
@@ -1739,7 +1911,7 @@ function ApiCall {
                 else {
                     Write-Host "Rate limit hit, waiting for [$waitSeconds] seconds before continuing"
                 }
-                Start-Sleep -Milliseconds ($waitSeconds * 1000)
+                if (-not (Wait-ForApiRetry -Milliseconds ($waitSeconds * 1000))) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
 
                 # After waiting, clear tried apps to give all apps a fresh chance
                 $triedAppIds.Clear()
@@ -1785,7 +1957,7 @@ function ApiCall {
                                 return $null
                             }
                             # Wait additional time
-                            Start-Sleep -Milliseconds ($additionalWait * 1000)
+                            if (-not (Wait-ForApiRetry -Milliseconds ($additionalWait * 1000))) { return (Get-ApiDeadlineResult -url $url -returnErrorInfo $returnErrorInfo) }
                             # After additional wait, use the best available token
                             if (-not [string]::IsNullOrWhiteSpace($bestAfterWait.Token)) {
                                 $access_token = $bestAfterWait.Token
@@ -1910,6 +2082,8 @@ function SplitUrl {
     # Parse URL to extract owner and repo (first 2 path segments)
     # For URLs like https://github.com/owner/repo or https://github.com/owner/repo/path
     # we want to extract: owner, repo (ignoring any additional path components)
+    # Keep the repo name as it is: it can start with the owner name, like actions/actions-runner-controller.
+    # Use GetOrgActionInfo for the name of a mirror.
     try {
         # Handle both full URLs and simple owner/repo strings
         if ($url -match '^https?://') {
@@ -1918,14 +2092,6 @@ function SplitUrl {
             if ($segments.Length -ge 2) {
                 $owner = $segments[0]
                 $repo = $segments[1]
-                
-                # Clean up duplicate owner prefix in repo name (e.g., "github_safe-settings" -> "safe-settings")
-                if ($repo.StartsWith("$($owner)_")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                } elseif ($repo.StartsWith("$($owner)-")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                }
-                
                 return $owner, $repo
             }
         } else {
@@ -1934,14 +2100,6 @@ function SplitUrl {
             if ($urlParts.Length -ge 2) {
                 $owner = $urlParts[0]
                 $repo = $urlParts[1]
-                
-                # Clean up duplicate owner prefix in repo name (e.g., "github_safe-settings" -> "safe-settings")
-                if ($repo.StartsWith("$($owner)_")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                } elseif ($repo.StartsWith("$($owner)-")) {
-                    $repo = $repo.Substring($owner.Length + 1)
-                }
-                
                 return $owner, $repo
             }
         }
@@ -1951,14 +2109,6 @@ function SplitUrl {
         if ($urlParts.Length -ge 2) {
             $repo = $urlParts[-1]
             $owner = $urlParts[-2]
-            
-            # Clean up duplicate owner prefix in repo name
-            if ($repo.StartsWith("$($owner)_")) {
-                $repo = $repo.Substring($owner.Length + 1)
-            } elseif ($repo.StartsWith("$($owner)-")) {
-                $repo = $repo.Substring($owner.Length + 1)
-            }
-            
             return $owner, $repo
         }
     }
@@ -1987,14 +2137,277 @@ function GetOrgActionInfo {
             $forkedOwnerRepoParts = $forkedOwnerRepo.Split('_')
             $owner = $forkedOwnerRepoParts[0]
             $repo = $forkedOwnerRepo.Substring($owner.Length + 1)
-            # Convert underscores back to slashes in repo name (reverses the sanitization from GetForkedRepoName)
-            $repo = $repo -replace '_', '/'
+            # Only the first underscore is a separator: owner names cannot contain one, repo names can
 
             return $owner, $repo
         }
     }
 
     return "", ""
+}
+
+# A repo counts as gone after this many lookups on different days found nothing
+$script:UpstreamMissesNeeded = 3
+
+function Set-ActionField {
+    Param (
+        $action,
+        [string] $name,
+        $value
+    )
+
+    if ($action -is [hashtable]) {
+        $action[$name] = $value
+    }
+    else {
+        $action | Add-Member -Name $name -Value $value -MemberType NoteProperty -Force
+    }
+}
+
+function Test-UpstreamMissIsRecent {
+    <#
+    .SYNOPSIS
+    Tells if the last miss is too recent for a new lookup to count as a miss on another day.
+    #>
+    Param (
+        $action
+    )
+
+    if (-not $action.upstreamMissCount -or $null -eq $action.upstreamLastMissAt) {
+        return $false
+    }
+    try {
+        $lastMiss = ConvertTo-SafeUtcDateTime $action.upstreamLastMissAt
+    }
+    catch {
+        return $false
+    }
+    $now = [DateTime]::UtcNow
+    # The hours prevent that a lookup just before and one just after midnight both count
+    return $lastMiss.Date -eq $now.Date -or ($now - $lastMiss).TotalHours -lt 12
+}
+
+function Add-UpstreamMiss {
+    <#
+    .SYNOPSIS
+    Records that the upstream was not found. Returns $true once that happened on enough different days.
+    .DESCRIPTION
+    Only call this for a clear answer (404 or blocked), never for a rate limit or a server error.
+    #>
+    Param (
+        $action
+    )
+
+    if (-not (Test-UpstreamMissIsRecent -action $action)) {
+        Set-ActionField -action $action -name "upstreamMissCount" -value ([int]$action.upstreamMissCount + 1)
+        Set-ActionField -action $action -name "upstreamLastMissAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
+    }
+    return $action.upstreamMissCount -ge $script:UpstreamMissesNeeded
+}
+
+function Clear-UpstreamMisses {
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.upstreamMissCount) {
+        Set-ActionField -action $action -name "upstreamMissCount" -value $null
+        Set-ActionField -action $action -name "upstreamLastMissAt" -value $null
+    }
+}
+
+function Test-UpstreamNotFoundResponse {
+    <#
+    .SYNOPSIS
+    Tells if ApiCall (with -returnErrorInfo) clearly answered that a repo is gone or blocked.
+    #>
+    Param (
+        $response
+    )
+
+    if ($response -isnot [hashtable] -or -not $response.Error) {
+        return $false
+    }
+    # GitHub answers 403 or 451 for a repo that it has blocked
+    return $response.StatusCode -in 404, 451 -or ($response.StatusCode -eq 403 -and $response.Message -eq 'Repository access blocked')
+}
+
+function Get-UpstreamState {
+    <#
+    .SYNOPSIS
+    Looks up a repo and returns its state: available, renamed, gone or unknown (no clear answer).
+    #>
+    Param (
+        [string] $fullName,
+        $access_token
+    )
+
+    $response = $null
+    if ($fullName -and -not $global:RateLimitExceeded) {
+        try {
+            $response = ApiCall -method GET -url "/repos/$fullName" -access_token $access_token -hideFailedCall $true -returnErrorInfo $true
+        }
+        catch {
+            Write-Host "  Error looking up [$fullName]: $($_.Exception.Message)"
+        }
+    }
+
+    $state = "unknown"
+    if ($response.full_name) {
+        $state = if ($response.full_name -eq $fullName) { "available" } else { "renamed" }
+    }
+    elseif (Test-UpstreamNotFoundResponse -response $response) {
+        $state = "gone"
+    }
+    return @{ state = $state; fullName = $response.full_name; message = $response.Message }
+}
+
+function Clear-MissingUpstreamStatus {
+    <#
+    .SYNOPSIS
+    Clears everything that was stored because the upstream was not found.
+    #>
+    Param (
+        $action
+    )
+
+    # GetMoreInfo skips repos without upstreamFound
+    Set-ActionField -action $action -name "upstreamFound" -value $true
+    if ($action.upstreamAvailable -eq $false) {
+        $action.upstreamAvailable = $null
+    }
+    if ($action.dependentsRetry.statusCode -eq 404) {
+        $action.dependentsRetry = $null
+    }
+    # Without any content found, the AI description was marked as done
+    if ($null -ne $action.aiDescriptionGeneratedAt -and [string]::IsNullOrWhiteSpace($action.aiDescription)) {
+        $action.aiDescriptionGeneratedAt = $null
+    }
+    Clear-UpstreamMisses -action $action
+}
+
+function Add-MirrorRequest {
+    <#
+    .SYNOPSIS
+    Asks Update Mirrors to create the mirror of a repo.
+    .DESCRIPTION
+    Without mirrorFound no workflow selects the repo, and with the old sync results a deleted mirror
+    counts as up to date. mirrorRequestedAt makes Update Mirrors select it. mirrorFound does not become
+    true until the mirror is there, or Analyze would look for it too early.
+    #>
+    Param (
+        $action
+    )
+
+    foreach ($field in "mirrorCommitSha", "lastSynced", "lastSyncError", "lastSyncErrorType") {
+        if ($null -ne $action.$field) {
+            $action.$field = $null
+        }
+    }
+    if ($null -eq $action.mirrorFound) {
+        # Update Mirrors reads a missing value as true
+        Set-ActionField -action $action -name "mirrorFound" -value $false
+    }
+    Set-ActionField -action $action -name "mirrorRequestedAt" -value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'"))
+    Set-ActionField -action $action -name "mirrorRequestFailures" -value $null
+}
+
+function Restore-UpstreamRecord {
+    <#
+    .SYNOPSIS
+    Puts a repo that was marked as gone, but still exists, back into the normal runs.
+    #>
+    Param (
+        $action
+    )
+
+    Clear-MissingUpstreamStatus -action $action
+    Add-MirrorRequest -action $action
+}
+
+function Complete-MirrorRequest {
+    <#
+    .SYNOPSIS
+    Records that the requested mirror exists.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.mirrorRequestedAt) {
+        Set-ActionField -action $action -name "mirrorFound" -value $true
+        Set-ActionField -action $action -name "mirrorRequestedAt" -value $null
+        Set-ActionField -action $action -name "mirrorRequestFailures" -value $null
+    }
+}
+
+# Update Mirrors gives up on a requested mirror after this many failed attempts, at most one a day
+$script:MirrorRequestAttempts = 3
+
+function Add-MirrorRequestFailure {
+    <#
+    .SYNOPSIS
+    Counts a failed attempt to create or sync a requested mirror, and gives up after three.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -eq $action.mirrorRequestedAt) {
+        return
+    }
+    Set-ActionField -action $action -name "mirrorRequestFailures" -value ([int]$action.mirrorRequestFailures + 1)
+    if ($action.mirrorRequestFailures -ge $script:MirrorRequestAttempts) {
+        Write-Warning "Giving up on the requested mirror [$($action.name)] after [$($action.mirrorRequestFailures)] attempts"
+        Set-ActionField -action $action -name "mirrorRequestedAt" -value $null
+    }
+}
+
+function Test-UpstreamRecheckNeeded {
+    <#
+    .SYNOPSIS
+    Tells if a missing upstream was possibly looked up under a wrong name.
+
+    .DESCRIPTION
+    From January to December 2026, underscores in repo names were replaced with slashes, so these
+    repos always returned a 404. Each of them gets one new check, recorded in upstreamStatusResetAt.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -ne $action.upstreamStatusResetAt) {
+        return $false
+    }
+    $isMissing = $action.upstreamFound -eq $false -or $action.upstreamAvailable -eq $false -or $action.dependentsRetry.statusCode -eq 404
+    if (-not $isMissing) {
+        return $false
+    }
+    ($owner, $repo) = GetOrgActionInfo -forkedOwnerRepo $action.name
+    return $repo.Contains('_')
+}
+
+function Reset-WrongUpstreamStatus {
+    <#
+    .SYNOPSIS
+    Clears the results of lookups under a wrong name, so the normal runs check these repos again.
+    #>
+    Param (
+        $existingForks
+    )
+
+    $resetCount = 0
+    foreach ($action in $existingForks) {
+        if (-not (Test-UpstreamRecheckNeeded -action $action)) {
+            continue
+        }
+
+        Clear-MissingUpstreamStatus -action $action
+        $action | Add-Member -Name upstreamStatusResetAt -Value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'")) -MemberType NoteProperty -Force
+        $resetCount++
+    }
+
+    Write-Message -message "Reset the upstream status of [$(DisplayIntWithDots $resetCount)] repos that were looked up under a wrong name" -logToSummary ($resetCount -gt 0)
 }
 
 function GetRepoTagInfo {
@@ -2040,7 +2453,8 @@ function GetRepoTagInfo {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -2099,7 +2513,8 @@ function GetRepoReleases {
     }
 
     if ($null -eq $response -or $null -eq $response.Data) {
-        return @{ NotModified = $false; ETag = $null; Data = @() }
+        # A successful but empty response has an ETag, a call that gave up does not
+        return @{ NotModified = $false; ETag = $response.ETag; Data = @() }
     }
 
     $newEtag = $response.ETag
@@ -2129,19 +2544,20 @@ function GetRepoReleases {
 
     Behavior, keyed by GitHub release id:
       - A release seen for the first time gets exactly one new observation appended
-        with immutabilityState "unknown" - this function does not itself determine
-        true immutability (that is a later collector's job, e.g. issue #266); it
-        never invents "immutable"/"notImmutable" from a repo's current policy.
-      - A release that is already known and still present is left completely alone;
-        no existing entry is ever mutated and no duplicate "still present" entry is
-        appended, so a later policy change cannot silently rewrite history.
+        with the immutabilityState GitHub reported for that release, or "unknown"
+        when the caller supplied none. It never invents "immutable"/"notImmutable"
+        from a repo's current policy.
+      - A release that is already known and still present gets no duplicate entry.
+        A new entry is appended only when the reported immutabilityState differs
+        from the last one, or when release-integrity metadata was gained. Existing
+        entries are never mutated.
       - A release that was previously observed but is missing from the current
         fetch gets a new observation appended with status "deleted" - the absence
         is recorded as its own event rather than erasing or overwriting the prior
         "present" observation(s).
       - A release that reappears after being marked "deleted" gets a new "present"
-        observation appended, carrying forward its last known immutabilityState
-        (still never inventing a new state).
+        observation appended with the reported immutabilityState, or its last
+        known one when none was reported.
 
     The returned array is always the existing observations plus zero or more new
     entries - existing elements are never removed or edited in place, satisfying
@@ -2159,7 +2575,8 @@ function GetRepoReleases {
     resolvedCommitSha/releaseTargetCommitish/tagReleaseMismatch (issue #267) when
     the caller resolved them - typically bounded to the newest releases only, to
     limit extra API calls; absent/unresolved values are carried through as $null
-    rather than guessed.
+    rather than guessed. May also carry immutabilityState ("immutable"/
+    "notImmutable") as reported by GitHub; anything else counts as not reported.
 
     .PARAMETER observedAt
     The datetime this observation batch was made.
@@ -2214,6 +2631,16 @@ function Merge-ImmutableReleaseObservations {
         }
     }
 
+    # Histories recorded before the collector read GitHub's flag are all "unknown".
+    # Only the releases Get-ImmutableReleaseCoverage looks at (newest 10) get an
+    # extra entry to correct that, so long histories do not double in size.
+    $coverageReleaseLimit = 10
+    $coverageReleaseIds = New-Object System.Collections.Generic.HashSet[object]
+    $currentNewestFirst = @($current | Where-Object { $null -ne $_ } | Sort-Object -Property { try { [datetime]$_.publishedAt } catch { [datetime]::MinValue } } -Descending)
+    foreach ($release in ($currentNewestFirst | Select-Object -First $coverageReleaseLimit)) {
+        [void]$coverageReleaseIds.Add($release.releaseId)
+    }
+
     $newEntries = [System.Collections.Generic.List[hashtable]]::new()
     $seenReleaseIds = New-Object System.Collections.Generic.HashSet[object]
 
@@ -2221,6 +2648,7 @@ function Merge-ImmutableReleaseObservations {
         if ($null -eq $release) { continue }
         $rid = $release.releaseId
         [void]$seenReleaseIds.Add($rid)
+        $reportedState = if ($release.immutabilityState -in @("immutable", "notImmutable")) { $release.immutabilityState } else { $null }
 
         # Release/tag integrity context (issue #267). releaseTargetCommitish
         # comes straight off the releases list and is present for every
@@ -2235,13 +2663,13 @@ function Merge-ImmutableReleaseObservations {
         $tagReleaseMismatch = $release.tagReleaseMismatch
 
         if (-not $latestByReleaseId.ContainsKey($rid)) {
-            # Never observed before - append a first observation. Always "unknown":
-            # no backfill claims are invented from the repo's current policy.
+            # Never observed before - append a first observation. Without a reported
+            # state it is "unknown", never derived from the repo's current policy.
             $newEntries.Add(@{
                 releaseId              = $rid
                 tagName                = $release.tagName
                 publishedAt            = $release.publishedAt
-                immutabilityState      = "unknown"
+                immutabilityState      = if ($null -ne $reportedState) { $reportedState } else { "unknown" }
                 status                 = "present"
                 observedAt             = $observedAt
                 source                 = $source
@@ -2252,15 +2680,16 @@ function Merge-ImmutableReleaseObservations {
         }
         else {
             $prior = $latestByReleaseId[$rid]
+            $currentState = if ($null -ne $reportedState) { $reportedState } else { $prior.immutabilityState }
             if ($prior.status -eq "deleted") {
                 # Reappeared after being observed missing - record the reappearance
-                # as a new event, carrying forward the last known state rather than
-                # guessing a new one.
+                # as a new event, carrying forward the last known state when none was
+                # reported rather than guessing a new one.
                 $newEntries.Add(@{
                     releaseId              = $rid
                     tagName                = $release.tagName
                     publishedAt            = $release.publishedAt
-                    immutabilityState      = $prior.immutabilityState
+                    immutabilityState      = $currentState
                     status                 = "present"
                     observedAt             = $observedAt
                     source                 = $source
@@ -2271,14 +2700,14 @@ function Merge-ImmutableReleaseObservations {
             }
             else {
                 # Already known and still present - normally left completely
-                # untouched (the recorded immutabilityState/status must never be
-                # rewritten). However, if release-integrity metadata (issue #267)
+                # untouched (recorded entries must never be rewritten). A changed
+                # immutabilityState is appended as a new event. Likewise, if
+                # release-integrity metadata (issue #267)
                 # is now available that the prior entry didn't have - specifically
                 # a resolvedCommitSha (and its derived tagReleaseMismatch) that a
                 # bounded, newest-10 resolution attempt just obtained - append a
-                # metadata-only update event carrying forward the prior
-                # immutabilityState unchanged, so that newly resolved context is
-                # not silently discarded forever.
+                # update event, so that newly resolved context is not silently
+                # discarded forever.
                 #
                 # Deliberately NOT triggered by releaseTargetCommitish alone:
                 # GetImmutableReleaseObservations supplies it unconditionally for
@@ -2295,7 +2724,9 @@ function Merge-ImmutableReleaseObservations {
                 # triggers it, just never used to trigger one by itself.
                 $gainedResolvedCommitSha = ($null -eq $prior.resolvedCommitSha) -and ($null -ne $resolvedCommitSha)
                 $gainedTagReleaseMismatch = ($null -eq $prior.tagReleaseMismatch) -and ($null -ne $tagReleaseMismatch)
-                if ($gainedResolvedCommitSha -or $gainedTagReleaseMismatch) {
+                $priorStateIsKnown = $prior.immutabilityState -in @("immutable", "notImmutable")
+                $stateChanged = ($currentState -ne $prior.immutabilityState) -and ($priorStateIsKnown -or $coverageReleaseIds.Contains($rid))
+                if ($gainedResolvedCommitSha -or $gainedTagReleaseMismatch -or $stateChanged) {
                     # Merge rather than overwrite: keep whichever value (new or
                     # prior) is non-null for each field, so a field already known
                     # is never regressed back to null just because this pass
@@ -2307,7 +2738,7 @@ function Merge-ImmutableReleaseObservations {
                         releaseId              = $rid
                         tagName                = $release.tagName
                         publishedAt            = $release.publishedAt
-                        immutabilityState      = $prior.immutabilityState
+                        immutabilityState      = $currentState
                         status                 = "present"
                         observedAt             = $observedAt
                         source                 = $source
@@ -2603,15 +3034,17 @@ function Invoke-GraphQLRepoMetadataBatch {
 
     .DESCRIPTION
         Uses GraphQL aliases to fetch basic metadata (archived/disabled/pushedAt/updatedAt/
-        diskUsage/stargazerCount/defaultBranchRef), fundingLinks, latestRelease and a page of
-        recent tag refs for up to ~50-100 repos in a single request. GraphQL has its own
+        diskUsage/stargazerCount/defaultBranchRef), fundingLinks, latestRelease and the most
+        recent tag refs for up to 50 repos in a single request (100 regularly returns a 502). GraphQL has its own
         rate-limit pool (points based, separate from REST), so this is used to offload work
         that would otherwise cost one REST call per repo per field.
 
         Missing or renamed repos come back with a null repository for their alias and a
         matching entry in the top-level `errors` array (`path[0]` equal to the alias). Those
         are surfaced as `NotFound = $true` on the result entry so callers can apply the same
-        handling as a REST 404, without treating the whole batch as failed.
+        handling as a REST 404, without treating the whole batch as failed. Repos that come
+        back null for any other reason (timeout, resource limit, forbidden) are left out of
+        Results, so callers fall back to REST instead of treating them as deleted.
 
     .PARAMETER RepoPairs
         Array of objects/hashtables with Owner, Repo and Name properties. Name is the
@@ -2621,15 +3054,17 @@ function Invoke-GraphQLRepoMetadataBatch {
         GitHub token (App installation token) used for the request.
 
     .PARAMETER tagLimit
-        Number of most-recent tag refs to request per repo. GraphQL's refs connection has no
-        commit-date ordering, so this returns the last N tags in alphabetical order - a
-        best-effort recency signal, not a guaranteed "most recently created" list.
+        Number of tag refs to request per repo. GitHub orders them by the date of the
+        underlying commit, so an annotated tag created later on an older commit is not first;
+        Get-UpstreamActivityDates picks the newest from this window. In a sample of 350 repos
+        (100 tags each) the newest was always within the first 5, so 20 leaves ample margin
+        without paginating. A tag on a commit older than those of 20 other tags is missed.
 
     .OUTPUTS
         Hashtable with:
         - Results: hashtable keyed by Name, each value @{ Owner; Repo; Name; Data; NotFound; Errors }
         - RateLimit: @{ cost; remaining; resetAt; limit } from the query's rateLimit field, or $null
-        - Failed: $true if the whole request failed (network/auth error), in which case callers
+        - Failed: $true if the whole request failed (network/auth error, no data), in which case callers
           should fall back to REST for every repo in the batch
     #>
     Param (
@@ -2638,7 +3073,7 @@ function Invoke-GraphQLRepoMetadataBatch {
         [array] $RepoPairs,
         [Alias('access_token')]
         $accessToken = $env:GITHUB_TOKEN,
-        [int] $tagLimit = 5
+        [int] $tagLimit = 20
     )
 
     $emptyResult = @{ Results = @{}; RateLimit = $null; Failed = $false }
@@ -2675,11 +3110,25 @@ function Invoke-GraphQLRepoMetadataBatch {
     updatedAt
     diskUsage
     stargazerCount
-    defaultBranchRef {{ name target {{ oid }} }}
+    defaultBranchRef {{ name target {{ oid ... on Commit {{ committedDate }} }} }}
     fundingLinks {{ platform url }}
     latestRelease {{ tagName publishedAt }}
-    refs(refPrefix: "refs/tags/", last: {3}) {{
-      nodes {{ name target {{ oid }} }}
+    refs(refPrefix: "refs/tags/", first: {3}, orderBy: {{ field: TAG_COMMIT_DATE, direction: DESC }}) {{
+      nodes {{
+        name
+        target {{
+          oid
+          ... on Commit {{ committedDate }}
+          ... on Tag {{
+            tagger {{ date }}
+            target {{
+              oid
+              ... on Commit {{ committedDate }}
+              ... on Tag {{ target {{ oid ... on Commit {{ committedDate }} }} }}
+            }}
+          }}
+        }}
+      }}
     }}
   }}
 '@ -f $alias, $ownerVar, $nameVar, $tagLimit)
@@ -2707,6 +3156,11 @@ function Invoke-GraphQLRepoMetadataBatch {
         return @{ Results = @{}; RateLimit = $null; Failed = $true }
     }
 
+    if ($null -eq $response.data) {
+        Write-Host "GraphQL batch request returned no data for [$($aliasMap.Count)] repos: $($response.errors.message -join '; ')"
+        return @{ Results = @{}; RateLimit = $null; Failed = $true }
+    }
+
     $rateLimitInfo = $null
     if ($null -ne $response.data -and $null -ne $response.data.rateLimit) {
         $rateLimitInfo = @{
@@ -2724,6 +3178,9 @@ function Invoke-GraphQLRepoMetadataBatch {
     # Map per-alias errors (missing/renamed repos come back as data.<alias> = null with a
     # matching entry in the top-level errors array whose path[0] is the alias)
     $errorsByAlias = @{}
+    # Errors without a path could affect any repo, so every result gets them. Otherwise a value
+    # missing because of such an error would look like it is confirmed to be absent upstream.
+    $pathlessErrors = @($response.errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -eq 0) })
     if ($null -ne $response.errors) {
         foreach ($err in $response.errors) {
             if ($null -ne $err.path -and $err.path.Count -gt 0) {
@@ -2739,9 +3196,12 @@ function Invoke-GraphQLRepoMetadataBatch {
     $results = @{}
     foreach ($alias in $aliasMap.Keys) {
         $pair = $aliasMap[$alias]
-        $repoData = $null
-        if ($null -ne $response.data) {
-            $repoData = $response.data.$alias
+        $repoData = $response.data.$alias
+        $repoErrors = @(if ($errorsByAlias.ContainsKey($alias)) { $errorsByAlias[$alias] })
+
+        if ($null -eq $repoData -and $repoErrors.type -notcontains "NOT_FOUND") {
+            Write-Host "GraphQL returned no data for [$($pair.Owner)/$($pair.Repo)] without reporting it as not found: $((@($repoErrors) + $pathlessErrors).message -join '; ')"
+            continue
         }
 
         $results[$pair.Name] = @{
@@ -2750,11 +3210,167 @@ function Invoke-GraphQLRepoMetadataBatch {
             Name = $pair.Name
             Data = $repoData
             NotFound = ($null -eq $repoData)
-            Errors = if ($errorsByAlias.ContainsKey($alias)) { $errorsByAlias[$alias] } else { @() }
+            Errors = @($repoErrors) + $pathlessErrors
         }
     }
 
     return @{ Results = $results; RateLimit = $rateLimitInfo; Failed = $false }
+}
+
+<#
+    .SYNOPSIS
+    Reads the upstream activity dates from one repository node of a GraphQL batch.
+
+    .DESCRIPTION
+    Returns a hashtable holding only the fields whose value is actually known:
+    - last_commit_at:  committed date of the default branch head
+    - latest_tag_name / latest_tag_at: always returned together, describing the same tag
+
+    A key that is absent means "could not be determined", so the caller must keep what it
+    already has. A key that is present with a $null value means GitHub answered and there is
+    nothing there (an empty repository, or a repository without tags).
+
+    .PARAMETER repoData
+    The repository node returned by Invoke-GraphQLRepoMetadataBatch.
+
+    .PARAMETER errors
+    GraphQL errors reported for this repository. With any error, a missing value is treated
+    as unknown rather than as confirmed absent.
+#>
+function Get-UpstreamActivityDates {
+    Param (
+        $repoData,
+        [array] $errors = @()
+    )
+
+    $dates = @{}
+    if ($null -eq $repoData) {
+        return $dates
+    }
+
+    $hasErrors = $null -ne $errors -and $errors.Count -gt 0
+    $fieldNames = if ($repoData -is [System.Collections.IDictionary]) { @($repoData.Keys) } else { @($repoData.PSObject.Properties.Name) }
+
+    $lastCommitAt = ConvertTo-UtcActivityDate -dateValue $repoData.defaultBranchRef.target.committedDate
+    if ($null -ne $lastCommitAt) {
+        $dates.last_commit_at = $lastCommitAt
+    }
+    elseif (!$hasErrors -and $fieldNames -contains "defaultBranchRef" -and $null -eq $repoData.defaultBranchRef) {
+        $dates.last_commit_at = $null
+    }
+
+    # With an error on the tags (or one that names no field) the list may be incomplete, and
+    # picking from it could replace the stored tag with an older one.
+    if ((Test-GraphQLFieldFailed -errors $errors -field "refs") -or $null -eq $repoData.refs -or $null -eq $repoData.refs.nodes) {
+        return $dates
+    }
+
+    $tagNodes = @($repoData.refs.nodes | Where-Object { $null -ne $_ })
+    if ($tagNodes.Count -eq 0) {
+        if (!$hasErrors) {
+            $dates.latest_tag_name = $null
+            $dates.latest_tag_at = $null
+        }
+        return $dates
+    }
+
+    $tags = @(foreach ($node in $tagNodes) {
+        # Annotated tags carry their own date and point at the commit; lightweight tags
+        # point straight at the commit and have no other date than the commit's. A tag made
+        # from an annotated tag points at that tag, so follow the chain down to the commit.
+        $commit = $node.target
+        while ($null -ne $commit.target) { $commit = $commit.target }
+        $tagDate = ConvertTo-UtcActivityDate -dateValue $node.target.tagger.date
+        if ($null -eq $tagDate) {
+            $tagDate = ConvertTo-UtcActivityDate -dateValue $commit.committedDate
+        }
+
+        # Tags on something other than a commit (a blob or tree) have no usable date
+        if ($null -ne $tagDate) {
+            $version = if ($node.name -match '^v?(\d+(?:\.\d+)*)') { $Matches[1] } else { "" }
+            # Zero-padded so that versions sort numerically as text
+            $versionSortKey = ($version.Split('.') | ForEach-Object { $_.PadLeft(20, '0') }) -join '.'
+            [PSCustomObject]@{ Name = $node.name; Date = $tagDate; CommitOid = $commit.oid; Version = $version; VersionSortKey = $versionSortKey }
+        }
+    })
+    if ($tags.Count -eq 0) {
+        return $dates
+    }
+
+    # Leave out moving tags that only alias a version on the same commit: `v4` next to `v4.2.1`,
+    # or a name without digits such as `latest` next to any version. Other names, such as
+    # `action-v2.0.0`, are releases of their own. Moving an alias is not a new version, not even
+    # when it moves back to an older one. The newest of the remaining tags wins.
+    $latest = $tags |
+        Where-Object {
+            $tag = $_
+            $aliased = $tags | Where-Object {
+                $null -ne $tag.CommitOid -and $_.CommitOid -eq $tag.CommitOid -and $_.Version -ne "" -and
+                ($tag.Name -notmatch '\d' -or ($tag.Version -ne "" -and $_.Version.StartsWith("$($tag.Version).")))
+            }
+            $null -eq $aliased
+        } |
+        Sort-Object -Property Date, VersionSortKey -Descending -Stable |
+        Select-Object -First 1
+
+    $dates.latest_tag_name = $latest.Name
+    $dates.latest_tag_at = $latest.Date
+    return $dates
+}
+
+# Whether any of a repository's GraphQL errors affects the given field. An error that names no
+# field could affect all of them, so it counts too.
+function Test-GraphQLFieldFailed {
+    Param (
+        [array] $errors,
+        [string] $field
+    )
+
+    $fieldErrors = @($errors | Where-Object { $null -ne $_ -and ($null -eq $_.path -or $_.path.Count -lt 2 -or $_.path[1] -eq $field) })
+    return $fieldErrors.Count -gt 0
+}
+
+# GraphQL returns tagger dates with the tagger's own UTC offset, so store everything as UTC to
+# match updated_at. Returns $null for anything that is not a date, never a substitute.
+function ConvertTo-UtcActivityDate {
+    Param (
+        $dateValue
+    )
+
+    if ($dateValue -is [DateTime]) {
+        return $dateValue.ToUniversalTime()
+    }
+    if ($dateValue -is [string] -and $dateValue -ne "") {
+        try {
+            return ConvertTo-SafeUtcDateTime $dateValue
+        }
+        catch {
+            Write-Warning "Ignoring unparseable activity date [$dateValue]"
+        }
+    }
+
+    return $null
+}
+
+# Stores the known activity dates on a repoInfo object, leaving fields that are not in
+# $activityDates untouched. Handles both new (hashtable) and loaded (PSCustomObject) entries.
+function Set-RepoInfoActivityDates {
+    Param (
+        $repoInfo,
+        [hashtable] $activityDates
+    )
+
+    foreach ($field in @("last_commit_at", "latest_tag_name", "latest_tag_at")) {
+        if ($null -eq $activityDates -or !$activityDates.ContainsKey($field)) {
+            continue
+        }
+        if ($repoInfo -is [System.Collections.IDictionary]) {
+            $repoInfo[$field] = $activityDates[$field]
+        }
+        else {
+            $repoInfo | Add-Member -Name $field -Value $activityDates[$field] -MemberType NoteProperty -Force
+        }
+    }
 }
 
 function SplitUrlLastPart {
@@ -3163,7 +3779,7 @@ function Get-GitHubAppRateLimitOverview {
 
             try {
                 $rateUrl = "https://api.github.com/rate_limit"
-                $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -ErrorAction Stop
+                $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
                 $rateResponse = $result.Content | ConvertFrom-Json
                 $rateData = $rateResponse.rate
 
@@ -3836,8 +4452,63 @@ function Test-ImmutableReleasesNeedsRefresh {
     }
 }
 
+function Test-ImmutableReleaseObservationsNeedsRefresh {
+    <#
+    .SYNOPSIS
+    Decides whether an action's releases need to be (re)observed.
+
+    .DESCRIPTION
+    Same 30-day cadence as Test-ImmutableReleasePolicyNeedsRefresh above, except
+    that coverage which still counts "unknown" releases is due after one day.
+    GitHub reports the immutable flag on every release, so those are records from
+    before the collector read it, and one new check resolves them.
+
+    .PARAMETER action
+    The action object to inspect.
+
+    .OUTPUTS
+    Boolean - $true when the releases need to be (re)observed.
+    #>
+    Param (
+        $action
+    )
+
+    if ($null -eq $action.immutableReleaseObservationsCheckedAt) {
+        return $true
+    }
+
+    $maxAgeInDays = if ($action.immutableReleaseCoverage.unknownCount -gt 0) { 1 } else { 30 }
+    try {
+        return ((Get-Date) - [datetime]$action.immutableReleaseObservationsCheckedAt).TotalDays -gt $maxAgeInDays
+    }
+    catch {
+        return $true
+    }
+}
+
+function Test-DependentsRetryDue {
+    Param ( $action )
+
+    $retry = $action.dependentsRetry
+    if ($null -eq $retry) {
+        return $true
+    }
+    # A 404 rarely goes away. Other failures, such as a timeout, are more likely to be temporary.
+    $waitDays = if ($retry.statusCode -eq 404) { 30 } else { 7 }
+    try {
+        return ([datetime]::UtcNow - ([datetime]$retry.lastAttempt).ToUniversalTime()).TotalDays -ge $waitDays
+    }
+    catch {
+        return $true
+    }
+}
+
 function Get-DependentsRefreshPriority {
     Param ( $action )
+
+    if (-not (Test-DependentsRetryDue -action $action)) {
+        return 0
+    }
 
     if ($null -eq $action.dependents -or
         "$($action.dependents.dependents)" -notmatch '^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)$' -or
@@ -3917,19 +4588,31 @@ function Get-RepoPriorityScore {
 
     $score = 0
 
-    # Critical missing fields (highest priority)
+    # Only score what processing the repo can fix. Otherwise repos that no longer exist keep the
+    # highest scores forever, and the others never get their turn.
     $hasOwner = Get-Member -inputobject $action -name "owner" -Membertype Properties
-    if (!$hasOwner) {
+    $hasMirrorFound = Get-Member -inputobject $action -name "mirrorFound" -Membertype Properties
+    # GetInfo fills in a missing mirrorFound, but never changes a stored false
+    $mirrorMissing = $hasMirrorFound -and !$action.mirrorFound
+    # GetInfo skips repos without an owner and a mirror
+    $getInfoRuns = $hasOwner -or !$mirrorMissing
+    # GetMoreInfo skips repos without a known upstream, or not found earlier today
+    $getMoreInfoRuns = [bool]$action.upstreamFound -and -not (Test-UpstreamMissIsRecent -action $action)
+
+    # Critical missing fields (highest priority)
+    if (!$hasOwner -and $getInfoRuns) {
         $score += 100
     }
 
-    $hasMirrorFound = Get-Member -inputobject $action -name "mirrorFound" -Membertype Properties
-    if (!$hasMirrorFound -or !$action.mirrorFound) {
+    if (!$hasMirrorFound) {
         $score += 90
     }
 
     $hasActionType = Get-Member -inputobject $action -name "actionType" -Membertype Properties
-    if ((!$hasActionType -or ($null -eq $action.actionType.actionType)) -and
+    if ($mirrorMissing) {
+        # The action definition is only read for repos with a mirror
+    }
+    elseif ((!$hasActionType -or ($null -eq $action.actionType.actionType)) -and
         ($null -eq $action.actionDefinitionRetry -or (Test-ActionDefinitionRetryDue -action $action))) {
         $score += 80
     }
@@ -3939,7 +4622,10 @@ function Get-RepoPriorityScore {
 
     # Important fields (medium priority)
     $hasRepoInfo = Get-Member -inputobject $action -name "repoInfo" -Membertype Properties
-    if (!$hasRepoInfo -or ($null -eq $action.repoInfo.updated_at)) {
+    if (!$getMoreInfoRuns) {
+        # Nothing refreshes repoInfo
+    }
+    elseif (!$hasRepoInfo -or ($null -eq $action.repoInfo.updated_at)) {
         $score += 50
     }
     elseif ($action.repoInfo) {
@@ -3958,15 +4644,17 @@ function Get-RepoPriorityScore {
     }
 
     $hasRepoSize = Get-Member -inputobject $action -name "repoSize" -Membertype Properties
-    if (!$hasRepoSize) {
+    if (!$hasRepoSize -and $getInfoRuns) {
         $score += 40
     }
 
-    $score += Get-DependentsRefreshPriority -action $action
+    if ($getInfoRuns) {
+        $score += Get-DependentsRefreshPriority -action $action
+    }
 
     # Stale data checks (lower priority)
     $hasFundingInfo = Get-Member -inputobject $action -name "fundingInfo" -Membertype Properties
-    if ($hasFundingInfo -and $action.fundingInfo.lastChecked) {
+    if ($getMoreInfoRuns -and $getInfoRuns -and $hasFundingInfo -and $action.fundingInfo.lastChecked) {
         $daysSinceLastCheck = ((Get-Date) - $action.fundingInfo.lastChecked).Days
         if ($daysSinceLastCheck -gt 30) {
             $score += 10
@@ -3975,7 +4663,7 @@ function Get-RepoPriorityScore {
 
     $hasTagInfoCheckedAt = Get-Member -inputobject $action -name "tagInfoCheckedAt" -Membertype Properties
     $hasTagInfo = Get-Member -inputobject $action -name "tagInfo" -Membertype Properties
-    if ($hasTagInfo -and $action.tagInfo) {
+    if ($getMoreInfoRuns -and $hasTagInfo -and $action.tagInfo) {
         if (!$hasTagInfoCheckedAt -or !$action.tagInfoCheckedAt) {
             $score += 15
         } else {
@@ -3988,7 +4676,7 @@ function Get-RepoPriorityScore {
 
     $hasReleaseInfoCheckedAt = Get-Member -inputobject $action -name "releaseInfoCheckedAt" -Membertype Properties
     $hasReleaseInfo = Get-Member -inputobject $action -name "releaseInfo" -Membertype Properties
-    if ($hasReleaseInfo -and $action.releaseInfo) {
+    if ($getMoreInfoRuns -and $hasReleaseInfo -and $action.releaseInfo) {
         if (!$hasReleaseInfoCheckedAt -or !$action.releaseInfoCheckedAt) {
             $score += 15
         } else {
@@ -4006,7 +4694,10 @@ function Get-RepoPriorityScore {
     # new repos get collected) or the last check is stale/unparsable.
     $hasImmutableReleasePolicy = Get-Member -inputobject $action -name "immutableReleasePolicy" -Membertype Properties
     $hasImmutableReleasePolicyCheckedAt = Get-Member -inputobject $action -name "immutableReleasePolicyCheckedAt" -Membertype Properties
-    if (!$hasImmutableReleasePolicy -or !$hasImmutableReleasePolicyCheckedAt -or ($null -eq $action.immutableReleasePolicyCheckedAt)) {
+    if (!$getInfoRuns) {
+        # Nothing refreshes the policy
+    }
+    elseif (!$hasImmutableReleasePolicy -or !$hasImmutableReleasePolicyCheckedAt -or ($null -eq $action.immutableReleasePolicyCheckedAt)) {
         $score += 20
     }
     else {
@@ -4023,7 +4714,7 @@ function Get-RepoPriorityScore {
     # data does not go stale forever after the first successful fetch. Scored whenever
     # the field is missing entirely (so new repos get collected) or the last check is
     # stale/unparsable.
-    if (Test-ImmutableReleasesNeedsRefresh -action $action) {
+    if ($getMoreInfoRuns -and (Test-ImmutableReleasesNeedsRefresh -action $action)) {
         $score += 20
     }
 
@@ -4034,16 +4725,12 @@ function Get-RepoPriorityScore {
     # initial pass) or the last check is stale/unparsable. This only controls how often
     # we re-scan the upstream releases list for newly-published/removed releases - it
     # never rewrites an already-recorded observation (see Merge-ImmutableReleaseObservations).
-    $hasImmutableReleaseObservationsCheckedAt = Get-Member -inputobject $action -name "immutableReleaseObservationsCheckedAt" -Membertype Properties
-    if (!$hasImmutableReleaseObservationsCheckedAt -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
-        $score += 15
+    # Coverage with "unknown" releases is due sooner, see the helper.
+    if (!$getMoreInfoRuns -or !$getInfoRuns) {
+        # A failed check is not stored, so without an upstream this would never be done
     }
-    else {
-        try {
-            $daysSinceCheck = ((Get-Date) - [datetime]$action.immutableReleaseObservationsCheckedAt).TotalDays
-            if ($daysSinceCheck -gt 30) { $score += 15 }
-        }
-        catch { $score += 15 }
+    elseif (Test-ImmutableReleaseObservationsNeedsRefresh -action $action) {
+        $score += 15
     }
 
     # Missing immutableReleaseCoverage (issue #266) despite already having
@@ -4067,7 +4754,7 @@ function Get-RepoPriorityScore {
     # non-null here would leave that repo unscored and therefore never
     # selected to receive that backfill at all.
     $hasImmutableReleaseObservationsForCoverageGap = Get-Member -inputobject $action -name "immutableReleaseObservations" -Membertype Properties
-    if ($hasImmutableReleaseObservationsForCoverageGap) {
+    if ($getInfoRuns -and $hasImmutableReleaseObservationsForCoverageGap) {
         $hasImmutableReleaseCoverageForGap = Get-Member -inputobject $action -name "immutableReleaseCoverage" -Membertype Properties
         if (!$hasImmutableReleaseCoverageForGap -or ($null -eq $action.immutableReleaseCoverage)) {
             $score += 15
@@ -4085,8 +4772,9 @@ function Get-RepoPriorityScore {
     # composing it needs no API call at all once selected.
     $hasImmutableReleasePolicyForSummaryGap = Get-Member -inputobject $action -name "immutableReleasePolicy" -Membertype Properties
     $hasImmutableReleaseCoverageForSummaryGap = Get-Member -inputobject $action -name "immutableReleaseCoverage" -Membertype Properties
-    if (($hasImmutableReleasePolicyForSummaryGap -and ($null -ne $action.immutableReleasePolicy)) -or
-        ($hasImmutableReleaseCoverageForSummaryGap -and ($null -ne $action.immutableReleaseCoverage))) {
+    if ($getInfoRuns -and
+        (($hasImmutableReleasePolicyForSummaryGap -and ($null -ne $action.immutableReleasePolicy)) -or
+        ($hasImmutableReleaseCoverageForSummaryGap -and ($null -ne $action.immutableReleaseCoverage)))) {
         $hasImmutableReleaseSummaryForGap = Get-Member -inputobject $action -name "immutableReleaseSummary" -Membertype Properties
         if (!$hasImmutableReleaseSummaryForGap -or ($null -eq $action.immutableReleaseSummary)) {
             $score += 15
@@ -4101,7 +4789,7 @@ function Get-RepoPriorityScore {
     # needsContainerScan gate - non-Dockerfile actions are never container-scanned and must
     # not be scored. Uses ConvertTo-SafeUtcDateTime + TotalDays and the same 7-day threshold
     # as GetMoreInfo so the timezone/off-by-one bug fixed in #258/#260 is not reintroduced.
-    if ($hasActionType -and $action.actionType -and $action.actionType.actionDockerType -eq "Dockerfile") {
+    if ($getMoreInfoRuns -and $hasActionType -and $action.actionType -and $action.actionType.actionDockerType -eq "Dockerfile") {
         $hasContainerScan = Get-Member -inputobject $action.actionType -name "containerScan" -Membertype Properties
         if (!$hasContainerScan -or ($null -eq $action.actionType.containerScan)) {
             $score += 25
@@ -4746,7 +5434,11 @@ function Write-ChunkSummary {
 function GetForkedActionRepos {
     Param (
         $actions,
-        $access_token
+        $access_token,
+        # Normally takes about 4 minutes, up to 30 when the rate limits are hit
+        [double] $maxLookupMinutes = 15,
+        # Do not look up the repo of actions without a RepoUrl; those actions stay without a name
+        [switch] $skipRepoLookups
     )
     # if file exists, read it
     $status = $null
@@ -4805,14 +5497,34 @@ function GetForkedActionRepos {
 
         # prep the actions file so that we only have to split the RepoUrl once
         $counter = 0
-        foreach ($actionStatus in $actions){
+
+        # Actions without a RepoUrl each need a live API call below. Log progress and cap the time
+        # spent, so that slow lookups cannot use up the job before the real work starts. The
+        # order is random because nothing about a lookup is stored: with a fixed order, the same
+        # actions at the end of the list would be skipped every time the limit is reached.
+        $loopTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastProgressLog = [TimeSpan]::Zero
+        $processedCount = 0
+        $lookupCount = 0
+        $skippedLookupCount = 0
+        $lookupDeadline = [DateTime]::UtcNow.AddMinutes($maxLookupMinutes)
+        if ($skipRepoLookups) {
+            Write-Host "Not looking up the repo of actions without a RepoUrl in this run"
+        }
+        foreach ($actionStatus in ($actions | Get-Random -Shuffle)){
+            if (($loopTimer.Elapsed - $lastProgressLog).TotalSeconds -ge 30) {
+                $lastProgressLog = $loopTimer.Elapsed
+                Write-Host "Progress: [$processedCount/$($actions.Count)] actions, [$lookupCount] repo lookups, [$($derivedRepoUrlActions.Count)] derived, elapsed [$($loopTimer.Elapsed.ToString('hh\:mm\:ss'))]"
+            }
+            $processedCount++
+
             # Support both RepoUrl (marketplace data) and repoUrl (internal data)
             $repoUrlValue = if ($null -ne $actionStatus.RepoUrl -and $actionStatus.RepoUrl -ne "") { $actionStatus.RepoUrl }
                             elseif ($null -ne $actionStatus.repoUrl -and $actionStatus.repoUrl -ne "") { $actionStatus.repoUrl }
                             else { $null }
 
             # If RepoUrl is missing but we have a marketplace Url, try to derive the repo from Url + Publisher
-            if ($null -eq $repoUrlValue) {
+            if ($null -eq $repoUrlValue -and -not $skipRepoLookups) {
                 $marketplaceUrl = $null
                 if ($null -ne $actionStatus.Url -and $actionStatus.Url -ne "") {
                     $marketplaceUrl = $actionStatus.Url
@@ -4838,10 +5550,24 @@ function GetForkedActionRepos {
                             }
                         }
 
-                        if (-not [string]::IsNullOrWhiteSpace($slug)) {
+                        if (-not [string]::IsNullOrWhiteSpace($slug) -and ($global:RateLimitExceeded -or [DateTime]::UtcNow -ge $lookupDeadline)) {
+                            if ($skippedLookupCount -eq 0) {
+                                $reason = if ($global:RateLimitExceeded) { "the rate limit is exceeded" } else { "the [$maxLookupMinutes] minute limit is reached" }
+                                Write-Warning "Skipping the remaining repo lookups at action [$processedCount/$($actions.Count)]: $reason"
+                            }
+                            $skippedLookupCount++
+                        }
+                        elseif (-not [string]::IsNullOrWhiteSpace($slug)) {
+                            $lookupCount++
                             $candidateRepo = "$publisher/$slug"
                             $contextInfo = "Checking derived repoUrl [$candidateRepo] for marketplace action [$marketplaceUrl]"
-                            $repoCheck = ApiCall -method GET -url "repos/$candidateRepo" -body $null -expected $null -currentResultCount 0 -backOff 5 -maxResultCount 0 -hideFailedCall $true -returnErrorInfo $true -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $true
+                            $script:ApiCallDeadline = $lookupDeadline
+                            try {
+                                $repoCheck = ApiCall -method GET -url "repos/$candidateRepo" -body $null -expected $null -currentResultCount 0 -backOff 5 -maxResultCount 0 -hideFailedCall $true -returnErrorInfo $true -access_token $access_token -contextInfo $contextInfo -waitForRateLimit $true
+                            }
+                            finally {
+                                $script:ApiCallDeadline = $null
+                            }
 
                             # When returnErrorInfo is enabled, ApiCall returns a hashtable with Error=$true on failures
                             $isErrorResult = ($repoCheck -is [hashtable] -and $repoCheck.ContainsKey('Error') -and $repoCheck.Error)
@@ -4889,6 +5615,7 @@ function GetForkedActionRepos {
             $counter++
         }
         Write-Host "Updated [$($counter)] actions with split RepoUrl"
+        Write-Host "Did [$lookupCount] repo lookups in [$($loopTimer.Elapsed.ToString('hh\:mm\:ss'))], skipped [$skippedLookupCount]"
 
         # Log summary of actions where we successfully derived a RepoUrl from the marketplace Url
         if ($derivedRepoUrlActions.Count -gt 0) {
@@ -5011,7 +5738,16 @@ function Get-TokenFromApp {
     }
 
     $tokenInfo = Get-GitHubAppInstallationToken -AppId $appId -AppPrivateKey $pemKey -InstallationId $installationId -Organization $targetAccountLogin
-    
+
+    if ($tokenInfo.token -and $tokenInfo.expiresAt) {
+        $global:GitHubAppTokens[$tokenInfo.token] = @{
+            Token = $tokenInfo.token
+            ExpiresAt = ([DateTimeOffset]$tokenInfo.expiresAt).UtcDateTime
+            Organization = $targetAccountLogin
+            ReplacedBy = $null
+        }
+    }
+
     if ($returnFullInfo) {
         return $tokenInfo
     }
@@ -5053,15 +5789,16 @@ function Get-RepositoryDefaultBranchCommit {
             # First get the repository info to find the default branch (this same call also
             # proves existence and returns pushed_at, so no separate exists check is needed)
             $repoUrl = "repos/$owner/$repo"
-            $repoInfo = ApiCall -method GET -url $repoUrl -access_token $access_token -hideFailedCall $true
+            $repoInfo = ApiCall -method GET -url $repoUrl -access_token $access_token -hideFailedCall $true -returnErrorInfo $true
 
-            if ($null -eq $repoInfo -or $repoInfo -eq $false) {
+            # No answer (a rate limit) or another error does not mean that the repo is gone
+            if ($null -eq $repoInfo -or $repoInfo -eq $false -or ($repoInfo -is [hashtable] -and $repoInfo.Error)) {
                 return @{
                     success = $false
                     sha = $null
                     branch = $null
                     pushed_at = $null
-                    error = "Repository not found"
+                    error = if (Test-UpstreamNotFoundResponse -response $repoInfo) { "Repository not found" } else { "Repository lookup failed: $($repoInfo.Message)" }
                 }
             }
 
@@ -5692,6 +6429,10 @@ function SyncMirrorWithUpstream {
         Write-Debug "Disabling GitHub Actions for [$owner/$repo] before push"
         $disableResult = Disable-GitHubActions -owner $owner -repo $repo -access_token $access_token
         if (-not $disableResult) {
+            if ($isEmptyRepo) {
+                # The first push would start the upstream workflows in our organization
+                throw "Could not disable GitHub Actions for the empty mirror, so nothing is pushed to it"
+            }
             Write-Warning "Could not disable GitHub Actions for [$owner/$repo], continuing with push anyway"
         }
         
@@ -6030,7 +6771,9 @@ function Select-ForksToProcess {
     Param (
         $existingForks,
         [int] $numberOfRepos = 300,
-        [int] $coolOffHoursForFailedSync = 24
+        [int] $coolOffHoursForFailedSync = 24,
+        # Creating a mirror takes about 30 seconds and 5 API calls, so leave room for the normal syncs
+        [int] $maxRequestedMirrors = 40
     )
 
     $now = [DateTime]::UtcNow
@@ -6050,8 +6793,8 @@ function Select-ForksToProcess {
     # Use generic List for better performance and type safety with large datasets
     $eligibleForks = [System.Collections.Generic.List[PSObject]]::new()
     foreach ($fork in $existingForks) {
-        # Must have a mirror
-        if ($fork.mirrorFound -ne $true) {
+        # Must have a mirror, or be waiting for one
+        if ($fork.mirrorFound -ne $true -and $null -eq $fork.mirrorRequestedAt) {
             $filteredNoMirror++
             continue
         }
@@ -6185,6 +6928,24 @@ function Select-ForksToProcess {
     # Final sorted list: forks without penalty first, then forks with penalty
     $sortedForks = $forksNoPenalty + $forksWithPenalty
     
+    # Limit the requested mirrors and spread them over the list, so every chunk gets a part of them
+    $requestedForks = @($sortedForks | Where-Object { $null -ne $_.mirrorRequestedAt } | Select-Object -First ([Math]::Min($maxRequestedMirrors, $numberOfRepos)))
+    if ($requestedForks.Count -gt 0) {
+        $otherForks = @($sortedForks | Where-Object { $null -eq $_.mirrorRequestedAt } | Select-Object -First ($numberOfRepos - $requestedForks.Count))
+        $total = $requestedForks.Count + $otherForks.Count
+        $requestedIndex = 0
+        $otherIndex = 0
+        $sortedForks = @(for ($position = 0; $position -lt $total; $position++) {
+            if ($requestedIndex * $total -le $position * $requestedForks.Count -and $requestedIndex -lt $requestedForks.Count) {
+                $requestedForks[$requestedIndex++]
+            }
+            else {
+                $otherForks[$otherIndex++]
+            }
+        })
+        Write-Message -message "Requested mirrors to create or check: [$(DisplayIntWithDots $requestedForks.Count)] (limit: [$(DisplayIntWithDots $maxRequestedMirrors)])" -logToSummary $true
+    }
+
     $actualSelectCount = [Math]::Min($numberOfRepos, $sortedForks.Count)
     $selectedForks = $sortedForks | Select-Object -First $actualSelectCount
     
@@ -6229,8 +6990,8 @@ function Split-ForksIntoChunks {
     
     Write-Message -message "Splitting forks into [$(DisplayIntWithDots $numberOfChunks)] chunks for parallel processing" -logToSummary $true
     
-    # Filter to only forks that should be processed (mirrorFound = true)
-    $forksToProcess = $existingForks | Where-Object { $_.mirrorFound -eq $true }
+    # Filter to only forks that should be processed (mirrorFound = true, or waiting for a mirror)
+    $forksToProcess = @($existingForks | Where-Object { $_.mirrorFound -eq $true -or $null -ne $_.mirrorRequestedAt })
     
     if ($forksToProcess.Count -eq 0) {
         Write-Message -message "No forks to process (all have mirrorFound = false)" -logToSummary $true
@@ -6577,92 +7338,557 @@ function Show-ConsolidatedChunkSummary {
     }
 }
 
+# Fields of the status records that hold one measurement. Their values only make sense together, so
+# they are never merged field by field.
+$script:statusMeasurementFields = @('containerScan', 'vulnerabilityStatus', 'dependents', 'dependentsRetry', 'immutableReleaseCoverage', 'fundingInfo', 'immutableReleases', 'actionDefinitionRetry', 'exampleImplementation')
+
+# Fields that come from one response or check, per parent object ('' is the record itself). When one
+# of them changes, all are saved.
+$script:statusFieldGroups = @{
+    ''         = @(
+        @('immutableReleasePolicy', 'immutableReleasePolicyReason', 'immutableReleasePolicySource', 'immutableReleasePolicyCheckedAt', 'immutableReleasePolicyChangedAt'),
+        @('immutableReleases', 'immutableReleasesCheckedAt'),
+        @('ossf', 'ossfScore', 'ossfDateLastUpdate'),
+        @('aiDescription', 'aiDescriptionGeneratedAt', 'aiDescriptionModel', 'aiDescriptionFailedAt')
+    )
+    repoInfo   = @(
+        @('archived', 'disabled', 'updated_at', 'etag'),
+        @('latest_tag_name', 'latest_tag_at')
+    )
+    actionType = @(
+        @('actionType', 'fileFound', 'actionDockerType', 'nodeVersion', 'dockerImageReference', 'repoUpdatedAt', 'actionTypeLastUpdated'),
+        @('dockerBaseImage', 'dockerfileHasCustomCode')
+    )
+}
+
+# Lists that are only valid together with the ETag of the response they came from
+$script:statusListEtags = [ordered]@{ tagInfo = 'tagInfoEtag'; releaseInfo = 'releaseInfoEtag' }
+
+function Read-StatusRecords {
+    Param (
+        [string] $filePath
+    )
+
+    $jsonContent = (Get-Content $filePath -Raw) -replace '^\uFEFF', ''  # Remove UTF-8 BOM
+    return , @($jsonContent | ConvertFrom-Json)
+}
+
+function Test-StatusValueEqual {
+    Param (
+        $first,
+        $second
+    )
+
+    if ($first -is [DateTime] -and $second -is [DateTime]) {
+        return $first.ToUniversalTime() -eq $second.ToUniversalTime()
+    }
+    return (ConvertTo-Json -InputObject $first -Depth 20 -Compress) -ceq (ConvertTo-Json -InputObject $second -Depth 20 -Compress)
+}
+
 <#
     .SYNOPSIS
-    Merges partial status updates from multiple chunks into the main status file.
-    
+    Completes the changes of a record or nested object with the other fields of the same response.
+#>
+function Join-StatusFieldGroup {
+    Param (
+        $updated,
+        [object[]] $changes,
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
+    )
+
+    if ($parentPath.Count -gt 1) {
+        return $changes
+    }
+
+    $depth = $parentPath.Count
+    foreach ($group in $script:statusFieldGroups["$parentPath"]) {
+        if (@($changes | Where-Object { $_.path[$depth] -in $group }).Count -eq 0) {
+            continue
+        }
+
+        $changes = @($changes | Where-Object { $_.path[$depth] -notin $group })
+        foreach ($fieldName in $group) {
+            $path = @($parentPath) + $fieldName
+            if ($null -eq $updated.PSObject.Properties[$fieldName]) {
+                $changes += [PSCustomObject]@{ path = $path; removed = $true; fromGroup = $true; knownParents = $knownParents }
+            }
+            else {
+                $changes += [PSCustomObject]@{ path = $path; value = $updated.$fieldName; knownParents = $knownParents }
+            }
+        }
+    }
+    return $changes
+}
+
+<#
+    .SYNOPSIS
+    Lists the fields that differ between two versions of the same status record.
+
     .DESCRIPTION
-    Takes the current full status.json and applies updates from all partial status files.
-    Updates are merged by name - if a fork exists in a partial update, its data is merged into the main status.
-    
+    Nested objects (repoInfo, actionType, ...) are compared field by field, so two workflows that
+    change different fields of the same object do not overwrite each other. Arrays count as one value,
+    and so do measurements such as a container scan: their fields only make sense together.
+    Returns objects with a path (array of property names), either a value or removed = $true, and
+    knownParents: how many of the parent objects in that path already existed in the baseline.
+#>
+function Get-StatusFieldChanges {
+    Param (
+        $baseline,
+        $updated,
+        [string[]] $parentPath = @(),
+        [int] $knownParents = 0
+    )
+
+    foreach ($property in $updated.PSObject.Properties) {
+        $path = @($parentPath) + $property.Name
+        $baselineProperty = $baseline.PSObject.Properties[$property.Name]
+        $isObject = $property.Value -is [System.Management.Automation.PSCustomObject] -and $property.Name -notin $script:statusMeasurementFields
+
+        if ($isObject -and $baselineProperty.Value -is [System.Management.Automation.PSCustomObject]) {
+            $nestedChanges = @(Get-StatusFieldChanges -baseline $baselineProperty.Value -updated $property.Value -parentPath $path -knownParents ($knownParents + 1))
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents ($knownParents + 1)
+        }
+        elseif ($isObject -and $null -eq $baselineProperty.Value -and @($property.Value.PSObject.Properties).Count -gt 0) {
+            # A new object: list its fields, so it does not replace what another run put there
+            $nestedChanges = @(Get-StatusFieldChanges -baseline ([PSCustomObject]@{}) -updated $property.Value -parentPath $path -knownParents $knownParents)
+            Join-StatusFieldGroup -updated $property.Value -changes $nestedChanges -parentPath $path -knownParents $knownParents
+        }
+        elseif ($null -ne $baselineProperty -and (Test-StatusValueEqual -first $baselineProperty.Value -second $property.Value)) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            # An append-only history: save only the new entries, so entries from other runs stay
+            $knownEntries = @($baselineProperty.Value | Where-Object { $null -ne $_ } | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+            $appended = @($property.Value | Where-Object { (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+            [PSCustomObject]@{ path = $path; appended = $appended; knownParents = $knownParents }
+        }
+        else {
+            [PSCustomObject]@{ path = $path; value = $property.Value; isNew = $null -eq $baselineProperty; knownParents = $knownParents; replacesObject = $baselineProperty.Value -is [System.Management.Automation.PSCustomObject] }
+        }
+    }
+
+    foreach ($property in $baseline.PSObject.Properties) {
+        if ($null -eq $updated.PSObject.Properties[$property.Name]) {
+            [PSCustomObject]@{ path = @($parentPath) + $property.Name; removed = $true; oldValue = $property.Value; knownParents = $knownParents }
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
+    Keeps the tag and release lists together with their ETag in the changes of a record.
+
+    .DESCRIPTION
+    A list with the ETag of another response would never be corrected: GitHub keeps answering that
+    nothing changed. So when one of the two changed, both are saved. A failed fetch leaves an empty
+    list without a new ETag. That result is dropped, unless there was no list at all yet.
+#>
+function Join-StatusListEtags {
+    Param (
+        $baseline,
+        $updated,
+        [object[]] $changes
+    )
+
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        $pairChanges = @($changes | Where-Object { $_.path[0] -in @($listName, $etagName) })
+        if ($pairChanges.Count -eq 0) {
+            continue
+        }
+        $changes = @($changes | Where-Object { $_.path[0] -notin @($listName, $etagName) })
+
+        $isEmpty = @($updated.$listName | Where-Object { $null -ne $_ }).Count -eq 0
+        $hasNewEtag = $null -ne $updated.$etagName -and $updated.$etagName -cne $baseline.$etagName
+        if ($isEmpty -and -not $hasNewEtag) {
+            if ($null -eq $baseline.$listName) {
+                $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; isNew = $true; knownParents = 0 }
+            }
+            continue
+        }
+
+        $changes += [PSCustomObject]@{ path = @($listName); value = $updated.$listName; knownParents = 0 }
+        $changes += [PSCustomObject]@{ path = @($etagName); value = $updated.$etagName; knownParents = 0 }
+    }
+    return $changes
+}
+
+<#
+    .SYNOPSIS
+    Saves only what a processing job changed in the status data.
+
+    .DESCRIPTION
+    A processing job can run for hours while other workflows save their own changes. Handing over its
+    whole copy would undo those changes and bring back records that were deleted in the meantime, so
+    this compares the result with the version the job started with and saves only the differences.
+    Merge-PartialStatusUpdates applies them to the then current status.
+
+    Records that are missing from the updated file are not treated as deleted.
+
+    .PARAMETER baselineFile
+    The status file as the job downloaded it, before any processing
+
+    .PARAMETER updatedFile
+    The processed records: the full status file, or only the records of one chunk
+
+    .PARAMETER outputFile
+    The file to write the changes to
+
+    .EXAMPLE
+    Save-StatusChanges -baselineFile "status-baseline.json" -updatedFile "status.json" -outputFile "status-changes.json"
+#>
+function Save-StatusChanges {
+    Param (
+        [string] $baselineFile,
+        [string] $updatedFile,
+        [string] $outputFile
+    )
+
+    if (-not (Test-Path $updatedFile)) {
+        Write-Warning "No processed status found in [$updatedFile], so there are no changes to save"
+        return
+    }
+
+    # The processing scripts rewrite old date formats when they load the file. Do the same here, so
+    # those dates do not count as changes.
+    $baselineByName = @{}
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $baselineFile))) {
+        if (-not [string]::IsNullOrEmpty($record.name)) {
+            $baselineByName[$record.name] = $record
+        }
+    }
+
+    $changedRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($record in (Normalize-ActionDates -actions (Read-StatusRecords -filePath $updatedFile))) {
+        if ([string]::IsNullOrEmpty($record.name)) {
+            continue
+        }
+
+        $baseline = $baselineByName[$record.name]
+        if ($null -eq $baseline) {
+            $changedRecords.Add([PSCustomObject]@{ name = $record.name; newRecord = $record })
+        }
+        elseif (-not (Test-StatusValueEqual -first $baseline -second $record)) {
+            $changes = @(Get-StatusFieldChanges -baseline $baseline -updated $record)
+            $changes = @(Join-StatusFieldGroup -updated $record -changes $changes)
+            $changes = @(Join-StatusListEtags -baseline $baseline -updated $record -changes $changes)
+            if ($changes.Count -gt 0) {
+                $changedRecords.Add([PSCustomObject]@{ name = $record.name; changes = $changes; baselineFields = @($baseline.PSObject.Properties.Name) })
+            }
+        }
+    }
+
+    $json = ConvertTo-Json -InputObject $changedRecords.ToArray() -Depth 20
+    $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outputFile)
+    [System.IO.File]::WriteAllText($outputPath, $json, [System.Text.Encoding]::UTF8)
+    Write-Message -message "Saved the changes of [$(DisplayIntWithDots $changedRecords.Count)] records" -logToSummary $true
+}
+
+<#
+    .SYNOPSIS
+    Clears the results of a Dockerfile when the action does not use one (anymore).
+#>
+function Clear-StaleDockerfileResults {
+    Param (
+        $action
+    )
+
+    Clear-StaleContainerScan -action $action | Out-Null
+    if ($null -eq $action.actionType -or $action.actionType.actionDockerType -eq 'Dockerfile') {
+        return
+    }
+
+    # Same values as repoInfo.ps1 saves for an action that uses a remote image
+    foreach ($fieldName in @('dockerBaseImage', 'dockerfileHasCustomCode')) {
+        if ($null -ne $action.actionType.$fieldName) {
+            $action.actionType.$fieldName = $null
+        }
+    }
+}
+
+function Add-ReleaseObservations {
+    Param (
+        $record,
+        $observations
+    )
+
+    $current = @($record.immutableReleaseObservations | Where-Object { $null -ne $_ })
+    $knownEntries = @($current | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 20 -Compress })
+    $appended = @($observations | Where-Object { $null -ne $_ -and (ConvertTo-Json -InputObject $_ -Depth 20 -Compress) -cnotin $knownEntries })
+    $record | Add-Member -Name immutableReleaseObservations -Value @($current + $appended) -MemberType NoteProperty -Force
+}
+
+<#
+    .SYNOPSIS
+    Recalculates the release coverage and summary, which can depend on results of several runs.
+#>
+function Update-ReleaseCoverageFields {
+    Param (
+        $record
+    )
+
+    if ($null -ne $record.immutableReleaseObservations) {
+        $coverage = Get-ImmutableReleaseCoverage -observations $record.immutableReleaseObservations
+        # The summary text contains all counts
+        if ($record.immutableReleaseCoverage.summary -cne $coverage.summary -or $record.immutableReleaseCoverage.latestReleaseImmutable -cne $coverage.latestReleaseImmutable) {
+            $record | Add-Member -Name immutableReleaseCoverage -Value ([PSCustomObject]$coverage) -MemberType NoteProperty -Force
+        }
+    }
+
+    if ($null -ne $record.immutableReleasePolicy -or $null -ne $record.immutableReleaseCoverage) {
+        $summary = Get-ImmutableReleaseSummary -policyStatus $record.immutableReleasePolicy -coverage $record.immutableReleaseCoverage
+        if ($record.immutableReleaseSummary -cne $summary) {
+            $record | Add-Member -Name immutableReleaseSummary -Value $summary -MemberType NoteProperty -Force
+        }
+    }
+}
+
+function Set-StatusFieldChange {
+    Param (
+        $record,
+        $change
+    )
+
+    $path = @($change.path)
+    if ($null -ne $change.appended) {
+        Add-ReleaseObservations -record $record -observations $change.appended
+        return
+    }
+
+    $target = $record
+    for ($depth = 0; $depth -lt $path.Count - 1; $depth++) {
+        $name = $path[$depth]
+        $property = $target.PSObject.Properties[$name]
+        if ($null -eq $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) {
+            # Another run removed the object that this change belongs to, so the change is outdated
+            if ($change.removed -or $depth -lt $change.knownParents) {
+                return
+            }
+            $target | Add-Member -Name $name -Value ([PSCustomObject]@{}) -MemberType NoteProperty -Force
+            $property = $target.PSObject.Properties[$name]
+        }
+        $target = $property.Value
+    }
+
+    if ($change.removed) {
+        # Keep a value that another run saved after this run started, unless it belongs to a response
+        # that this run replaces
+        $property = $target.PSObject.Properties[$path[-1]]
+        if ($null -ne $property -and ($change.fromGroup -or (Test-StatusValueEqual -first $property.Value -second $change.oldValue))) {
+            $target.PSObject.Properties.Remove($path[-1])
+        }
+    }
+    elseif ($change.isNew -and @($change.value | Where-Object { $null -ne $_ }).Count -eq 0 -and $null -ne $target.PSObject.Properties[$path[-1]]) {
+        # This run only added an empty field, which must not clear a value from another run
+        return
+    }
+    elseif ($change.replacesObject -and $null -eq $target.($path[-1])) {
+        # Another run removed the object that this run updated, so the update is outdated
+        return
+    }
+    else {
+        $target | Add-Member -Name $path[-1] -Value $change.value -MemberType NoteProperty -Force
+    }
+}
+
+function Add-MissingStatusFields {
+    Param (
+        $target,
+        $source,
+        [string] $parentName = ''
+    )
+
+    # Fields of one response have to come from the same run
+    $skippedFields = @()
+    foreach ($group in $script:statusFieldGroups[$parentName]) {
+        if (@($group | Where-Object { $null -ne $target.$_ }).Count -gt 0) {
+            $skippedFields += $group
+        }
+    }
+
+    # And so do a list and its ETag
+    foreach ($listName in $script:statusListEtags.Keys) {
+        $etagName = $script:statusListEtags[$listName]
+        if ($null -ne $target.$etagName) {
+            $skippedFields += $listName, $etagName
+        }
+        elseif ($null -ne $source.$etagName) {
+            $target | Add-Member -Name $listName -Value $source.$listName -MemberType NoteProperty -Force
+            $target | Add-Member -Name $etagName -Value $source.$etagName -MemberType NoteProperty -Force
+        }
+    }
+
+    foreach ($property in $source.PSObject.Properties) {
+        $existingValue = $target.($property.Name)
+        if ($property.Name -in $skippedFields) {
+            continue
+        }
+        elseif ($property.Name -eq 'immutableReleaseObservations' -and $null -ne $property.Value) {
+            Add-ReleaseObservations -record $target -observations $property.Value
+        }
+        elseif ($null -eq $existingValue) {
+            $target | Add-Member -Name $property.Name -Value $property.Value -MemberType NoteProperty -Force
+        }
+        elseif ($property.Name -notin $script:statusMeasurementFields -and $existingValue -is [System.Management.Automation.PSCustomObject] -and $property.Value -is [System.Management.Automation.PSCustomObject]) {
+            Add-MissingStatusFields -target $existingValue -source $property.Value -parentName $property.Name
+        }
+    }
+}
+
+<#
+    .SYNOPSIS
+    Applies the changes of one or more processing jobs to the current status.
+
+    .DESCRIPTION
+    Takes the current full status and the files written by Save-StatusChanges. Only the changed fields
+    are written. Changes for records that were deleted in the meantime are skipped, so a deleted record
+    does not come back. The same goes for a record that was deleted and then added again: a new record
+    starts almost empty, so it is recognized by missing fields that the old one had.
+
     .PARAMETER currentStatus
     The current full status array from status.json
-    
+
     .PARAMETER partialStatusFiles
-    Array of file paths to partial status files from each chunk
-    
+    Array of file paths to the changes from each job or chunk
+
+    .PARAMETER addNewRecords
+    Also add records that did not exist when the job started
+
+    .PARAMETER savedCount
+    Receives the number of records that were updated or added
+
     .EXAMPLE
-    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-partial-0.json", "status-partial-1.json")
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $status -partialStatusFiles @("status-changes-0.json", "status-changes-1.json")
 #>
 function Merge-PartialStatusUpdates {
     Param (
         $currentStatus,
-        [string[]] $partialStatusFiles
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords,
+        [ref] $savedCount
     )
-    
-    Write-Message -message "Merging partial status updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks" -logToSummary $true
-    
-    # Create a hashtable for fast lookup by name
+
+    Write-Message -message "Merging status changes from [$(DisplayIntWithDots $partialStatusFiles.Count)] files" -logToSummary $true
+
+    $mergedStatus = [System.Collections.Generic.List[object]]::new()
     $statusByName = @{}
     foreach ($item in $currentStatus) {
-        $statusByName[$item.name] = $item
+        $mergedStatus.Add($item)
+        if (-not [string]::IsNullOrEmpty($item.name)) {
+            $statusByName[$item.name] = $item
+        }
     }
-    
-    $totalUpdates = 0
-    
+
+    $updatedCount = 0
+    $addedCount = 0
+    $deletedCount = 0
+    $notAddedCount = 0
+
     foreach ($partialFile in $partialStatusFiles) {
         if (-not (Test-Path $partialFile)) {
-            Write-Warning "Partial status file not found: [$partialFile]"
+            Write-Warning "Status changes file not found: [$partialFile]"
             continue
         }
-        
-        Write-Host "Processing partial status file: [$partialFile]"
-        
+
+        Write-Host "Processing status changes file: [$partialFile]"
+
         try {
-            $jsonContent = Get-Content $partialFile -Raw
-            $jsonContent = $jsonContent -replace '^\uFEFF', ''  # Remove UTF-8 BOM
-            $partialStatus = $jsonContent | ConvertFrom-Json
-            
-            if ($null -eq $partialStatus -or $partialStatus.Count -eq 0) {
-                Write-Host "  No updates in this chunk"
-                continue
-            }
-            
-            Write-Host "  Found [$($partialStatus.Count)] updates in this chunk"
-            
-            # Merge each updated fork from the partial status into the current status
-            foreach ($updatedFork in $partialStatus) {
-                if ($statusByName.ContainsKey($updatedFork.name)) {
-                    # Update existing entry by copying properties from the updated fork
-                    $existing = $statusByName[$updatedFork.name]
-                    
-                    $updatedFork.PSObject.Properties | ForEach-Object {
-                        $propName = $_.Name
-                        $propValue = $_.Value
-                        
-                        if (Get-Member -InputObject $existing -Name $propName -MemberType Properties) {
-                            $existing.$propName = $propValue
-                        } else {
-                            $existing | Add-Member -Name $propName -Value $propValue -MemberType NoteProperty -Force
-                        }
+            foreach ($changedRecord in (Read-StatusRecords -filePath $partialFile)) {
+                $existing = $statusByName[$changedRecord.name]
+                $before = ConvertTo-Json -InputObject $existing -Depth 20 -Compress
+
+                if ($null -ne $changedRecord.newRecord) {
+                    if ($null -ne $existing) {
+                        # Another run added it as well: only fill in what that run did not know
+                        Add-MissingStatusFields -target $existing -source $changedRecord.newRecord
+                        Update-ReleaseCoverageFields -record $existing
+                        Clear-StaleDockerfileResults -action $existing
                     }
-                    
-                    $totalUpdates++
-                } else {
-                    Write-Warning "Fork [$($updatedFork.name)] from partial status not found in current status"
+                    elseif ($addNewRecords) {
+                        $mergedStatus.Add($changedRecord.newRecord)
+                        $statusByName[$changedRecord.name] = $changedRecord.newRecord
+                        $addedCount++
+                    }
+                    else {
+                        $notAddedCount++
+                    }
+                }
+                elseif ($null -eq $existing) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted since this run started"
+                    $deletedCount++
+                }
+                elseif (@($changedRecord.baselineFields | Where-Object { $null -eq $existing.PSObject.Properties[$_] }).Count -gt 0) {
+                    Write-Host "  Skipped [$($changedRecord.name)]: deleted and added again since this run started"
+                    $deletedCount++
+                }
+                else {
+                    foreach ($change in $changedRecord.changes) {
+                        Set-StatusFieldChange -record $existing -change $change
+                    }
+                    if (@($changedRecord.changes | Where-Object { $_.path[0] -like 'immutableRelease*' }).Count -gt 0) {
+                        Update-ReleaseCoverageFields -record $existing
+                    }
+                    # The scan and the action type can come from different runs
+                    Clear-StaleDockerfileResults -action $existing
+                }
+
+                if ($null -ne $existing -and $before -cne (ConvertTo-Json -InputObject $existing -Depth 20 -Compress)) {
+                    $updatedCount++
                 }
             }
         }
         catch {
-            Write-Error "Failed to process partial status file [$partialFile]: $($_.Exception.Message)"
+            Write-Error "Failed to process status changes file [$partialFile]: $($_.Exception.Message)"
             continue
         }
     }
-    
-    Write-Message -message "✓ Merged [$(DisplayIntWithDots $totalUpdates)] fork updates from [$(DisplayIntWithDots $partialStatusFiles.Count)] chunks into main status" -logToSummary $true
-    
-    # Convert hashtable back to array
-    return $statusByName.Values
+
+    Write-Message -message "✓ Updated [$(DisplayIntWithDots $updatedCount)] and added [$(DisplayIntWithDots $addedCount)] records. Skipped [$(DisplayIntWithDots $deletedCount)] that were deleted since the run started" -logToSummary $true
+    if ($notAddedCount -gt 0) {
+        Write-Warning "Did not add [$notAddedCount] records that are not in the status file"
+    }
+
+    if ($null -ne $savedCount) {
+        $savedCount.Value = $updatedCount + $addedCount
+    }
+    return , $mergedStatus.ToArray()
+}
+
+<#
+    .SYNOPSIS
+    Applies status changes files to the status file on disk.
+
+    .DESCRIPTION
+    Returns $true when there were changes to save, otherwise $false. Only upload the status file after
+    $true: without changes it is just an older copy of what is in blob storage.
+#>
+function Update-StatusFileWithChanges {
+    Param (
+        [string[]] $partialStatusFiles,
+        [switch] $addNewRecords
+    )
+
+    $hasChanges = $false
+    foreach ($partialFile in $partialStatusFiles) {
+        if ((Test-Path $partialFile) -and (Read-StatusRecords -filePath $partialFile).Count -gt 0) {
+            $hasChanges = $true
+        }
+    }
+    if (-not $hasChanges) {
+        Write-Message -message "No status changes to save" -logToSummary $true
+        return $false
+    }
+
+    $currentStatus = Read-StatusRecords -filePath $statusFile
+    Write-Message -message "Loaded current status with [$(DisplayIntWithDots $currentStatus.Count)] records" -logToSummary $true
+    $savedCount = 0
+    $mergedStatus = Merge-PartialStatusUpdates -currentStatus $currentStatus -partialStatusFiles $partialStatusFiles -addNewRecords:$addNewRecords -savedCount ([ref]$savedCount)
+    if ($savedCount -eq 0) {
+        return $false
+    }
+    SaveStatus -existingForks $mergedStatus
+    return $true
 }
 
 <#
@@ -6852,7 +8078,7 @@ function Write-DetailedRateLimitInfo {
         }
         
         $rateUrl = "https://api.github.com/rate_limit"
-        $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -ErrorAction Stop
+        $result = Invoke-WebRequest -Uri $rateUrl -Headers $headers -Method GET -TimeoutSec 100 -OperationTimeoutSeconds 100 -ErrorAction Stop
         $rateResponse = $result.Content | ConvertFrom-Json
         
         Write-Message -message "**${title}:**" -logToSummary $true

@@ -83,13 +83,15 @@ class GitHubAppTokenManager {
 
             Write-Host "Trying GitHub App id [$appId] for organization [$organization]"
             try {
-                $token = Get-TokenFromApp -appId $appId -pemKey $pemKey -targetAccountLogin $organization
+                $tokenInfo = Get-TokenFromApp -appId $appId -pemKey $pemKey -targetAccountLogin $organization -returnFullInfo
+                $token = $tokenInfo.token
                 if (-not [string]::IsNullOrWhiteSpace($token)) {
                     Write-Host "Successfully obtained token using app id [$appId]"
                     $this.CurrentIndex = $index
                     return [pscustomobject]@{
                         Token = $token
                         AppId = $appId
+                        ExpiresAt = if ($tokenInfo.expiresAt) { ([DateTimeOffset]$tokenInfo.expiresAt).UtcDateTime } else { $null }
                     }
                 }
             }

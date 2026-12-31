@@ -280,7 +280,7 @@ function GetRepoInfo {
     )
 
     if ($null -eq $owner -or $owner.Length -eq 0) {
-        return ($null, $null, $null, $null, $null, $null, $false)
+        return ($null, $null, $null, $null, $null, $null, $false, $false)
     }
 
     # Check if we are nearing the 50-minute mark
@@ -316,16 +316,16 @@ function GetRepoInfo {
             Write-Host "Error loading repository info for [$owner/$repo]: StatusCode [$statusCode]"
         }
 
-        return ($null, $null, $null, $null, $statusCode, $null, $false)
+        return ($null, $null, $null, $null, $statusCode, $null, $false, $false)
     }
 
     if ($repoResponse -is [hashtable] -and $repoResponse.NotModified) {
         Write-Host "Repository info for [$owner/$repo] is unchanged (304 Not Modified) - call was free, not counted against rate limit"
-        return ($null, $null, $null, $null, $null, $repoResponse.ETag, $true)
+        return ($null, $null, $null, $null, $null, $repoResponse.ETag, $true, $false)
     }
 
     if ($null -eq $repoResponse -or $null -eq $repoResponse.Data) {
-        return ($null, $null, $null, $null, $null, $null, $false)
+        return ($null, $null, $null, $null, $null, $null, $false, $false)
     }
 
     $repoData = $repoResponse.Data
@@ -334,11 +334,14 @@ function GetRepoInfo {
     $releaseUrl = "/repos/$owner/$repo/releases/latest"
     $releaseResponse = ApiCall -method GET -url $releaseUrl -hideFailedCall $true -returnErrorInfo $true -access_token $accessToken
     $latestReleaseDate = $null
+    # A 404 means the repo has no releases; any other error means we do not know. ApiCall also
+    # returns $null when it runs out of retries or stops on a rate limit.
+    $releaseLookupFailed = $null -eq $releaseResponse -or ($releaseResponse -is [hashtable] -and $releaseResponse.Error -and $releaseResponse.StatusCode -ne 404)
     if (-not ($releaseResponse -is [hashtable] -and $releaseResponse.Error)) {
         $latestReleaseDate = $releaseResponse.published_at
     }
 
-    return ($repoData.archived, $repoData.disabled, $repoData.updated_at, $latestReleaseDate, $null, $newEtag, $false)
+    return ($repoData.archived, $repoData.disabled, $repoData.updated_at, $latestReleaseDate, $null, $newEtag, $false, $releaseLookupFailed)
 }
 
 # GetRepoTagInfo and GetRepoReleases moved to library.ps1 so releaseInfo-refresh.ps1
@@ -636,12 +639,12 @@ function GetImmutableReleasePolicy {
     50-minute run time budget). Draft releases are excluded here so they are
     never counted as published releases, per the issue #265 acceptance criteria.
 
-    This function only reports what releases currently exist (id, tag name,
-    published timestamp) - it does NOT determine per-release immutability itself.
+    Each release carries GitHub's own "immutable" flag, which is public for every
+    repository. The repository setting (GET /repos/{owner}/{repo}/immutable-releases)
+    is not: it returns 404 without admin access, also when the setting is on.
     Merge-ImmutableReleaseObservations (library.ps1) is responsible for turning
     this snapshot into (or reconciling it against) the append-only observation
-    history; actually determining whether a given release is immutable is left to
-    a future collector (issue #266).
+    history.
 
     .PARAMETER owner
     The upstream repository owner (organization or user login).
@@ -667,7 +670,8 @@ function GetImmutableReleasePolicy {
     .OUTPUTS
     Hashtable with:
       Releases  - array of hashtables (releaseId, tagName, publishedAt,
-                  releaseTargetCommitish) for every non-draft release found;
+                  releaseTargetCommitish, immutabilityState) for every
+                  non-draft release found;
                   empty array when none/on error. Among the newest releases
                   (up to 10) that do NOT already have a resolvedCommitSha
                   recorded in existingObservations, each entry also carries
@@ -763,6 +767,8 @@ function GetImmutableReleaseObservations {
             tagName                = $_.tag_name
             publishedAt            = $_.published_at
             releaseTargetCommitish = $_.target_commitish
+            # A missing flag stays "unknown", it is never read as "notImmutable"
+            immutabilityState      = if ($_.immutable -is [bool]) { if ($_.immutable) { "immutable" } else { "notImmutable" } } else { "unknown" }
         }
     })
 
@@ -1678,22 +1684,12 @@ function GetInfo {
         }
 
         # Store append-only per-release immutable-release observations (issue #265).
-        # This only records which releases currently exist (draft releases excluded);
-        # it never determines or backfills whether a release is actually immutable,
-        # and never rewrites a previously recorded observation - see
-        # Merge-ImmutableReleaseObservations in library.ps1 for the append-only merge
-        # rules. Refreshed on the same 30-day cadence as immutableReleasePolicy above.
+        # This records which releases currently exist (draft releases excluded) and
+        # whether GitHub reports them as immutable. It never rewrites a previously
+        # recorded observation - see Merge-ImmutableReleaseObservations in library.ps1
+        # for the append-only merge rules.
         $hasImmutableReleaseObservationsCheckedAtField = Get-Member -inputobject $action -name "immutableReleaseObservationsCheckedAt" -Membertype Properties
-        $needsImmutableReleaseObservationsCheck = $false
-        if (!$hasImmutableReleaseObservationsCheckedAtField -or ($null -eq $action.immutableReleaseObservationsCheckedAt)) {
-            $needsImmutableReleaseObservationsCheck = $true
-        }
-        else {
-            $daysSinceLastCheck = (Get-Date) - $action.immutableReleaseObservationsCheckedAt
-            if ($daysSinceLastCheck.Days -gt 30) {
-                $needsImmutableReleaseObservationsCheck = $true
-            }
-        }
+        $needsImmutableReleaseObservationsCheck = Test-ImmutableReleaseObservationsNeedsRefresh -action $action
 
         if ($needsImmutableReleaseObservationsCheck) {
             ($owner, $repo) = GetOrgActionInfo($action.name)
@@ -2357,7 +2353,7 @@ function GetMoreInfo {
 
     $graphqlCandidates = @()
     foreach ($action in $forksToProcess) {
-        if (!$action.upstreamFound) {
+        if (!$action.upstreamFound -or (Test-UpstreamMissIsRecent -action $action)) {
             continue
         }
 
@@ -2378,6 +2374,11 @@ function GetMoreInfo {
         }
 
         $needsGraphQLRefresh = !$hasRepoInfoFieldForBatch -or ($hasRepoInfoFieldForBatch -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoIsStaleForBatch
+        # Backfill: entries stored before the activity dates existed pick them up whenever they
+        # are selected for any reason, instead of only once their repoInfo goes stale.
+        if (!$needsGraphQLRefresh -and !(Get-Member -inputobject $action.repoInfo -name "last_commit_at" -Membertype Properties)) {
+            $needsGraphQLRefresh = $true
+        }
         if ($needsGraphQLRefresh) {
             ($ownerForBatch, $repoForBatch) = GetOrgActionInfo($action.name)
             if ($ownerForBatch -ne "" -and $repoForBatch -ne "") {
@@ -2441,8 +2442,9 @@ function GetMoreInfo {
                 break
             }
 
-            if (!$action.upstreamFound) {
-                Write-Debug "Skipping this repo, since the fork was not found: [$($action.owner)/$($action.name)]"
+            # After a miss, only a lookup on another day tells more
+            if (!$action.upstreamFound -or (Test-UpstreamMissIsRecent -action $action)) {
+                Write-Debug "Skipping this repo, since the upstream was not found: [$($action.owner)/$($action.name)]"
                 $script:moreInfoMetrics.ReposSkipped++
                 continue
             }
@@ -2474,7 +2476,7 @@ function GetMoreInfo {
                 }
             }
             
-            if (!$hasField -or ($null -eq $action.actionType.actionType) -or ($hasField -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoStale) {
+            if (!$hasField -or ($null -eq $action.actionType.actionType) -or ($hasField -and ($null -eq $action.repoInfo.updated_at)) -or $repoInfoStale -or $graphqlResultsByName.ContainsKey($action.name)) {
                 $repo_archived = $null
                 $repo_disabled = $null
                 $repo_updated_at = $null
@@ -2482,6 +2484,9 @@ function GetMoreInfo {
                 # Only ever set by the REST fallback path below (GraphQL has no ETag/304 concept here)
                 $repoNotModified = $false
                 $newRepoEtag = $null
+                $releaseLookupFailed = $false
+                # Only filled by GraphQL. After the REST fallback the stored values are kept as is.
+                $activityDates = @{}
 
                 $graphqlEntry = $null
                 if ($graphqlResultsByName.ContainsKey($action.name)) {
@@ -2492,6 +2497,10 @@ function GetMoreInfo {
                     Write-Host "$i/$max - Checking extended action information for [$forkOrg/$($action.name)] via GraphQL batch"
 
                     if ($graphqlEntry.NotFound) {
+                        if (-not (Add-UpstreamMiss -action $action)) {
+                            Write-Host "Upstream [$owner/$repo] was not found on [$($action.upstreamMissCount)] days, checking again on another day"
+                            continue
+                        }
                         $action.upstreamFound = $false
                         # todo: remove this repo from the list (and push it back into the original actions list!)
                         $actionNoLongerExists = @{
@@ -2503,6 +2512,7 @@ function GetMoreInfo {
                         continue
                     }
 
+                    Clear-UpstreamMisses -action $action
                     $repoData = $graphqlEntry.Data
                     $repo_archived = $repoData.isArchived
                     $repo_disabled = $repoData.isDisabled
@@ -2510,6 +2520,8 @@ function GetMoreInfo {
                     if ($repoData.latestRelease) {
                         $latest_release_published_at = $repoData.latestRelease.publishedAt
                     }
+                    $releaseLookupFailed = $null -eq $latest_release_published_at -and (Test-GraphQLFieldFailed -errors $graphqlEntry.Errors -field "latestRelease")
+                    $activityDates = Get-UpstreamActivityDates -repoData $repoData -errors $graphqlEntry.Errors
                 }
                 else {
                     Write-Host "$i/$max - Checking extended action information for [$forkOrg/$($action.name)] via REST fallback. hasField: [$($null -ne $hasField)], actionType: [$($action.actionType.actionType)], updated_at: [$($action.repoInfo.updated_at)]"
@@ -2518,8 +2530,12 @@ function GetMoreInfo {
                         $existingRepoEtag = $action.repoInfo.etag
                     }
                     try {
-                        ($repo_archived, $repo_disabled, $repo_updated_at, $latest_release_published_at, $statusCode, $newRepoEtag, $repoNotModified) = GetRepoInfo -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime -etag $existingRepoEtag
+                        ($repo_archived, $repo_disabled, $repo_updated_at, $latest_release_published_at, $statusCode, $newRepoEtag, $repoNotModified, $releaseLookupFailed) = GetRepoInfo -owner $owner -repo $repo -accessToken $accessToken -startTime $startTime -etag $existingRepoEtag
                         if ($statusCode -and ($statusCode -eq "NotFound")) {
+                            if (-not (Add-UpstreamMiss -action $action)) {
+                                Write-Host "Upstream [$owner/$repo] was not found on [$($action.upstreamMissCount)] days, checking again on another day"
+                                continue
+                            }
                             $action.upstreamFound = $false
                             # todo: remove this repo from the list (and push it back into the original actions list!)
                             $actionNoLongerExists = @{
@@ -2529,6 +2545,9 @@ function GetMoreInfo {
                             }
                             $originalRepoDoesNotExists.Add($actionNoLongerExists) | Out-Null
                             continue
+                        }
+                        if ($repoNotModified -or $repo_updated_at) {
+                            Clear-UpstreamMisses -action $action
                         }
                     }
                     catch {
@@ -2595,6 +2614,7 @@ function GetMoreInfo {
                         if ($newRepoEtag) {
                             $repoInfo.etag = $newRepoEtag
                         }
+                        Set-RepoInfoActivityDates -repoInfo $repoInfo -activityDates $activityDates
 
                         $action | Add-Member -Name repoInfo -Value $repoInfo -MemberType NoteProperty
                         $memberAdded++ | Out-Null
@@ -2605,7 +2625,10 @@ function GetMoreInfo {
                         $action.repoInfo.archived = $repo_archived
                         $action.repoInfo.disabled = $repo_disabled
                         $action.repoInfo.updated_at = $repo_updated_at
-                        $action.repoInfo.latest_release_published_at = $latest_release_published_at
+                        if (!$releaseLookupFailed) {
+                            $action.repoInfo.latest_release_published_at = $latest_release_published_at
+                        }
+                        Set-RepoInfoActivityDates -repoInfo $action.repoInfo -activityDates $activityDates
                         $action.repoInfo | Add-Member -Name lastFetched -Value (Get-Date -Format 'o') -MemberType NoteProperty -Force
                         if ($newRepoEtag) {
                             $action.repoInfo | Add-Member -Name etag -Value $newRepoEtag -MemberType NoteProperty -Force
@@ -3128,14 +3151,21 @@ function Run {
     Write-Host "Got $(DisplayIntWithDots($actions.Length)) actions to get the repo information for"
     GetRateLimitInfo -access_token $accessToken -access_token_destination $accessTokenDestination
 
-    ($existingForks, $failedForks) = GetForkedActionRepos -actions $actions -access_token $accessTokenDestination
+    # A chunk only saves the entries in its own name list, which all come from status.json already,
+    # so newly derived repos would be thrown away. Leave those live lookups to the un-chunked
+    # repoInfo.yml path, which saves every entry (including a missing "verified" field).
+    $isChunk = $null -ne $filterActionNames -and $filterActionNames.Count -gt 0
+    ($existingForks, $failedForks) = GetForkedActionRepos -actions $actions -access_token $accessTokenDestination -skipRepoLookups:$isChunk
+
+    # Before the selection below, which gives a low score to repos without an upstream
+    Reset-WrongUpstreamStatus -existingForks $existingForks
 
     # When Run is invoked without an explicit chunk selection (i.e. directly from repoInfo.yml,
     # not via repoInfo-chunk.ps1), pick which repos to process by staleness/missing-data score
     # instead of iterating $existingForks in whatever order it happens to hold. Chunk callers
     # already receive a pre-selected, staleness-sorted name list from analyze.yml's "prepare"
     # job, so this only changes the direct, un-chunked repoInfo.yml path.
-    if ($null -eq $filterActionNames -or $filterActionNames.Count -eq 0) {
+    if (-not $isChunk) {
         $prioritizedRepos = Get-PrioritizedReposToProcess -existingForks $existingForks -numberOfReposToDo $numberOfReposToDo
         if ($prioritizedRepos.Count -gt 0) {
             $filterActionNames = $prioritizedRepos | ForEach-Object { $_.name }

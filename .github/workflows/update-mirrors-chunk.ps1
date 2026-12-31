@@ -6,8 +6,13 @@ Param (
   $access_token_destination = $env:GITHUB_TOKEN,
     [string[]] $appIds = @($env:APP_ID, $env:APP_ID_2, $env:APP_ID_3),
     [string[]] $appPrivateKeys = @($env:APPLICATION_PRIVATE_KEY, $env:APPLICATION_PRIVATE_KEY_2, $env:APPLICATION_PRIVATE_KEY_3),
-  [string] $appOrganization = $env:APP_ORGANIZATION
+  [string] $appOrganization = $env:APP_ORGANIZATION,
+  # Results are saved after the last mirror, so start no new mirror after this. The job limit of 45
+  # minutes leaves room for a mirror that has to wait for a rate limit (at most 20 minutes).
+  [int] $maxRuntimeMinutes = 22
 )
+
+$deadline = (Get-Date).AddMinutes($maxRuntimeMinutes)
 
 . $PSScriptRoot/library.ps1
 
@@ -36,7 +41,8 @@ function UpdateForkedReposChunk {
     Param (
         $existingForks,
         $forkNamesToProcess,
-        [int] $chunkId
+        [int] $chunkId,
+        $deadline
     )
 
     Write-Message -message "# Chunk [$chunkId] - Mirror Sync" -logToSummary $true
@@ -83,6 +89,11 @@ function UpdateForkedReposChunk {
             break
         }
 
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-Message -message "⚠️ Time limit reached - stopping chunk [$chunkId] after [$(DisplayIntWithDots $i)] out of [$(DisplayIntWithDots $forksToProcess.Count)] forks to save the results" -logToSummary $true
+            break
+        }
+
         # Ensure default flags if missing
         if ($null -eq $existingFork.mirrorFound) {
             $existingFork | Add-Member -Name mirrorFound -Value $true -MemberType NoteProperty -Force
@@ -112,6 +123,8 @@ function UpdateForkedReposChunk {
         if ($result.success) {
             # Update the sync timestamp for all successfully checked repos
             $existingFork | Add-Member -Name lastSynced -Value ([DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss'Z'")) -MemberType NoteProperty -Force
+            Clear-UpstreamMisses -action $existingFork
+            Complete-MirrorRequest -action $existingFork
 
             if ($result.message -like "*Already up to date*") {
                 Write-Debug "Mirror [$($existingFork.name)] already up to date"
@@ -139,10 +152,12 @@ function UpdateForkedReposChunk {
             $errorType = $result.error_type
             
             if ($errorType -eq "upstream_not_found") {
-                Write-Warning "$i/$($forksToProcess.Count) Upstream repository not found for mirror [$($existingFork.name)] - marking as unavailable"
+                Write-Warning "$i/$($forksToProcess.Count) Upstream repository not found for mirror [$($existingFork.name)]"
                 $upstreamNotFound++
-                # Mark the upstream as not found so we skip it in future runs
-                $existingFork | Add-Member -Name upstreamAvailable -Value $false -MemberType NoteProperty -Force
+                # Mark the upstream as not found so we skip it in future runs, but only after misses on several days
+                if (Add-UpstreamMiss -action $existingFork) {
+                    $existingFork | Add-Member -Name upstreamAvailable -Value $false -MemberType NoteProperty -Force
+                }
                 
                 # Add to failed repos list
                 $failedReposList += @{
@@ -173,6 +188,8 @@ function UpdateForkedReposChunk {
                     # Mark mirrorFound true and retry one sync
                     $mirrorsCreated++
                     $existingFork.mirrorFound = $true
+                    Clear-UpstreamMisses -action $existingFork
+                    Complete-MirrorRequest -action $existingFork
                     Write-Host "Created mirror [$forkOrg/$($existingFork.name)], retrying sync"
                     # A freshly created mirror has no cached SHA to trust yet
                     $retry = SyncMirrorWithUpstream -owner $forkOrg -repo $existingFork.name -upstreamOwner $upstreamOwner -upstreamRepo $upstreamRepo -access_token $access_token_destination -storedMirrorSha $null
@@ -265,6 +282,12 @@ function UpdateForkedReposChunk {
                 }
             }
             
+            # Every failure counts, or a request that keeps failing would stay forever. A missing upstream
+            # has its own counter, and stopping for a rate limit says nothing about the mirror.
+            if ($errorType -ne "upstream_not_found" -and -not (Test-RateLimitExceeded)) {
+                Add-MirrorRequestFailure -action $existingFork
+            }
+
             # Track failed sync with error details
             $existingFork | Add-Member -Name lastSyncError -Value $result.message -MemberType NoteProperty -Force
             $existingFork | Add-Member -Name lastSyncErrorType -Value $errorType -MemberType NoteProperty -Force
@@ -310,7 +333,7 @@ Write-Message -message "Starting chunk [$chunkId] with [$(DisplayIntWithDots $fo
 
 GetRateLimitInfo -access_token $access_token -access_token_destination $access_token_destination
 
-$result = UpdateForkedReposChunk -existingForks $actions -forkNamesToProcess $forkNames -chunkId $chunkId
+$result = UpdateForkedReposChunk -existingForks $actions -forkNamesToProcess $forkNames -chunkId $chunkId -deadline $deadline
 
 # Save partial status update for this chunk
 Save-PartialStatusUpdate -processedForks $result.processedForks -chunkId $chunkId -outputPath "status-partial-$chunkId.json"

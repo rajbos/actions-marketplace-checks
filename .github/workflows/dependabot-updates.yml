@@ -3,6 +3,8 @@ name: Enable Dependabot
 
 on:
   push:
+    branches:
+      - main
     paths:
       - .github/workflows/dependabot-updates.yml
       - .github/workflows/dependabot-updates.ps1
@@ -26,6 +28,7 @@ jobs:
     concurrency:
       group: repo-state-updates
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

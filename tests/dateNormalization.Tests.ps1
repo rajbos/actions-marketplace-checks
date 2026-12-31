@@ -159,6 +159,20 @@ Describe "Normalize-ActionDates" {
             $result[0].repoInfo.updated_at.Month | Should -Be 11
         }
 
+        It "Should normalize the repoInfo activity dates and not add missing ones" {
+            $actions = @(
+                [PSCustomObject]@{ name = "a"; repoInfo = [PSCustomObject]@{ last_commit_at = "10/15/2022 14:30:00"; latest_tag_at = "2022-11-04T20:15:45Z" } }
+                [PSCustomObject]@{ name = "b"; repoInfo = [PSCustomObject]@{ last_commit_at = $null } }
+            )
+
+            $result = Normalize-ActionDates -actions $actions
+
+            $result[0].repoInfo.last_commit_at | Should -BeOfType [DateTime]
+            $result[0].repoInfo.latest_tag_at | Should -BeOfType [DateTime]
+            $result[1].repoInfo.last_commit_at | Should -BeNullOrEmpty
+            $result[1].repoInfo.PSObject.Properties.Name | Should -Not -Contain "latest_tag_at"
+        }
+
         It "Should normalize repoInfo.latest_release_published_at" {
             # Arrange
             $actions = @(

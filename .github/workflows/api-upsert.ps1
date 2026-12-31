@@ -47,7 +47,7 @@ $initialCountExitCode = $null
 if (Test-Path $getCountScriptPath) {
   try {
     Write-Host "Getting initial count of known actions from API..."
-    $countOutput = node $getCountScriptPath $apiUrl $functionKey 2>&1 | Out-String
+    $countOutput = node $getCountScriptPath $apiUrl 2>&1 | Out-String
     $initialCountExitCode = $LASTEXITCODE
     
     Write-Host "Node.js output:"
@@ -296,8 +296,10 @@ try {
       exit 1
     }
   } else {
-    Write-Warning "Could not parse results from Node.js output"
-    Write-Message -message "⚠️ Upload completed but could not parse results" -logToSummary $true
+    # The script always prints its results, so without them it stopped halfway
+    Write-Message -message "❌ Upload script returned no results" -logToSummary $true
+    Write-Error "Upload script returned no results"
+    exit 1
   }
   
 } catch {
@@ -322,7 +324,7 @@ $finalCountExitCode = $null
 if (Test-Path $getCountScriptPath) {
   try {
     Write-Host "Getting final count of known actions from API..."
-    $countOutput = node $getCountScriptPath $apiUrl $functionKey 2>&1 | Out-String
+    $countOutput = node $getCountScriptPath $apiUrl 2>&1 | Out-String
     $finalCountExitCode = $LASTEXITCODE
     
     Write-Host "Node.js output:"
@@ -376,15 +378,14 @@ if (Test-Path $getCountScriptPath) {
 }
 
 if (-not $finalKnownCountFetched) {
-  if ($null -ne $finalCountExitCode -and $finalCountExitCode -ne 0) {
-    Write-Error "Final count lookup failed with exit code $finalCountExitCode"
-    Write-Message -message "❌ Final known actions count lookup failed with exit code $finalCountExitCode (see logs above for details)." -logToSummary $true
-  } else {
-    Write-Error "Final count lookup failed: no count markers found in output"
-    Write-Message -message "❌ Final known actions count lookup failed: no count markers found in output (see logs above for details)." -logToSummary $true
-  }
+  # The count is informational: the uploads above decide whether this run succeeded.
+  Write-Host "::warning::Could not retrieve the final count of known actions from the API (see the log for details)."
   Write-Message -message "" -logToSummary $true
-  Write-Message -message "📊 Known actions in table storage (end): unavailable (count step failed)" -logToSummary $true
+  Write-Message -message "⚠️ Known actions in table storage (end): unavailable (count lookup failed, see logs above for details)" -logToSummary $true
+}
+
+if ($failCount -gt 0) {
+  Write-Error "$failCount uploads failed"
   exit 1
 }
 

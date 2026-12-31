@@ -1,4 +1,6 @@
 $script:dependentsLookupStopped = $false
+# HTTP status of the last lookup, null when there was no response
+$script:dependentsLookupStatusCode = $null
 
 function GetDependentsForRepo {
     Param (
@@ -8,13 +10,15 @@ function GetDependentsForRepo {
         [string]$owner
     )
 
+    $script:dependentsLookupStatusCode = $null
     if ($script:dependentsLookupStopped) {
         return ""
     }
 
     try {
         $url = "https://github.com/$owner/$repo/network/dependents"
-        $response = Invoke-WebRequest -Uri $url -UseBasicParsing
+        $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 100 -OperationTimeoutSeconds 100
+        $script:dependentsLookupStatusCode = [int]$response.StatusCode
         if ($response.StatusCode -ne 200) {
             if ($response.StatusCode -eq 403 -or $response.StatusCode -eq 429) {
                 $script:dependentsLookupStopped = $true
@@ -36,6 +40,9 @@ function GetDependentsForRepo {
     }
     catch {
         $statusCode = $_.Exception.Response.StatusCode
+        if ($null -ne $statusCode) {
+            $script:dependentsLookupStatusCode = [int]$statusCode
+        }
         if ($statusCode -eq 403 -or $statusCode -eq 429) {
             $script:dependentsLookupStopped = $true
             Write-Host "Stopping dependent lookups after HTTP $statusCode for [$owner/$repo]"
@@ -59,7 +66,18 @@ function Update-DependentsForAction {
 
     $count = GetDependentsForRepo -owner $owner -repo $repo
     if ([string]::IsNullOrEmpty($count)) {
+        # A 403/429 says nothing about this repo, and after one no page is requested at all
+        if (-not $script:dependentsLookupStopped) {
+            $action | Add-Member -Name dependentsRetry -MemberType NoteProperty -Force -Value @{
+                lastAttempt = [datetime]::UtcNow
+                statusCode = $script:dependentsLookupStatusCode
+            }
+        }
         return $false
+    }
+
+    if ($null -ne $action.dependentsRetry) {
+        $action.dependentsRetry = $null
     }
 
     if ($null -eq $action.dependents -or
