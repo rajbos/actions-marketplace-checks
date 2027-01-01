@@ -1,8 +1,20 @@
 BeforeAll {
     . $PSScriptRoot/../.github/workflows/library.ps1
+
+    # Pester cannot mock the real command with -Default: its dynamic parameters need a Location
+    function Register-PSRepository {
+        [CmdletBinding()]
+        Param ([switch] $Default)
+    }
 }
 
 Describe "Install-ModuleWithRetry" {
+    BeforeEach {
+        # Keep the tests away from the repositories registered on this machine
+        Mock Get-PSRepository { [PSCustomObject]@{ Name = "PSGallery" } }
+        Mock Register-PSRepository { }
+    }
+
     Context "Parameter validation" {
         It "Should throw when ModuleName is empty string" {
             { Install-ModuleWithRetry -ModuleName "" } | Should -Throw
@@ -85,6 +97,58 @@ Describe "Install-ModuleWithRetry" {
             Install-ModuleWithRetry -ModuleName "TestModule" -MaxRetries 3 -InitialDelaySeconds 1
 
             Should -Invoke Install-Module -Times 3 -Exactly
+        }
+    }
+
+    Context "Repository registration" {
+        BeforeEach {
+            Mock Install-Module { }
+            Mock Write-Host { }
+            Mock Write-Warning { }
+            Mock Start-Sleep { }
+        }
+
+        It "Should register PSGallery before installing when it is missing" {
+            $script:registered = $false
+            Mock Get-PSRepository { }
+            Mock Register-PSRepository { $script:registered = $true }
+            Mock Install-Module {
+                if (-not $script:registered) { throw "Unable to find repository 'PSGallery'" }
+            }
+
+            Install-ModuleWithRetry -ModuleName "TestModule"
+
+            Should -Invoke Register-PSRepository -Times 1 -Exactly -ParameterFilter { $Default }
+            Should -Invoke Install-Module -Times 1 -Exactly
+            Should -Invoke Start-Sleep -Times 0 -Exactly
+        }
+
+        It "Should not register PSGallery when it is already there" {
+            Install-ModuleWithRetry -ModuleName "TestModule"
+
+            Should -Invoke Register-PSRepository -Times 0 -Exactly
+        }
+
+        It "Should not register PSGallery when another repository is used" {
+            Mock Get-PSRepository { }
+
+            Install-ModuleWithRetry -ModuleName "TestModule" -Repository "OtherRepo"
+
+            Should -Invoke Register-PSRepository -Times 0 -Exactly
+        }
+
+        It "Should retry when registering PSGallery fails" {
+            $script:registerCount = 0
+            Mock Get-PSRepository { }
+            Mock Register-PSRepository {
+                $script:registerCount++
+                if ($script:registerCount -eq 1) { throw "Transient error" }
+            }
+
+            Install-ModuleWithRetry -ModuleName "TestModule"
+
+            Should -Invoke Register-PSRepository -Times 2 -Exactly
+            Should -Invoke Install-Module -Times 1 -Exactly
         }
     }
 

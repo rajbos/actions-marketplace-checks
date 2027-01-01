@@ -5983,6 +5983,12 @@ function Install-ModuleWithRetry {
     while ($attempt -lt $MaxRetries) {
         $attempt++
         try {
+            # Some runners start without PSGallery registered, and then every install attempt fails
+            if ($Repository -eq "PSGallery" -and -not (Get-PSRepository -Name $Repository -ErrorAction SilentlyContinue)) {
+                Write-Host "Repository [$Repository] is not registered, registering it..."
+                Register-PSRepository -Default -ErrorAction Stop
+            }
+
             Write-Host "Installing module [$ModuleName] from [$Repository] (attempt $attempt/$MaxRetries)..."
             Install-Module -Name $ModuleName -Repository $Repository -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
             Write-Host "Module [$ModuleName] installed successfully."
