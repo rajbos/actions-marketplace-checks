@@ -1,8 +1,8 @@
 import { createReadStream } from 'node:fs';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import jsonParser from 'stream-json';
-import StreamArray from 'stream-json/streamers/StreamArray.js';
+import { parser } from 'stream-json/parser.js';
+import { streamArray } from 'stream-json/streamers/stream-array.js';
 import type { CollectorAction } from './contracts.js';
 import type { MarketplaceAction } from './marketplace-status.js';
 
@@ -47,7 +47,7 @@ export async function scanJsonArray(path: string, visit: (value: unknown, index:
       callback(null, token);
     },
   });
-  await pipeline(createReadStream(path, { encoding: 'utf8' }), stripBom, jsonParser.parser(), guard, StreamArray.make(), collect);
+  await pipeline(createReadStream(path, { encoding: 'utf8' }), stripBom, parser.asStream(), guard, streamArray.asStream(), collect);
 }
 
 function isObject(value: unknown): value is MarketplaceAction {
