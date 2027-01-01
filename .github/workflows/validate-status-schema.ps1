@@ -541,9 +541,10 @@ function Test-ActionSchema {
     foreach ($field in $booleanFields) {
         if ($null -ne $action.$field) {
             $value = $action.$field
-            if ($value -isnot [bool] -and $value -ne $true -and $value -ne $false) {
+            # Comparing a list filters it instead, so check for a list first
+            if ($value -is [array] -or ($value -isnot [bool] -and $value -ne $true -and $value -ne $false)) {
                 # Allow null but warn about unexpected types
-                if ($value -ne "true" -and $value -ne "false") {
+                if ($value -is [array] -or ($value -ne "true" -and $value -ne "false")) {
                     $warnings += "Object ${index} ($($action.name)): $field should be boolean or null, found: $value (type: $($value.GetType().Name))"
                 }
             }

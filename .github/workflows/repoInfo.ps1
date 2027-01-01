@@ -1997,8 +1997,10 @@ function EnableSecretScanning {
 
     $url = "/repos/$owner/$repo"
     $body = "{""security_and_analysis"": {""secret_scanning"": {""status"": ""enabled""}}}"
-    $patchResult = ApiCall -method PATCH -url $url -body $body -expected 200 -access_token $accessToken
+    # Anything else that ApiCall outputs on the way, such as a null, would turn the result into a list
+    $patchResult = @(ApiCall -method PATCH -url $url -body $body -expected 200 -access_token $accessToken) | Where-Object { $_ -is [bool] } | Select-Object -Last 1
 
+    # Null when there was no answer, for example because of the rate limit
     return $patchResult
 }
 
@@ -2691,11 +2693,15 @@ function GetMoreInfo {
             }
 
             $hasField = Get-Member -inputobject $action -name "secretScanningEnabled" -Membertype Properties
-            if (!$hasField -or ($null -eq $action.secretScanningEnabled) -or !$action.secretScanningEnabled) {
+            # Older entries can hold a list such as [null, false], which PowerShell treats as true
+            if (!$hasField -or $action.secretScanningEnabled -isnot [bool] -or !$action.secretScanningEnabled) {
                 Write-Host "$i/$max - Enabling secret scanning information for [$forkOrg/$($action.name)]. hasField: [$hasField], action.secretScanningEnabled: [$($action.secretScanningEnabled)]]"
                 try {
                     $secretScanningEnabled = EnableSecretScanning -owner $forkOrg -repo $action.name -accessToken $accessToken
-                    if (!$hasField) {
+                    if ($null -eq $secretScanningEnabled) {
+                        Write-Host "No answer for secret scanning on [$($forkOrg)/$($action.name)], not changed"
+                    }
+                    elseif (!$hasField) {
                         Write-Host "Adding secret scanning information object with enabled:[$($secretScanningEnabled)] for [$($forkOrg)/$($action.name)]"
 
                         $action | Add-Member -Name secretScanningEnabled -Value $secretScanningEnabled -MemberType NoteProperty
