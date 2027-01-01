@@ -37,11 +37,15 @@ function stopReason(dependencies: MaintenanceDependencies): string | null {
 async function lookup(
   action: CollectorAction, counts: LookupCounts, dependencies: MaintenanceDependencies,
 ): Promise<UpstreamState> {
-  const result = await lookupUpstream(dependencies.client, getUpstreamCoordinates(action.name));
+  const upstream = getUpstreamCoordinates(action.name);
+  const result = await lookupUpstream(dependencies.client, upstream);
   counts.lookedUp++;
   counts[result.state]++;
-  if (result.state === 'renamed') dependencies.report(`${action.name} is now ${result.fullName}`);
-  if (result.state === 'unknown') dependencies.report(`${action.name} gave no clear answer: ${result.reason}`);
+  // The same lines as upstream-recheck.ps1, so the two versions can be compared.
+  const label = upstream ? `[${upstream.owner}/${upstream.repo}]` : '[]';
+  if (result.state === 'available') dependencies.report(`${label} still exists`);
+  if (result.state === 'renamed') dependencies.report(`${label} is now [${result.fullName}]`);
+  if (result.state === 'unknown') dependencies.report(`${label} gave no clear answer: ${result.reason}`);
   return result;
 }
 
