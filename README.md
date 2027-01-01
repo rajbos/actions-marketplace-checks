@@ -17,6 +17,12 @@ read production datasets, mutate mirrors, publish API data, or deploy anything.
 The retained Pester/workflow validators and external semantic-version checker
 bridge are not replacements for TypeScript application code.
 
+**Compare with production data:** the manual `compare-versions.yml` workflow
+runs the PowerShell and TypeScript versions of the status schema check and the
+upstream recheck (dry run) on copies of the same `status.json`. It shows the
+differences in the job summary and fails when there are any. It reads blob
+storage and the GitHub API, and saves nothing.
+
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
 `package.json`), and PowerShell 7 (`pwsh`) for the offline parity test:
 

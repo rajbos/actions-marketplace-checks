@@ -1,0 +1,129 @@
+# Runs the PowerShell and the TypeScript version of the same checks on copies of the same status.json and
+# shows the differences in the job summary. Fails when they differ.
+#
+# It reads production data but saves nothing: both rechecks are dry runs, and there is no upload step.
+
+name: Compare PowerShell and TypeScript
+
+on:
+  workflow_dispatch:
+    inputs:
+      numberOfRepos:
+        description: 'Number of repos to look up with each version (1 to 500)'
+        required: false
+        default: '50'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compare-versions
+  cancel-in-progress: false
+
+env:
+  APP_ID: ${{ vars.APPLICATION_ID }}
+  APP_ID_2: ${{ vars.APPLICATION_ID_2 }}
+  APP_ID_3: ${{ vars.APPLICATION_ID_3 }}
+  APP_ORGANIZATION: actions-marketplace-validations
+  NUMBER_OF_REPOS: ${{ inputs.numberOfRepos }}
+
+jobs:
+  compare:
+    name: Compare both versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check the input
+        shell: bash
+        run: |
+          if ! [[ "$NUMBER_OF_REPOS" =~ ^[1-9][0-9]{0,2}$ ]] || (( NUMBER_OF_REPOS > 500 )); then
+            echo "::error::numberOfRepos must be a number from 1 to 500"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Download status.json from blob storage
+        shell: pwsh
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          . ./.github/workflows/library.ps1
+          $result = Get-StatusFromBlobStorage -sasToken $env:BLOB_SAS_TOKEN
+          if (-not $result) {
+            Write-Error "Failed to download status.json from blob storage"
+            exit 1
+          }
+          New-Item -ItemType Directory -Path compare/powershell, compare/typescript | Out-Null
+          # PowerShell always uses the file in the root, TypeScript gets its own copy
+          Copy-Item status.json compare/status.json
+
+      - name: Remember the contents of both copies
+        shell: bash
+        run: sha256sum status.json compare/status.json > compare/checksums.txt
+
+      # Each version writes its own summary to a file, so only the comparison ends up in the job summary
+      - name: Validate the schema and select the repos with PowerShell
+        shell: pwsh
+        run: |
+          $env:GITHUB_STEP_SUMMARY = "compare/powershell/schema.md"
+          ./.github/workflows/validate-status-schema.ps1 -statusFilePath "status.json"
+          Set-Content -Path compare/powershell/schema-exit.txt -Value $LASTEXITCODE
+          ./.github/workflows/compare-versions.ps1 -statusFilePath "status.json" -outputFile "compare/powershell/selection.txt"
+          exit $LASTEXITCODE
+
+      - name: Validate the schema and select the repos with TypeScript
+        shell: bash
+        run: |
+          code=0
+          GITHUB_STEP_SUMMARY=compare/typescript/schema.md pnpm --silent workflow status-schema --status compare/status.json || code=$?
+          echo "$code" > compare/typescript/schema-exit.txt
+          pnpm --silent workflow compare-versions select --status compare/status.json --output compare/typescript/selection.txt
+
+      - name: Recheck upstreams with PowerShell (dry run)
+        shell: pwsh
+        env:
+          APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
+          APPLICATION_PRIVATE_KEY_2: ${{ secrets.AUTOMATION_APP_KEY2 }}
+          APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
+        run: |
+          $env:GITHUB_STEP_SUMMARY = "compare/powershell/recheck.md"
+          ./.github/workflows/upstream-recheck.ps1 -numberOfReposToDo ([int]$env:NUMBER_OF_REPOS) -maxRuntimeMinutes 10 -dryRun $true *>&1 |
+            Tee-Object -FilePath compare/powershell/recheck.log
+          Set-Content -Path compare/powershell/recheck-exit.txt -Value $LASTEXITCODE
+          exit 0
+
+      - name: Recheck upstreams with TypeScript (dry run)
+        shell: bash
+        env:
+          APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
+          APPLICATION_PRIVATE_KEY_2: ${{ secrets.AUTOMATION_APP_KEY2 }}
+          APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
+        run: |
+          code=0
+          pnpm --silent workflow upstream-recheck --status compare/status.json --limit "$NUMBER_OF_REPOS" --max-runtime-minutes 10 2>&1 |
+            tee compare/typescript/recheck.log || code=$?
+          echo "$code" > compare/typescript/recheck-exit.txt
+
+      - name: Compare the results
+        shell: bash
+        run: pnpm --silent workflow compare-versions report --powershell compare/powershell --typescript compare/typescript
+
+      - name: Check that both copies are unchanged
+        if: success() || failure()
+        shell: bash
+        run: sha256sum --check compare/checksums.txt
+
+      - name: Read blob storage with TypeScript
+        if: success() || failure()
+        shell: bash
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: pnpm --silent workflow blob-validate --confirm-read

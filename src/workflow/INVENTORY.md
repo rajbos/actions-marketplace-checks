@@ -102,8 +102,9 @@ protocol with legacy or standalone status writers.
 |---|---|
 | Unit tests, and comparisons with the PowerShell functions | In CI, with a minimum coverage |
 | All stages connected with synthetic data (`smoke`) | Locally and in the manual `typescript-migration.yml` |
-| Read-only run on a copy of real data, compared with the PowerShell output | Not available yet. This is the next step |
-| Real GitHub App, blob, git, Trivy, Scorecard and version module access | Never run. Needs a test container and a test organization |
+| Read-only run on a copy of real data, compared with the PowerShell output | In the manual `compare-versions.yml`, for the status schema check and the upstream recheck. Not available yet for the other commands |
+| Real GitHub App and blob access, read-only | In the manual `compare-versions.yml` |
+| Blob writes, and real git, Trivy, Scorecard and version module access | Never run. Needs a test container and a test organization |
 | Conditional API writes | Blocked until the backend has the authoritative read and conditional write routes |
 | Production jobs calling the launcher | No job does. Needs the matrix and artifact wiring, and the combined state initialized while the old writers are stopped |
 
