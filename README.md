@@ -92,7 +92,7 @@ validation and production trigger migration remain separate rollout gates.
 | `data-freshness.yml` / `data-freshness.ps1` | Not ported: standalone monitoring that can stay in PowerShell. |
 | `validate-blob-token.yml` | Explicit opt-in blob-access validator. |
 | `validate-node-versions.yml` | Local report with fixture manifest or explicitly requested manifest fetch. |
-| `validate-status-schema.yml` / `validate-status-schema.ps1` | Streaming validator with timestamp parity fixtures. |
+| `validate-status-schema.yml` / `validate-status-schema.ps1` | Streaming validator with timestamp parity fixtures. The live workflow runs it when the repository variable `SCHEMA_CHECK_VERSION` is `typescript`. |
 | `validate-workflow-pwsh.yml` / `validate-workflow-pwsh.ps1`; `pester-tests.yml` | PowerShell validation and test infrastructure retained. |
 | Shared `library.ps1`, `dependents.ps1`, `example-implementation.ps1`, App token scripts | Typed helpers integrated into collector, storage and mirror runners. |
 | `functions-chunk.ps1`, `cleanup-stale-container-scans.ps1` | Staged creation and collector stale-scan cleanup; no direct workflow invocation. |
@@ -558,7 +558,7 @@ This repository includes several automated workflows:
 - **[Update Mirrors](.github/workflows/update-forks.yml)**: Automatically syncs all mirrored repositories with their upstream sources (runs every 15 minutes)
 - **[Generate Report](.github/workflows/report.yml)**: Generates reports on action types, versions, and security status (runs daily)
 - **[Environment State Documentation](.github/workflows/environment-state.yml)**: Documents the current state of the environment including coverage, freshness, and health metrics (runs daily at 10 AM UTC)
-- **[Validate Status JSON Schema](.github/workflows/validate-status-schema.yml)**: Validates the schema of status.json to detect changes in data structure (runs every Friday at 9 AM UTC)
+- **[Validate Status JSON Schema](.github/workflows/validate-status-schema.yml)**: Validates the schema of status.json to detect changes in data structure (runs every Friday at 9 AM UTC). Set the repository variable `SCHEMA_CHECK_VERSION` to `typescript` to run the TypeScript version, or to `powershell` (the default) to go back
 - **[Semver Check](.github/workflows/semver-check.yml)**: Validates semantic versioning compliance for top GitHub Actions using the GitHubActionVersioning module (runs weekly on Mondays at 9 AM UTC)
 
 ### Status JSON Schema Validation

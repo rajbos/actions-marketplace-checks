@@ -1,6 +1,9 @@
 # Validate status.json schema
 # Runs on a schedule every Friday to ensure the JSON structure matches expectations
 # Alerts if schema has changed so updates can be made to dependent scripts
+#
+# The repository variable SCHEMA_CHECK_VERSION picks the version that runs: 'powershell' (also when the
+# variable does not exist) or 'typescript'. A manual run can pick another version for that run only.
 
 name: Validate Status JSON Schema
 
@@ -11,11 +14,22 @@ on:
         description: 'Optional: Custom status.json URL to validate (for testing)'
         required: false
         type: string
+      version:
+        description: 'Version to run'
+        required: false
+        type: choice
+        default: repository setting
+        options:
+          - repository setting
+          - powershell
+          - typescript
 
   pull_request:
     paths:
       - .github/workflows/validate-status-schema.yml
       - .github/workflows/validate-status-schema.ps1
+      - src/collector/status-schema*.ts
+      - src/collector/status-reader.ts
 
   push:
     branches:
@@ -23,6 +37,8 @@ on:
     paths:
       - .github/workflows/validate-status-schema.yml
       - .github/workflows/validate-status-schema.ps1
+      - src/collector/status-schema*.ts
+      - src/collector/status-reader.ts
 
   schedule:
     # Run every Friday at 9:00 AM UTC
@@ -39,8 +55,40 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Choose the version
+        id: version
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
+          SETTING: ${{ vars.SCHEMA_CHECK_VERSION }}
+        run: |
+          version="$REQUESTED"
+          if [[ -z "$version" || "$version" == "repository setting" ]]; then
+            version="${SETTING:-powershell}"
+          fi
+          if [[ "$version" != "powershell" && "$version" != "typescript" ]]; then
+            echo "::error::SCHEMA_CHECK_VERSION must be 'powershell' or 'typescript'"
+            exit 1
+          fi
+          echo "Running the $version version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        if: steps.version.outputs.version == 'typescript'
+      - uses: actions/setup-node@v7
+        if: steps.version.outputs.version == 'typescript'
+        with:
+          node-version: '22'
+          cache: pnpm
+      - name: Build the TypeScript version
+        if: steps.version.outputs.version == 'typescript'
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
 
       - name: Download status.json from blob storage
         shell: pwsh
@@ -71,15 +119,23 @@ jobs:
             exit 1
           }
 
-      - name: Validate status.json schema
+      - name: Validate status.json schema with PowerShell
+        if: steps.version.outputs.version == 'powershell'
         shell: pwsh
         run: |
           # Run validation script
           ./.github/workflows/validate-status-schema.ps1 -statusFilePath "status.json"
 
+      - name: Validate status.json schema with TypeScript
+        if: steps.version.outputs.version == 'typescript'
+        shell: bash
+        run: pnpm --silent workflow status-schema --status status.json
+
       - name: Report validation results
-        if: always()
+        if: always() && steps.version.outputs.version != ''
         shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           . ./.github/workflows/library.ps1
           
@@ -89,6 +145,7 @@ jobs:
           Write-Message -message "## Workflow Information" -logToSummary $true
           Write-Message -message "" -logToSummary $true
           Write-Message -message "- **Workflow**: Validate Status JSON Schema" -logToSummary $true
+          Write-Message -message "- **Version**: $env:VERSION" -logToSummary $true
           Write-Message -message "- **Trigger**: ${{ github.event_name }}" -logToSummary $true
           Write-Message -message "- **Run ID**: ${{ github.run_id }}" -logToSummary $true
           Write-Message -message "- **Date**: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss UTC')" -logToSummary $true
