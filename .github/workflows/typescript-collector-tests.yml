@@ -1,0 +1,58 @@
+name: TypeScript collector tests
+
+on:
+  # No paths filter here: a required status check that does not run blocks the pull request forever.
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'tsconfig.json'
+      - '.github/workflows/typescript-collector-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The name of this job is the name of the status check, so a ruleset can depend on it.
+  typescript-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Run tests with coverage
+        # The minimum coverage is part of this script in package.json. This shell fails on any part of the pipe.
+        shell: bash
+        run: pnpm test:coverage | tee coverage-output.txt
+
+      - name: Show coverage
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## TypeScript tests"
+            echo '```text'
+            grep -E '^ℹ (tests|pass|fail|skipped) ' coverage-output.txt || echo "No test results"
+            sed -n '/start of coverage report/,/end of coverage report/p' coverage-output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: typescript-coverage
+          path: coverage/
+          if-no-files-found: warn

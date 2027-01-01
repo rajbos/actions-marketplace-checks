@@ -67,4 +67,13 @@ jobs:
 
       - name: Run Pester Tests
         if: steps.ps1-check.outputs.changed == 'true'
-        run: Invoke-Pester -Output Normal
+        # Fails on a failing test, and when the coverage drops below the minimum in the script
+        run: ./tests/Invoke-PesterWithCoverage.ps1
+
+      - name: Upload coverage
+        if: always() && steps.ps1-check.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pester-coverage
+          path: coverage/
+          if-no-files-found: warn

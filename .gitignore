@@ -19,3 +19,7 @@ pester-output.txt
 temp-actions-data.json
 failed-uploads/
 node_modules
+dist/
+coverage/
+coverage-output.txt
+workflow-fixture-output/
