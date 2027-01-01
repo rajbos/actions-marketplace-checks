@@ -13,6 +13,8 @@ on:
 
 jobs:
   validate-blob-access:
+    # Runs started by Dependabot do not get the Actions secrets, so the token is always empty there.
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
