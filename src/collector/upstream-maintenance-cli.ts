@@ -1,3 +1,4 @@
+import { appendFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { createEnvironmentClient } from './environment-client.js';
 import type { GitHubApiClient } from './github-api.js';
@@ -6,7 +7,7 @@ import { writeStatusFile } from './status-file.js';
 import { readCollectorStatus } from './status-reader.js';
 import {
   availableMirrorRequests, recheckUpstreams, requestMissingMirrors, selectMissingMirrors, selectUpstreamRechecks,
-  type MaintenanceDependencies,
+  type LookupCounts, type MaintenanceDependencies,
 } from './upstream-maintenance.js';
 
 type Client = Pick<GitHubApiClient, 'request' | 'stoppedReason'>;
@@ -19,6 +20,19 @@ function integer(value: string, name: string, minimum = 0): number {
     throw new Error(`--${name} must be an integer of at least ${minimum}`);
   }
   return Number(value);
+}
+
+/** The same table as upstream-recheck.ps1. */
+function renderRecheck(counts: LookupCounts & { withoutMirror: number }, due: number, dryRun: boolean): string {
+  const number = (value: number) => value.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return [
+    `## Recheck of repos marked as gone${dryRun ? ' (dry run, nothing is changed)' : ''}`, '', '| Result | Count |', '|--------|------:|',
+    `| Still exists | ${number(counts.available)} |`, `| → Of these, known to have no mirror | ${number(counts.withoutMirror)} |`,
+    `| Renamed or moved (not changed) | ${number(counts.renamed)} |`, `| Gone or blocked | ${number(counts.gone)} |`,
+    `| No clear answer (not changed) | ${number(counts.unknown)} |`, `| **Looked up** | **${number(counts.lookedUp)}** |`,
+    `| Due, left for a next run | ${number(due - counts.lookedUp)} |`, '',
+    ...(counts.stopped ? [`Stopped early: ${counts.stopped}. The next run continues.`, ''] : []), '',
+  ].join('\n');
 }
 
 async function run(
@@ -50,11 +64,13 @@ export async function runUpstreamRecheckCli(
     'max-runtime-minutes': { type: 'string', default: '45' }, apply: { type: 'boolean', default: false },
   } });
   if (!values.status?.trim()) throw new Error('Required: --status');
-  const limit = integer(values.limit, 'limit', 1), days = integer(values['recheck-after-days'], 'recheck-after-days');
+  // 0 looks up all of them
+  const limit = integer(values.limit, 'limit'), days = integer(values['recheck-after-days'], 'recheck-after-days');
   return run(values.status, integer(values['max-runtime-minutes'], 'max-runtime-minutes', 1), values.apply, env, factory, now,
     async (actions, dependencies) => {
       const due = selectUpstreamRechecks(actions, now(), days);
-      const counts = await recheckUpstreams(due.slice(0, limit), dependencies);
+      const counts = await recheckUpstreams(limit ? due.slice(0, limit) : due, dependencies);
+      if (env.GITHUB_STEP_SUMMARY?.trim()) await appendFile(env.GITHUB_STEP_SUMMARY, renderRecheck(counts, due.length, dependencies.dryRun));
       return { due: due.length, ...counts };
     });
 }

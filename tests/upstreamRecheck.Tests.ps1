@@ -303,7 +303,12 @@ Describe "Recheck workflow" {
     }
 
     It "Should do nothing on schedule until it is enabled" {
-        $workflow.jobs.recheck.if | Should -Be "github.event_name != 'schedule' || vars.UPSTREAM_RECHECK_ENABLED == 'true'"
+        $workflow.jobs.version.if | Should -Be "github.event_name != 'schedule' || vars.UPSTREAM_RECHECK_ENABLED == 'true'"
+        # Every other job waits for the version, so it is skipped as well
+        foreach ($job in 'recheck', 'recheck-typescript', 'save-typescript') {
+            $workflow.jobs.$job.needs | Should -Contain 'version'
+        }
+        $workflow.jobs.'upload-changes'.needs | Should -Be 'recheck'
     }
 
     It "Should do a dry run on push and by default" {
@@ -313,5 +318,6 @@ Describe "Recheck workflow" {
 
     It "Should not save after a dry run" {
         $workflow.jobs.'upload-changes'.if | Should -BeLike "*needs.recheck.outputs.dry-run == 'false'"
+        $workflow.jobs.'save-typescript'.if | Should -BeLike "*needs.version.outputs.dry-run == 'false'"
     }
 }

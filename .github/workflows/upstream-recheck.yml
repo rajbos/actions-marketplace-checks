@@ -4,6 +4,9 @@
 # - Schedule: the real recheck, one batch a day. Does nothing until the repository variable
 #   UPSTREAM_RECHECK_ENABLED is 'true'.
 # - Manual: a dry run, unless dryRun is set to false.
+#
+# The repository variable UPSTREAM_RECHECK_VERSION picks the version that runs: 'powershell' (also when the
+# variable does not exist) or 'typescript'. A manual run can pick another version for that run only.
 
 name: Recheck missing upstreams
 
@@ -14,6 +17,9 @@ on:
     paths:
       - .github/workflows/upstream-recheck.yml
       - .github/workflows/upstream-recheck.ps1
+      - src/collector/upstream-maintenance*.ts
+      - src/collector/upstream-status.ts
+      - src/collector/status-changes*.ts
 
   schedule:
     # After the cleanup (02:00) and the mirror retries (03:00)
@@ -30,6 +36,15 @@ on:
         type: boolean
         required: false
         default: true
+      version:
+        description: 'Version to run'
+        required: false
+        type: choice
+        default: repository setting
+        options:
+          - repository setting
+          - powershell
+          - typescript
 
 permissions:
   contents: read
@@ -48,9 +63,120 @@ env:
   NUMBER_OF_REPOS: ${{ github.event_name == 'push' && '0' || inputs.numberOfReposToDo || '1000' }}
 
 jobs:
+  version:
+    name: Choose the version
+    if: github.event_name != 'schedule' || vars.UPSTREAM_RECHECK_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      dry-run: ${{ env.DRY_RUN }}
+    steps:
+      - name: Choose the version
+        id: version
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
+          SETTING: ${{ vars.UPSTREAM_RECHECK_VERSION }}
+        run: |
+          version="$REQUESTED"
+          if [[ -z "$version" || "$version" == "repository setting" ]]; then
+            version="${SETTING:-powershell}"
+          fi
+          if [[ "$version" != "powershell" && "$version" != "typescript" ]]; then
+            echo "::error::UPSTREAM_RECHECK_VERSION must be 'powershell' or 'typescript'"
+            exit 1
+          fi
+          echo "Running the $version version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  recheck-typescript:
+    name: Look up repos marked as gone (TypeScript)
+    needs: version
+    if: needs.version.outputs.version == 'typescript'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Download status.json from blob storage
+        shell: bash
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: |
+          pnpm --silent workflow status-changes download --output status.json
+          # Starting point for finding out what this job changed
+          cp status.json status-baseline.json
+
+      - name: Look up the repos
+        shell: bash
+        env:
+          APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
+          APPLICATION_PRIVATE_KEY_2: ${{ secrets.AUTOMATION_APP_KEY2 }}
+          APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
+        run: |
+          apply=()
+          if [[ "$DRY_RUN" == "false" ]]; then
+            apply=(--apply)
+          fi
+          pnpm --silent workflow upstream-recheck --status status.json --limit "$NUMBER_OF_REPOS" "${apply[@]}"
+
+      - name: Collect the status changes
+        if: env.DRY_RUN == 'false'
+        shell: bash
+        run: pnpm --silent workflow status-changes collect --baseline status-baseline.json --updated status.json --output status-changes.json
+
+      - name: Upload the status changes as artifact
+        if: env.DRY_RUN == 'false'
+        uses: actions/upload-artifact@v7
+        with:
+          name: status-changes-typescript
+          path: status-changes.json
+          retention-days: 1
+
+  save-typescript:
+    name: Save the changes to blob storage (TypeScript)
+    needs: [version, recheck-typescript]
+    if: needs.recheck-typescript.result == 'success' && needs.version.outputs.dry-run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: repo-state-updates
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+      - name: Download the status changes from previous job
+        uses: actions/download-artifact@v8
+        with:
+          name: status-changes-typescript
+          path: updated-data/
+
+      - name: Merge the changes into the latest status.json and save it
+        shell: bash
+        env:
+          BLOB_SAS_TOKEN: "${{ secrets.BLOB_SAS_TOKEN }}"
+        run: pnpm --silent workflow status-changes save --changes updated-data/status-changes.json
+
   recheck:
     name: Look up repos marked as gone
-    if: github.event_name != 'schedule' || vars.UPSTREAM_RECHECK_ENABLED == 'true'
+    needs: version
+    if: needs.version.outputs.version == 'powershell'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:

@@ -23,6 +23,21 @@ test('the schema check runs one version and leaves the download to PowerShell', 
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.version.options, ['repository setting', 'powershell', 'typescript']);
 });
 
+test('the upstream recheck runs one version, and saves under the lock of the other writers', async () => {
+  const recheck = parse(await readFile('.github/workflows/upstream-recheck.yml', 'utf8'));
+  const { version, 'recheck-typescript': lookup, 'save-typescript': save, recheck: powershell, 'upload-changes': upload } = recheck.jobs;
+  assert.equal(version.steps.find((step: Step) => step.id === 'version').run, choose.run!.replaceAll('SCHEMA_CHECK_VERSION', 'UPSTREAM_RECHECK_VERSION'));
+  assert.match(version.if, /UPSTREAM_RECHECK_ENABLED == 'true'/);
+  assert.equal(lookup.if, "needs.version.outputs.version == 'typescript'");
+  assert.equal(powershell.if, "needs.version.outputs.version == 'powershell'");
+  assert.equal(save.if, "needs.recheck-typescript.result == 'success' && needs.version.outputs.dry-run == 'false'");
+  assert.deepEqual(save.concurrency, upload.concurrency);
+  const scripts = lookup.steps.map((step: Step) => step.run ?? '').join('\n');
+  assert.doesNotMatch(scripts, /status-changes save/);
+  assert.match(scripts, /if \[\[ "\$DRY_RUN" == "false" \]\]; then\n\s+apply=\(--apply\)/);
+  assert.doesNotMatch([...lookup.steps, ...save.steps].map((step: Step) => step.run ?? '').join('\n'), /\.ps1/);
+});
+
 test('the repository variable picks the version, unless a manual run picks one', {
   skip: process.platform === 'win32' ? 'the workflow step needs bash on Linux' : false,
 }, async () => {

@@ -113,5 +113,5 @@ test('the commands only change the status file with --apply', async (t) => {
   assert.equal((await read())[1]!.mirrorRequestedAt, '2026-03-01T12:00:00Z');
   await assert.rejects(runUpstreamRecheckCli([], {}, factory), /--status/);
   await assert.rejects(runRequestMirrorsCli(['--status', path, '--max-new', '-1'], {}, factory));
-  await assert.rejects(runUpstreamRecheckCli(['--status', path, '--limit', '0'], {}, factory), /--limit/);
+  await assert.rejects(runUpstreamRecheckCli(['--status', path, '--limit', 'all'], {}, factory), /--limit/);
 });
