@@ -15,6 +15,7 @@ Describe "Shared repo-state-updates concurrency group" {
             'repoInfo.yml/upload-changes'
             'request-missing-mirrors.yml/upload-changes'
             'update-mirrors.yml/consolidate'
+            'upstream-recheck.yml/save-typescript'
             'upstream-recheck.yml/upload-changes'
         )
         $script:members = foreach ($file in Get-ChildItem "$PSScriptRoot/../.github/workflows/*.yml") {

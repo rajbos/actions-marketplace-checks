@@ -19,8 +19,8 @@ bridge are not replacements for TypeScript application code.
 
 **Compare with production data:** the manual `compare-versions.yml` workflow
 runs the PowerShell and TypeScript versions of the status schema check and the
-upstream recheck (dry run) on copies of the same `status.json`. It shows the
-differences in the job summary and fails when there are any. It reads blob
+upstream recheck on copies of the same `status.json`, including the merge of the
+results into the file that would be uploaded. It shows the differences in the job summary and fails when there are any. It reads blob
 storage and the GitHub API, and saves nothing.
 
 Use Node.js 22.13 or later, pnpm 11.5.0 (the version pinned in
@@ -87,7 +87,7 @@ validation and production trigger migration remain separate rollout gates.
 | `cleanup-invalid-repos.yml` / `cleanup-invalid-repos.ps1` | Staged cleanup and confirmed-deletion reconciliation. |
 | `remove-all-repos.yml` / `cleanup-all-repos.ps1` | Explicit plan, journal and execute/recovery path. |
 | `scan-organizations.yml` | Local matrix, scan recording and consolidation CLI; external scanner and production workflow integration remain unchanged. |
-| `upstream-recheck.yml` / `upstream-recheck.ps1` | Dry run by default, on a local status file or shared state. |
+| `upstream-recheck.yml` / `upstream-recheck.ps1` | Dry run by default. The live workflow runs it when the repository variable `UPSTREAM_RECHECK_VERSION` is `typescript`, including the save to blob storage. |
 | `request-missing-mirrors.yml` / `request-missing-mirrors.ps1` | Dry run by default, on a local status file or shared state. |
 | `data-freshness.yml` / `data-freshness.ps1` | Not ported: standalone monitoring that can stay in PowerShell. |
 | `validate-blob-token.yml` | Explicit opt-in blob-access validator. |

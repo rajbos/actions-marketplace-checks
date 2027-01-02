@@ -26,6 +26,7 @@ import { runCli as runCollectorCli } from '../collector/cli.js';
 import { runDependabotCli } from '../collector/dependabot-cli.js';
 import { runScorecardCli } from '../collector/ossf-scan-cli.js';
 import { runRequestMirrorsCli, runUpstreamRecheckCli } from '../collector/upstream-maintenance-cli.js';
+import { runStatusChangesCli } from '../collector/status-changes-cli.js';
 import { runCompareVersionsCli } from './compare-versions.js';
 import { runOfflineSmoke } from './smoke.js';
 import { runSharedLaunch } from './shared-launch.js';
@@ -44,7 +45,7 @@ export const commands: Readonly<Record<string, Runner>> = {
   'upstream-recheck': (args, env) => runUpstreamRecheckCli(args, env),
   'request-mirrors': (args, env) => runRequestMirrorsCli(args, env),
   'node-versions': runNodeVersionsCli, 'blob-validate': runBlobValidationCli,
-  'compare-versions': runCompareVersionsCli,
+  'compare-versions': runCompareVersionsCli, 'status-changes': (args, env) => runStatusChangesCli(args, env),
   smoke: async (args) => {
     if (args.length !== 1 || !args[0]) throw new Error('Smoke requires one new output directory');
     await runOfflineSmoke(args[0]);

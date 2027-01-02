@@ -1,7 +1,8 @@
 # Runs the PowerShell and the TypeScript version of the same checks on copies of the same status.json and
 # shows the differences in the job summary. Fails when they differ.
 #
-# It reads production data but saves nothing: both rechecks are dry runs, and there is no upload step.
+# It reads production data but saves nothing there: each version changes and merges its own local files, and
+# there is no upload step.
 
 name: Compare PowerShell and TypeScript
 
@@ -61,6 +62,12 @@ jobs:
             Write-Error "Failed to download status.json from blob storage"
             exit 1
           }
+          # Also read it with TypeScript, because that is how the TypeScript jobs start
+          pnpm --silent workflow status-changes download --output downloaded.json
+          if ($LASTEXITCODE -ne 0) {
+            exit 1
+          }
+          Remove-Item downloaded.json
           New-Item -ItemType Directory -Path compare/powershell, compare/typescript | Out-Null
           # PowerShell always uses the file in the root, TypeScript gets its own copy
           Copy-Item status.json compare/status.json
@@ -87,7 +94,9 @@ jobs:
           echo "$code" > compare/typescript/schema-exit.txt
           pnpm --silent workflow compare-versions select --status compare/status.json --output compare/typescript/selection.txt
 
-      - name: Recheck upstreams with PowerShell (dry run)
+      # Both versions change their own copy and merge the changes into the downloaded status.json, as the live
+      # jobs do before they upload it
+      - name: Recheck upstreams with PowerShell (on a local copy)
         shell: pwsh
         env:
           APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
@@ -95,12 +104,18 @@ jobs:
           APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
         run: |
           $env:GITHUB_STEP_SUMMARY = "compare/powershell/recheck.md"
-          ./.github/workflows/upstream-recheck.ps1 -numberOfReposToDo ([int]$env:NUMBER_OF_REPOS) -maxRuntimeMinutes 10 -dryRun $true *>&1 |
+          ./.github/workflows/upstream-recheck.ps1 -numberOfReposToDo ([int]$env:NUMBER_OF_REPOS) -maxRuntimeMinutes 10 -dryRun $false *>&1 |
             Tee-Object -FilePath compare/powershell/recheck.log
           Set-Content -Path compare/powershell/recheck-exit.txt -Value $LASTEXITCODE
+          . ./.github/workflows/library.ps1
+          Save-StatusChanges -baselineFile compare/status.json -updatedFile status.json -outputFile compare/powershell/changes.json
+          Copy-Item compare/status.json status.json -Force
+          Update-StatusFileWithChanges -partialStatusFiles compare/powershell/changes.json | Out-Null
+          Move-Item status.json compare/powershell/merged.json
+          Copy-Item compare/status.json status.json
           exit 0
 
-      - name: Recheck upstreams with TypeScript (dry run)
+      - name: Recheck upstreams with TypeScript (on a local copy)
         shell: bash
         env:
           APPLICATION_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_KEY }}
@@ -108,9 +123,13 @@ jobs:
           APPLICATION_PRIVATE_KEY_3: ${{ secrets.AUTOMATION_APP_KEY3 }}
         run: |
           code=0
-          pnpm --silent workflow upstream-recheck --status compare/status.json --limit "$NUMBER_OF_REPOS" --max-runtime-minutes 10 2>&1 |
+          cp compare/status.json compare/typescript/status.json
+          GITHUB_STEP_SUMMARY=compare/typescript/recheck.md pnpm --silent workflow upstream-recheck --status compare/typescript/status.json --limit "$NUMBER_OF_REPOS" --max-runtime-minutes 10 --apply 2>&1 |
             tee compare/typescript/recheck.log || code=$?
           echo "$code" > compare/typescript/recheck-exit.txt
+          export GITHUB_STEP_SUMMARY=compare/typescript/merge.md
+          pnpm --silent workflow status-changes collect --baseline compare/status.json --updated compare/typescript/status.json --output compare/typescript/changes.json
+          pnpm --silent workflow status-changes merge --status compare/status.json --changes compare/typescript/changes.json --output compare/typescript/merged.json
 
       - name: Compare the results
         shell: bash

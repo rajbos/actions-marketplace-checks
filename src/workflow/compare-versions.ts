@@ -1,6 +1,7 @@
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import type { CollectorAction } from '../collector/contracts.js';
 import { readCollectorStatus } from '../collector/status-reader.js';
 import { selectUpstreamRechecks } from '../collector/upstream-maintenance.js';
 
@@ -13,6 +14,8 @@ export interface VersionOutput {
   recheckSummary: string;
   /** The names of all repos that are due for a recheck, in order. */
   selection: string;
+  /** The names of the records that the recheck changed. */
+  changed: string[];
 }
 
 export interface ComparisonRow {
@@ -72,7 +75,7 @@ function lookups(log: string, pattern: RegExp): string[] {
 }
 
 function typescriptCounts(log: string): Record<string, unknown> {
-  const line = lines(log).find((text) => text.startsWith('Dry run, nothing is changed: '));
+  const line = lines(log).find((text) => /^(?:Result|Dry run, nothing is changed): \{/.test(text));
   return line ? JSON.parse(line.slice(line.indexOf('{'))) as Record<string, unknown> : {};
 }
 
@@ -105,7 +108,41 @@ export function compareVersions(powershell: VersionOutput, typescript: VersionOu
     names('Recheck: names that still exist', /^\[([^\]]+)\] still exists$/),
     names('Recheck: names that are renamed', /^\[([^\]]+)\] is now \[([^\]]+)\]$/),
     names('Recheck: names without a clear answer', /^\[([^\]]*)\] gave no clear answer:/),
+    setRow('Save: changed records', powershell.changed, typescript.changed),
   ];
+}
+
+/** Each version sets these to the time of its own lookup. */
+const lookupTimes = new Set(['upstreamRecheckedAt', 'mirrorRequestedAt', 'upstreamLastMissAt']);
+const isDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.test(value);
+
+/** Returns the paths that differ. PowerShell rewrites dates, for example without the zeros at the end. */
+function differentPaths(first: unknown, second: unknown, path = ''): string[] {
+  if (isDate(first) && isDate(second)) {
+    const difference = Math.abs(Date.parse(first) - Date.parse(second));
+    return difference <= (lookupTimes.has(path) ? 3_600_000 : 0) ? [] : [path];
+  }
+  if (first === null || second === null || typeof first !== 'object' || typeof second !== 'object' ||
+      Array.isArray(first) !== Array.isArray(second)) return first === second ? [] : [path];
+  const left = first as Record<string, unknown>, right = second as Record<string, unknown>;
+  return [...new Set([...Object.keys(left), ...Object.keys(right)])].flatMap((key) => {
+    const name = path ? `${path}.${key}` : key;
+    return Object.hasOwn(left, key) && Object.hasOwn(right, key) ? differentPaths(left[key], right[key], name) : [name];
+  });
+}
+
+/** Compares the complete files that each version would upload. */
+export function compareSavedRecords(powershell: readonly CollectorAction[], typescript: readonly CollectorAction[]): ComparisonRow {
+  const details: string[] = [];
+  let same = 0;
+  for (let index = 0; index < Math.max(powershell.length, typescript.length); index++) {
+    const first = powershell[index], second = typescript[index];
+    const paths = first && second ? differentPaths(first, second) : ['missing in one version'];
+    if (paths.length) details.push(`${(first ?? second)!.name}: ${paths.slice(0, 5).join(', ')}`);
+    else same++;
+  }
+  return { check: 'Save: records with the same contents', powershell: `${powershell.length}`, typescript: `${same}`,
+    same: !details.length && same > 0, details };
 }
 
 export function renderComparison(rows: readonly ComparisonRow[]): string {
@@ -133,6 +170,7 @@ async function readOutput(directory: string, powershell: boolean): Promise<Versi
     schemaExitCode: await read('schema-exit.txt'), schemaSummary: await read('schema.md'),
     recheckExitCode: await read('recheck-exit.txt'), recheckLog: await read('recheck.log'),
     recheckSummary: powershell ? await read('recheck.md') : '', selection: await read('selection.txt'),
+    changed: (JSON.parse((await read('changes.json')).replace(/^\uFEFF/, '')) as { name: string }[]).map((change) => change.name),
   };
 }
 
@@ -149,6 +187,8 @@ export async function runCompareVersionsCli(args: string[], env: NodeJS.ProcessE
     const { values } = parseArgs({ args: rest, strict: true, options: { powershell: { type: 'string' }, typescript: { type: 'string' } } });
     if (!values.powershell || !values.typescript) throw new Error('Report requires --powershell and --typescript');
     const rows = compareVersions(await readOutput(values.powershell, true), await readOutput(values.typescript, false));
+    rows.push(compareSavedRecords(
+      await readCollectorStatus(join(values.powershell, 'merged.json')), await readCollectorStatus(join(values.typescript, 'merged.json'))));
     const report = renderComparison(rows);
     process.stdout.write(report);
     if (env.GITHUB_STEP_SUMMARY?.trim()) await appendFile(env.GITHUB_STEP_SUMMARY, report);
